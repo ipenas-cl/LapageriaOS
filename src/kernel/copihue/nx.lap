@@ -120,6 +120,10 @@ fn nx_split() -> i64 {
         m[i] = ia | flags;
         i = i + 1;
     }
+    // VM-01: la página nula (va 0..0xFFF) no está en la identidad. Una
+    // desreferencia de NULL en anillo 0 es #PF no presente, y demand_map no la
+    // mapea (demand_zone). El IVT y la BDA de la BIOS ya no se leen.
+    p[0] = 0;
     kern_low_pt = pt;
     kern_hh_pt = hpt;
     let pd: *u64 = 0x3000;
@@ -198,13 +202,10 @@ fn nx_init() -> i64 {
     return 1;
 }
 
-fn nx_report(err: i64, cr2: i64) -> i64 {
-    puts("exception: vector 14 #PF page fault err=");
-    put_hex(err);
-    puts(" cr2=");
-    put_hex(cr2);
-    puts("\n");
-    return 0;
+// La misma línea que cpu_fault (pf_line, idt.lap): código decodificado, CR2 y
+// RIP en 64 bits.
+fn nx_report(err: i64, cr2: i64, rip: i64) -> i64 {
+    return pf_line(err, cr2, rip);
 }
 
 fn nx_kernel_fault(frame: *PfFrame) -> i64 {
@@ -217,7 +218,7 @@ fn nx_kernel_fault(frame: *PfFrame) -> i64 {
     nx_last_cr2 = read_cr2();
     nx_last_kind = kind;
     nx_probe = 0;
-    nx_report(err, nx_last_cr2);
+    nx_report(err, nx_last_cr2, frame.rip);
     restore_context(&nx_ctx);
     return 1;
 }
@@ -233,7 +234,7 @@ fn nx_user_fault(frame: *PfFrame) -> i64 {
         nx_ucr21 = addr;
     }
     nx_un = nx_un + 1;
-    nx_report(err, addr);
+    nx_report(err, addr, frame.rip);
     let me = cur_i;
     let n = other_runnable(me);
     if (n >= 0 && proc_ksp[n] != 0) {
@@ -287,8 +288,10 @@ fn nx_ok_fault(tag: *u8, err: i64, cr2: i64) -> i64 {
     puts(tag);
     puts(" err=");
     put_hex(err);
+    putc(' ');
+    pf_err_text(err);
     puts(" cr2=");
-    put_hex(cr2);
+    put_hex64(cr2);
     puts("\n");
     return 0;
 }

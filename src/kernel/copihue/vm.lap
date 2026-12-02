@@ -354,6 +354,20 @@ fn vm_null_test() -> i64 {
     return 1;
 }
 
+// `vm nullhalt`: lee NULL desde anillo 0 sin sonda, como un error de verdad del
+// kernel. Antes demand_map le daba un marco de ceros y el comando seguía; ahora
+// cpu_fault imprime el #PF y por qué no se demandó, y detiene el kernel. Como
+// `ud2`, no vuelve (tests/qemu_vm_test.sh).
+fn vm_null_halt() -> i64 {
+    puts("vm reading NULL\n");
+    let p: *u8 = vm_zero as *u8;
+    let b = p[0];
+    puts("vm null survived ");
+    put_hex(b);
+    puts("\n");
+    return 0;
+}
+
 fn cmd_vm() -> i64 {
     parse_pos = 2;
     while (parse_pos < line_len && line[parse_pos] == ' ') { parse_pos++; }
@@ -362,9 +376,13 @@ fn cmd_vm() -> i64 {
         return 0;
     }
     if (parse_pos + 3 < line_len && line[parse_pos] == 'n' && line[parse_pos + 1] == 'u' && line[parse_pos + 2] == 'l' && line[parse_pos + 3] == 'l') {
+        if (parse_pos + 4 < line_len && line[parse_pos + 4] == 'h') {
+            vm_null_halt();
+            return 0;
+        }
         vm_null_test();
         return 0;
     }
-    puts("usage: vm map|null\n");
+    puts("usage: vm map|null|nullhalt\n");
     return 0;
 }

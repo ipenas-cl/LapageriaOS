@@ -22,7 +22,7 @@ fn hh_kernel_fault(frame: *PfFrame) -> i64 {
     hh_last_err = frame.error_code;
     hh_last_cr2 = read_cr2();
     hh_probe = 0;
-    nx_report(hh_last_err, hh_last_cr2);
+    nx_report(hh_last_err, hh_last_cr2, frame.rip);
     restore_context(&hh_ctx);
     return 0;
 }
@@ -38,7 +38,7 @@ fn hh_user_fault(frame: *PfFrame) -> i64 {
         hh_ucr21 = addr;
     }
     hh_un = hh_un + 1;
-    nx_report(err, addr);
+    nx_report(err, addr, frame.rip);
     let me = cur_i;
     let n = other_runnable(me);
     if (n >= 0 && proc_ksp[n] != 0) {

@@ -234,8 +234,9 @@ printf '%s\n' "$clean" | grep -qx "pml4=0x00002023" || fail "PML4[0] is not 0x20
 printf '%s\n' "$clean" | grep -qx "pdpt=0x00003023" || fail "PDPT[0] is not 0x3003 with the accessed bit"
 echo "ok   cr3=0x1000 pml4=0x2023 pdpt=0x3023"
 
-if printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=0x00000000 cr2=0x00200000"; then
-    echo "ok   pf -> cr2=0x200000"
+# VM-01: el código decodificado, CR2 y RIP en 64 bits (antes cr2=0x00200000).
+if printf '%s\n' "$clean" | grep -Eqx "exception: vector 14 #PF page fault err=0x00000000 \(np read kernel\) cr2=0x0000000000200000 rip=0xffffffff80[0-9a-f]{6}"; then
+    echo "ok   pf -> (np read kernel) cr2=0x0000000000200000, demanda en la zona de heap"
 else
     fail "page fault did not report cr2=0x200000"
 fi
@@ -291,16 +292,22 @@ phys_text=$((text_lo - 0x80000000))
 phys_bss=$((bss_hi - 0x80000000))
 [ "$phys_text" -eq $((0x400000)) ] || fail "nx text is not physical 0x400000"
 [ "$phys_bss" -gt "$phys_text" ] && [ "$phys_bss" -le $((0x600000)) ] || fail "nx bss extends past the 2 MiB image page"
-fetch=$(printf '%s\n' "$clean" | sed -n 's/^nx ok fetch err=\(0x[0-9a-f]*\) cr2=\(0x[0-9a-f]*\)$/\1 \2/p' | head -1)
-write=$(printf '%s\n' "$clean" | sed -n 's/^nx ok write err=\(0x[0-9a-f]*\) cr2=\(0x[0-9a-f]*\)$/\1 \2/p' | head -1)
-ustack=$(printf '%s\n' "$clean" | sed -n 's/^nx ok user stack err=\(0x[0-9a-f]*\) cr2=\(0x[0-9a-f]*\)$/\1 \2/p' | head -1)
-udata=$(printf '%s\n' "$clean" | sed -n 's/^nx ok user data err=\(0x[0-9a-f]*\) cr2=\(0x[0-9a-f]*\)$/\1 \2/p' | head -1)
+# VM-01: err con su texto decodificado y cr2 en 64 bits (antes put_hex, 32 bits:
+# la dirección alta salía truncada).
+fetch=$(printf '%s\n' "$clean" | sed -n 's/^nx ok fetch err=\(0x[0-9a-f]*\) (p read kernel fetch) cr2=\(0x[0-9a-f]\{16\}\)$/\1 \2/p' | head -1)
+write=$(printf '%s\n' "$clean" | sed -n 's/^nx ok write err=\(0x[0-9a-f]*\) (p write kernel) cr2=\(0x[0-9a-f]\{16\}\)$/\1 \2/p' | head -1)
+ustack=$(printf '%s\n' "$clean" | sed -n 's/^nx ok user stack err=\(0x[0-9a-f]*\) (p read user fetch) cr2=\(0x[0-9a-f]\{16\}\)$/\1 \2/p' | head -1)
+udata=$(printf '%s\n' "$clean" | sed -n 's/^nx ok user data err=\(0x[0-9a-f]*\) (p read user fetch) cr2=\(0x[0-9a-f]\{16\}\)$/\1 \2/p' | head -1)
 audit=$(printf '%s\n' "$clean" | sed -n 's/^nx ok audit wx=\([0-9][0-9]*\) leaves=\([0-9][0-9]*\) code=\([0-9][0-9]*\) nx=\([0-9][0-9]*\) huge=\([0-9][0-9]*\)$/\1 \2 \3 \4 \5/p' | head -1)
 [ -n "${fetch:-}" ] && [ -n "${write:-}" ] && [ -n "${ustack:-}" ] && [ -n "${udata:-}" ] && [ -n "${audit:-}" ] || fail "nx ok lines missing"
-set -- $fetch; fe=$(($1)); fc=$(($2))
-set -- $write; we=$(($1)); wc=$(($2))
-set -- $ustack; ue=$(($1)); uc=$(($2))
-set -- $udata; de=$(($1)); dc=$(($2))
+set -- $fetch; fe=$(($1)); fc64=$2; fex=$1
+set -- $write; we=$(($1)); wc64=$2; wex=$1
+set -- $ustack; ue=$(($1)); uc=$(($2)); ucx=$2; uex=$1
+set -- $udata; de=$(($1)); dc=$(($2)); dcx=$2; dex=$1
+# fetch y write caen en la mitad alta: los 32 bits de arriba en 1. Lo de abajo se
+# compara con el mapa (`nx map`, que sigue en 32 bits).
+[ $((fc64 >> 32)) -eq -1 ] && [ $((wc64 >> 32)) -eq -1 ] || fail "nx fetch/write cr2 is not in the higher half"
+fc=$((fc64 & 0xFFFFFFFF)); wc=$((wc64 & 0xFFFFFFFF))
 set -- $audit; awx=$1; aleaves=$2; acode=$3; anx=$4; ahuge=$5
 [ $((fe & 1)) -ne 0 ] && [ $((fe & 16)) -ne 0 ] && [ $((fe & 14)) -eq 0 ] || fail "fetch err is not a present instruction fetch"
 [ $((fc & 4095)) -eq 0 ] && [ "$fc" -ge "$text_hi" ] && [ "$fc" -lt "$bss_hi" ] || fail "fetch cr2 is not a data or bss page"
@@ -313,14 +320,13 @@ set -- $audit; awx=$1; aleaves=$2; acode=$3; anx=$4; ahuge=$5
 [ "$awx" -eq 0 ] && [ "$ahuge" -eq 0 ] || fail "nx audit has W+X or a huge page"
 [ "$acode" -ge 1 ] && [ "$anx" -ge 1 ] && [ "$aleaves" -ge 512 ] || fail "nx audit counts are empty"
 [ "$aleaves" -eq $((acode + anx)) ] || fail "nx audit leaves are not code+nx"
-fex=$(printf '0x%08x' "$fe"); fcx=$(printf '0x%08x' "$fc")
-wex=$(printf '0x%08x' "$we"); wcx=$(printf '0x%08x' "$wc")
-uex=$(printf '0x%08x' "$ue"); ucx=$(printf '0x%08x' "$uc")
-dex=$(printf '0x%08x' "$de"); dcx=$(printf '0x%08x' "$dc")
-printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=${fex} cr2=${fcx}" || fail "fetch exception line does not match nx ok fetch"
-printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=${wex} cr2=${wcx}" || fail "write exception line does not match nx ok write"
-printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=${uex} cr2=${ucx}" || fail "user stack exception line does not match"
-printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=${dex} cr2=${dcx}" || fail "user data exception line does not match"
+# La línea de la excepción trae lo mismo, más RIP: en el kernel para fetch (RIP =
+# CR2, la página que se intentó ejecutar) y write; en el programa para los de
+# anillo 3 (RIP = la página NX que se ejecutó).
+printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=${fex} (p read kernel fetch) cr2=${fc64} rip=${fc64}" || fail "fetch exception line does not match nx ok fetch"
+printf '%s\n' "$clean" | grep -Eqx "exception: vector 14 #PF page fault err=${wex} \(p write kernel\) cr2=${wc64} rip=0xffffffff80[0-9a-f]{6}" || fail "write exception line does not match nx ok write"
+printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=${uex} (p read user fetch) cr2=${ucx} rip=${ucx}" || fail "user stack exception line does not match"
+printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=${dex} (p read user fetch) cr2=${dcx} rip=${dcx}" || fail "user data exception line does not match"
 if ! printf '%s\n' "$clean" | awk '
     /^nx map text / { if (!a) a=NR }
     /^nx ok efer$/ { if (a && !b) b=NR }
@@ -357,7 +363,7 @@ hh_hi=$((0xFFFFFFFF80600000))
 [ "$hh_rip" -ge "$hh_lo" ] && [ "$hh_rip" -lt "$hh_hi" ] || fail "rip is not in the higher half"
 [ "$hh_rsp" -ge "$hh_lo" ] && [ "$hh_rsp" -lt "$hh_hi" ] || fail "rsp is not in the higher half"
 printf '%s\n' "$clean" | grep -qx "hh ok cpu" || fail "hh cpu check missing"
-printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=0x00000000 cr2=0x00010000" || fail "retired low kernel address did not #PF"
+printf '%s\n' "$clean" | grep -Eqx "exception: vector 14 #PF page fault err=0x00000000 \(np read kernel\) cr2=0x0000000000010000 rip=0xffffffff80[0-9a-f]{6}" || fail "retired low kernel address did not #PF"
 printf '%s\n' "$clean" | grep -qx "hh ok low err=0x00000000 cr2=0x00010000" || fail "hh low probe mismatch"
 printf '%s\n' "$clean" | grep -qx "hh ok sched" || fail "scheduler did not continue after the user kernel read"
 hh_rd=$(printf '%s\n' "$clean" | sed -n 's/^hh ok read err=\(0x[0-9a-f]*\) cr2=\(0x[0-9a-f]*\)$/\1 \2/p' | head -1)
@@ -404,14 +410,14 @@ high=$(printf '%s\n' "$clean" | sed -n 's/^pmm high ok \(0x[0-9a-f]*\)$/\1/p' | 
 [ $((high)) -ge $((0x200000)) ] || fail "pmm high page $high is below 2MB"
 echo "ok   pmm ok, high page $high"
 printf '%s\n' "$clean" | grep -qx "user ok" || fail "ring 3 syscall did not print user ok"
-printf '%s\n' "$clean" | grep -qx "exception: vector 14 #PF page fault err=0x00000004 cr2=0x00010000" || fail "ring 3 kernel read did not #PF"
+printf '%s\n' "$clean" | grep -Eqx "exception: vector 14 #PF page fault err=0x00000004 \(np read user\) cr2=0x0000000000010000 rip=0x0000000000400[0-9a-f]{3}" || fail "ring 3 kernel read did not #PF"
 printf '%s\n' "$clean" | grep -qx "user blocked" || fail "user #PF was not reported"
 printf '%s\n' "$clean" | grep -qx "user returned" || fail "shell did not resume after user #PF"
 printf '%s\n' "$clean" | grep -qx "user leak" && fail "ring 3 read of kernel memory succeeded"
 printf '%s\n' "$clean" | grep -qx "user ok guard" || fail "user demo stack has no guard page below it"
 if ! printf '%s\n' "$clean" | awk '
     /^user ok$/ { if (!a) a=NR }
-    /^exception: vector 14 #PF page fault err=0x00000004 cr2=0x00010000$/ { if (a && !b) b=NR }
+    /^exception: vector 14 #PF page fault err=0x00000004 \(np read user\) cr2=0x0000000000010000 rip=0x0000000000400[0-9a-f][0-9a-f][0-9a-f]$/ { if (a && !b) b=NR }
     /^user blocked$/ { if (b && !c) c=NR }
     /^user returned$/ { if (c && !d) d=NR }
     END { exit !(a && b && c && d && a<b && b<c && c<d) }
@@ -455,6 +461,17 @@ set -- $vmx
 printf '%s\n' "$win" | grep -Eqx "exception: vector 14 #PF page fault err=0x00000000 \(np read kernel\) cr2=$1 rip=0xffffffff80[0-9a-f]{6}" \
     || fail "vm map: the read of $1 after unmap did not #PF (stale TLB?)"
 echo "ok   vm map: exists, notmapped, badva, nodir, huge, nomem; unmap devuelve el marco, #PF tras unmap (invlpg), tabla alta sin bit U; pmm free=$2"
+
+# VM-01: leer NULL desde anillo 0 es #PF no presente con CR2 0, y la página nula
+# no se mapea (ni por la identidad ni por demand_map).
+off=$(wc -c < "$SERIAL" | tr -d ' ')
+typewait "vm null" 100
+win=$(tail -c +$((off + 1)) "$SERIAL" | tr -d '\r')
+printf '%s\n' "$win" | grep -q '^vm fail' && fail "vm null: $(printf '%s\n' "$win" | grep '^vm fail' | head -1)"
+printf '%s\n' "$win" | grep -qx "vm ok null err=0x00000000 (np read kernel) cr2=0x0000000000000000" || fail "vm null: no 'vm ok null err=0x00000000 (np read kernel) cr2=0x0000000000000000'"
+printf '%s\n' "$win" | grep -qx "vm ok null pte=0 demand=badva" || fail "vm null: page 0 mapped or demand_map accepted it"
+printf '%s\n' "$win" | grep -Eqx "exception: vector 14 #PF page fault err=0x00000000 \(np read kernel\) cr2=0x0000000000000000 rip=0xffffffff80[0-9a-f]{6}" || fail "vm null: exception line missing"
+echo "ok   vm null: #PF (np read kernel) cr2=0, la página 0 sigue sin mapa, demand_map la niega (badva)"
 
 # Two address spaces and the PIT round-robin. `sched` returns to the
 # prompt; the spins are user-mode, so this waits longer than a shell command.

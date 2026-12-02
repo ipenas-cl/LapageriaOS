@@ -231,8 +231,11 @@ fn zero_va(va: i64) -> i64 {
     return 0;
 }
 
+// Zona de demanda del kernel: 0x200000 .. 0x8000000. Fuera de ella un #PF de
+// anillo 0 no se tapa con un marco nuevo: la página nula, la RAM baja (pilas,
+// tablas, VGA) y lo que pase de 128 MiB son errores del kernel.
 fn demand_zone(va: i64) -> i64 {
-    if (va < 0 || va >= 0x8000000) { return 0; }
+    if (va < 0x200000 || va >= 0x8000000) { return 0; }
     return 1;
 }
 
