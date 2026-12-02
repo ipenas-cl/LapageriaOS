@@ -4,7 +4,8 @@
 # Also checks that the PIT counter advances by 100 ticks in about one second,
 # that a later `ticks` read is larger, that keys sent with sendkey reach
 # COM1 as ASCII ("kB!", before Enter), that IRQ1 delivered keystrokes, and
-# that a deliberate #UD prints its exception line, that read_cr3 matches
+# that a deliberate ring-0 #UD (`ud2`) prints vector 6 and its RIP and returns
+# to the shell (EX-15), that read_cr3 matches
 # the bootloader page table, and that a read of unmapped 0x200000 prints
 # that address from CR2 and then the loaded byte 0x00000000.
 # Also checks the E820 map, alloc/free, a mapped page at or above 2MB,
@@ -586,7 +587,6 @@ typefs "trace off pf"
 typefs "trace off switch"
 echo "trace counters ok"
 
-# `ud2` deja la CPU en hlt. El disco tiene que correr antes.
 typeline disk
 disk_ok=0
 for _ in $(seq 50); do
@@ -1066,13 +1066,25 @@ typefs "echo vivo"
 tr -d '\r' < "$SERIAL" | grep -qx "vivo" || fail "shell did not answer after the ring overflow"
 echo "trace overflow ok"
 
-typeline ud2
-sleep 0.5
-if tr -d '\r' < "$SERIAL" | grep -q "exception: vector 6 #UD invalid opcode"; then
-    echo "ok   ud2 -> #UD"
-else
-    fail "no #UD exception message"
-fi
+# EX-15: #UD de anillo 0 con la sonda de `ud2` (ud_run, idt.lap). El manejador
+# imprime la línea de exc_report con el RIP en 64 bits, vuelve al comando (que
+# repite vec=6 y el mismo RIP) y el shell sigue: hay prompt y responde `echo`.
+# Los bytes de kernel.bin en ese RIP tienen que ser el ud2 (0F 0B). Antes de
+# EX-15 el comando dejaba la CPU en hlt: sin prompt, esta prueba falla.
+KBIN=$(dirname "$IMAGE")/kernel.bin
+[ -f "$KBIN" ] || fail "no $KBIN to check the #UD instruction"
+off=$(wc -c < "$SERIAL" | tr -d ' ')
+typefs "ud2"
+typefs "echo vivo ud"
+win=$(tail -c +$((off + 1)) "$SERIAL" | tr -d '\r')
+ud_rip=$(printf '%s\n' "$win" | sed -n 's/^exception: vector 6 #UD invalid opcode rip=\(0xffffffff80[0-9a-f]\{6\}\)$/\1/p' | head -1)
+[ -n "$ud_rip" ] || fail "ud2: no 'exception: vector 6 #UD invalid opcode rip=0xffffffff80......' line"
+printf '%s\n' "$win" | grep -qx "ud2 ok vec=6 rip=$ud_rip" || fail "ud2: no 'ud2 ok vec=6 rip=$ud_rip': the handler did not return to the command"
+printf '%s\n' "$win" | grep -q "kernel halted" && fail "ud2: the kernel halted"
+ud_bytes=$(od -An -tx1 -v -j "$((ud_rip - 0xffffffff80400000))" -N 2 "$KBIN" | tr -d ' \n')
+[ "$ud_bytes" = 0f0b ] || fail "ud2: bytes at rip $ud_rip in kernel.bin are [$ud_bytes], want 0f0b"
+printf '%s\n' "$win" | grep -qx "vivo ud" || fail "shell did not answer after ud2"
+echo "ok   ud2 (anillo 0, sonda): exception: vector 6 #UD invalid opcode rip=$ud_rip (0f0b en kernel.bin), vuelve al comando y el shell responde"
 
 # Mismo data.img, otro arranque. `quit` del monitor cierra el disco.
 stop_qemu

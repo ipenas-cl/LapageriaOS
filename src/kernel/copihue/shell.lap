@@ -83,7 +83,7 @@ fn cmd_help() -> i64 {
     puts("  tcp             sockets TCP: test, plant, stat\n");
     puts("  trace           sondas: ls on off dump count clear plant\n");
     puts("  traza           trazas desde anillo 3: ls on off dump count\n");
-    puts("  ud2             raise #UD and halt\n");
+    puts("  ud2             raise #UD, print vec and rip, return\n");
     puts("  reboot          reset the machine\n");
     return 0;
 }
@@ -458,10 +458,14 @@ fn run_command() -> i64 {
     if (cmd_is("tcp")) { cmd_tcp(); return 0; }
     if (cmd_is("trace")) { cmd_trace(); return 0; }
     if (cmd_is("traza")) { cmd_traza(); return 0; }
+    // EX-15: #UD de anillo 0 con la sonda de idt.lap (ud_run): el manejador
+    // imprime la línea de la excepción y vuelve acá; el kernel no se detiene.
     if (cmd_is("ud2")) {
         puts("raising #UD\n");
-        ud2();
-        puts("ud2 returned\n");
+        if (ud_run() == 0) { puts("ud2 fail returned\n"); return 0; }
+        puts("ud2 ok vec=6 rip=");
+        put_hex64(ud_rip);
+        puts("\n");
         return 0;
     }
     if (cmd_is("reboot")) {
