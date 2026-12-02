@@ -33,6 +33,14 @@ packed struct Tss {
 
 let tss: Tss;
 let gdt: [u8; 80];
+// VM-01: pila de #DF (TSS.ist1, puerta 8 con ist=1). Está en la .bss, en la
+// mitad alta que comparten todas las tablas: sirve aunque la pila del momento
+// haya caído en una guarda.
+let kdf_stack: [u8; 8192];
+
+fn kdf_top() -> i64 {
+    return ((&kdf_stack as i64) + 8192) & ~15;
+}
 
 // Ocho qwords: rip, rsp, rbp, rbx, r12-r15. save_context los llena.
 // restore_context los carga y salta. rip en 0: no hay shell esperando.
@@ -96,6 +104,7 @@ fn gdt_load() -> i64 {
         i = i + 1;
     }
     tss.rsp0 = 0x86000;
+    tss.ist1 = kdf_top();
     tss.iomap = 104;
     gdt_seg(0x08, 0xFFFF, 0x9A, 0xCF);
     gdt_seg(0x10, 0xFFFF, 0x92, 0xCF);

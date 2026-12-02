@@ -354,6 +354,93 @@ fn vm_null_test() -> i64 {
     return 1;
 }
 
+// `vm kguard`: las guardas de las pilas de anillo 0 (kguard_va, nx.lap) no
+// tienen hoja en la tabla baja, la del shell tampoco en la alta, #DF tiene su
+// pila (TSS.ist1, puerta 8 con ist=1) y leer la guarda bajo proc_rsp0[1] desde
+// anillo 0 es #PF no presente con cr2 en la guarda.
+fn vm_kguard_test() -> i64 {
+    if (kern_low_pt == 0 || kern_hh_pt == 0) {
+        puts("vm fail kguard init\n");
+        return 0;
+    }
+    let lo: *u64 = kern_low_pt as *u64;
+    let hi: *u64 = kern_hh_pt as *u64;
+    let g = 0;
+    while (g < kguard_n()) {
+        let va = kguard_va(g);
+        if ((lo[(va >> 12) & 511] & 1) != 0 || (nx_leaf(cr3_root(), va) & 1) != 0) {
+            puts("vm fail kguard mapped ");
+            put_hex(va);
+            puts("\n");
+            return 0;
+        }
+        // La página de arriba sigue siendo pila: presente.
+        if ((lo[((va >> 12) + 1) & 511] & 1) == 0) {
+            puts("vm fail kguard stack ");
+            put_hex(va + 4096);
+            puts("\n");
+            return 0;
+        }
+        g = g + 1;
+    }
+    if ((hi[(0x86000 >> 12) & 511] & 1) != 0) {
+        puts("vm fail kguard shell\n");
+        return 0;
+    }
+    let df: *IdtEntry = &idt[8];
+    let top = kdf_top();
+    if (df->ist != 1 || tss.ist1 != top || top <= (&kdf_stack as i64)) {
+        puts("vm fail kguard ist\n");
+        return 0;
+    }
+    if (vm_read_probe(0x60000) == 0) {
+        puts("vm fail kguard read=");
+        put_hex(vm_err);
+        puts("\n");
+        return 0;
+    }
+    if (vm_err != 0 || vm_cr2 != 0x60000) {
+        puts("vm fail kguard err=");
+        put_hex(vm_err);
+        puts("\n");
+        return 0;
+    }
+    puts("vm ok kguard err=");
+    put_hex(vm_err);
+    putc(' ');
+    pf_err_text(vm_err);
+    puts(" cr2=");
+    put_hex64(vm_cr2);
+    puts(" guards=");
+    put_int(kguard_n() + 1);
+    puts(" ist1=");
+    put_hex64(top);
+    puts("\n");
+    return 1;
+}
+
+// Recursión sin fin en anillo 0, en la pila del shell (vista alta, tope
+// 0xFFFFFFFF80090000). Cada marco ocupa 512 bytes y escribe en ellos.
+fn vm_deep(n: i64) -> i64 {
+    let pad: [u8; 512];
+    pad[0] = n as u8;
+    pad[511] = n as u8;
+    return vm_deep(n + 1) + pad[0] + pad[511];
+}
+
+// `vm kovf`: desborde de verdad. La pila del shell llega a la guarda
+// 0xFFFFFFFF80086000; el #PF no se puede apilar y es #DF, que corre en IST1,
+// imprime la excepción y detiene el kernel. Antes el desborde seguía en
+// silencio por 0x85xxx (la pila de TSS.rsp0). No vuelve (tests/qemu_vm_test.sh).
+fn vm_kovf() -> i64 {
+    puts("vm overflowing the kernel stack\n");
+    let r = vm_deep(0);
+    puts("vm kovf survived ");
+    put_int(r);
+    puts("\n");
+    return 0;
+}
+
 // `vm nullhalt`: lee NULL desde anillo 0 sin sonda, como un error de verdad del
 // kernel. Antes demand_map le daba un marco de ceros y el comando seguía; ahora
 // cpu_fault imprime el #PF y por qué no se demandó, y detiene el kernel. Como
@@ -383,6 +470,14 @@ fn cmd_vm() -> i64 {
         vm_null_test();
         return 0;
     }
-    puts("usage: vm map|null|nullhalt\n");
+    if (parse_pos + 5 < line_len && line[parse_pos] == 'k' && line[parse_pos + 1] == 'g') {
+        vm_kguard_test();
+        return 0;
+    }
+    if (parse_pos + 3 < line_len && line[parse_pos] == 'k' && line[parse_pos + 1] == 'o') {
+        vm_kovf();
+        return 0;
+    }
+    puts("usage: vm map|null|nullhalt|kguard|kovf\n");
     return 0;
 }

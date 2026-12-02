@@ -91,6 +91,23 @@ fn nx_phys(e: i64) -> i64 {
     return (e >> 12) << 12;
 }
 
+// Página de guarda de cada pila de anillo 0 (su página más baja):
+//   0x58000 bajo proc_rsp0[0] (tope 0x60000)
+//   0x60000 bajo proc_rsp0[1] (0x68000)   0x68000 bajo proc_sys[0] (0x70000)
+//   0x70000 bajo proc_sys[1] (0x78000)    0x78000 bajo la de syscall del shell (0x81000)
+//   0x81000 bajo TSS.rsp0 del shell (0x86000)
+//   0x86000 bajo la pila del shell (0x90000, se usa por la vista alta)
+fn kguard_n() -> i64 { return 7; }
+fn kguard_va(i: i64) -> i64 {
+    if (i == 0) { return 0x58000; }
+    if (i == 1) { return 0x60000; }
+    if (i == 2) { return 0x68000; }
+    if (i == 3) { return 0x70000; }
+    if (i == 4) { return 0x78000; }
+    if (i == 5) { return 0x81000; }
+    return 0x86000;
+}
+
 fn nx_split() -> i64 {
     if (nx_ranges() == 0) { return 0; }
     let pt = alloc_low_page();
@@ -124,6 +141,18 @@ fn nx_split() -> i64 {
     // desreferencia de NULL en anillo 0 es #PF no presente, y demand_map no la
     // mapea (demand_zone). El IVT y la BDA de la BIOS ya no se leen.
     p[0] = 0;
+    // VM-01: guardas de las pilas del kernel. Las pilas de anillo 0 son
+    // contiguas en la identidad baja; se quita la página más baja de cada una
+    // (kguard_va) y un desborde es #PF en vez de pisar a la vecina. La pila del
+    // shell (0xFFFFFFFF80090000 .. 0x86000) usa la vista alta: su guarda va en
+    // las dos tablas. El #PF de una pila sin espacio no se puede apilar: es #DF,
+    // que corre en su propia pila (TSS.ist1, gdt.lap).
+    let g = 0;
+    while (g < kguard_n()) {
+        p[(kguard_va(g) >> 12) & 511] = 0;
+        g = g + 1;
+    }
+    h[(0x86000 >> 12) & 511] = 0;
     kern_low_pt = pt;
     kern_hh_pt = hpt;
     let pd: *u64 = 0x3000;

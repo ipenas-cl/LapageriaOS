@@ -338,6 +338,10 @@ fn idt_init() -> i64 {
     set_gate(6, &exc6);
     set_gate(7, &exc7);
     set_gate(8, &exc8);
+    // #DF en la pila IST1 (kdf_stack, gdt.lap): un desborde de pila del kernel
+    // que cae en una guarda llega acá con una pila que sirve.
+    let df: *IdtEntry = &idt[8];
+    df->ist = 1;
     set_gate(9, &exc9);
     set_gate(10, &exc10);
     set_gate(11, &exc11);

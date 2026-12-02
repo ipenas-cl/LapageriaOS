@@ -473,6 +473,16 @@ printf '%s\n' "$win" | grep -qx "vm ok null pte=0 demand=badva" || fail "vm null
 printf '%s\n' "$win" | grep -Eqx "exception: vector 14 #PF page fault err=0x00000000 \(np read kernel\) cr2=0x0000000000000000 rip=0xffffffff80[0-9a-f]{6}" || fail "vm null: exception line missing"
 echo "ok   vm null: #PF (np read kernel) cr2=0, la página 0 sigue sin mapa, demand_map la niega (badva)"
 
+# VM-01: guardas bajo las pilas de anillo 0 y #DF con su pila IST1. Leer la
+# guarda bajo proc_rsp0[1] (0x60000) es #PF no presente.
+off=$(wc -c < "$SERIAL" | tr -d ' ')
+typewait "vm kguard" 100
+win=$(tail -c +$((off + 1)) "$SERIAL" | tr -d '\r')
+printf '%s\n' "$win" | grep -q '^vm fail' && fail "vm kguard: $(printf '%s\n' "$win" | grep '^vm fail' | head -1)"
+printf '%s\n' "$win" | grep -Eqx "vm ok kguard err=0x00000000 \(np read kernel\) cr2=0x0000000000060000 guards=8 ist1=0xffffffff80[0-9a-f]{6}" \
+    || fail "vm kguard: no 'vm ok kguard err=0x00000000 (np read kernel) cr2=0x0000000000060000 guards=8 ist1=...'"
+echo "ok   vm kguard: 8 guardas sin hoja (7 en la identidad baja, la del shell también en la vista alta), #PF en 0x60000, #DF con IST1"
+
 # Two address spaces and the PIT round-robin. `sched` returns to the
 # prompt; the spins are user-mode, so this waits longer than a shell command.
 # pf y switch quedan prendidas para cotejar los contadores al volver.
