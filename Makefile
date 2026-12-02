@@ -40,13 +40,13 @@
 # COPIHUE_COMMIT fija la etiqueta. COPIHUE=/ruta/copihue usa un binario local
 # y no clona el repositorio.
 #
-# Disco (imagen cruda de FLOPPY_SECTORS sectores de 512 bytes):
+# Disco (imagen cruda de DISK_SECTORS sectores de 512 bytes):
 #   LBA 0                         etapa 1 (boot.lap, copihue --boot, 512 bytes)
 #   LBA 1 .. STAGE2_SECTORS       etapa 2 en STAGE2_ORG
 #   LBA KERNEL_LBA ..             kernel (hasta KERNEL_MAX_SECTORS sectores),
 #                                 copiado a físico KERNEL_PHYS (0x400000),
 #                                 enlazado en 0xFFFFFFFF80400000
-#   LBA KERNEL_LBA+KERNEL_MAX_SECTORS .. FLOPPY_SECTORS-1   libre
+#   (DISK_SECTORS = KERNEL_LBA + KERNEL_SECTOR_CAP: no queda cola libre)
 # KERNEL_LBA es 1 + STAGE2_SECTORS. boot.lap tiene que contener los mismos
 # STAGE2_SECTORS y STAGE2_ORG, y el salto a STAGE2_ORG. stage2.lap contiene
 # `dq KERNEL_LBA` y el marcador `dw 0; // KERNEL_SECTORS`. La regla de la
@@ -60,12 +60,14 @@
 # KERNEL_SECTORS, escrito por make.
 #
 # SG-02: el tope ya no es la memoria convencional (antes 0x58000, por las
-# pilas fijas de 0x60000..0x90000). La imagen vive en una página de 2 MiB
-# de la ventana alta (PD alta [2], físico 0x400000..0x5FFFFF, VA
-# 0xFFFFFFFF80400000..): archivo + .bss tienen que caber ahí. Tope del
-# archivo: KERNEL_MAX_SECTORS = 2048 (1 MiB); el otro MiB queda para la
-# .bss. make suma los resb y resq de la .bss y falla si
-# KERNEL_PHYS + kernel.bin + .bss pasa de KERNEL_IMAGE_END. Ver
+# pilas fijas de 0x60000..0x90000). BOOT-02: la imagen vive en
+# KERNEL_IMAGE_MIB MiB de la ventana alta (PD alta [2], [3], ...; físico
+# 0x400000..KERNEL_IMAGE_END, VA 0xFFFFFFFF80400000..): archivo + .bss
+# tienen que caber ahí. La .bss no ocupa sectores (nasm -f bin no la
+# escribe; _start la pone a cero). Tope del archivo: KERNEL_MAX_SECTORS =
+# KERNEL_SECTOR_CAP (la región entera). make suma los resb y resq de la .bss
+# y falla si KERNEL_PHYS + kernel.bin + .bss pasa de KERNEL_IMAGE_END. La
+# etapa 2 y el cargador UEFI vuelven a validar el tamaño al arrancar. Ver
 # docs/higher-half.md.
 
 PROJECT_NAME = LapageriaOS
@@ -87,15 +89,42 @@ OS_IMAGE = $(BUILD_DIR)/lapageriaos.img
 STAGE2_ORG = 0x8200
 STAGE2_SECTORS = 8
 KERNEL_LBA = 9
-FLOPPY_SECTORS = 2880
-# Imagen en la página de 2 MiB 0x400000..0x5FFFFF (PD alta [2]).
-# KERNEL_MAX_SECTORS = 2048 sectores (1 MiB) de archivo; la .bss va después.
+# BOOT-02: la región de la imagen (archivo + .bss) mide KERNEL_IMAGE_MIB MiB
+# desde 0x400000, en páginas de 2 MiB de la PD alta ([2], [3], ...). De este
+# número salen todos los demás: el fin de imagen, el tope de sectores, el
+# tamaño del disco de arranque, el `dw ...; // KERNEL_SECTOR_CAP` de
+# stage2.lap y el `const KERNEL_IMAGE_MIB` de loader.lap y de paging.lap (las
+# reglas de abajo comprueban que coincidan). Par (páginas de 2 MiB), al menos
+# 4, y a lo más 14: stage2 compara los sectores con `>` con signo en u16
+# (tope 32767) y copia con INT 15h, base de 24 bits. 4 deja la imagen en
+# 0x400000..0x7FFFFF; OVMF usa 0x800000.. al arrancar (ver docs/higher-half.md).
+KERNEL_IMAGE_MIB = 4
+ifeq ($(filter 4 6 8 10 12 14,$(KERNEL_IMAGE_MIB)),)
+$(error KERNEL_IMAGE_MIB=$(KERNEL_IMAGE_MIB): tiene que ser par, entre 4 y 14)
+endif
 KERNEL_LOAD_ADDR := $(shell echo $$((0x400000)))
-KERNEL_IMAGE_END := $(shell echo $$((0x600000)))
+KERNEL_IMAGE_BYTES := $(shell echo $$(( $(KERNEL_IMAGE_MIB) * 1048576 )))
+KERNEL_IMAGE_END := $(shell echo $$(( $(KERNEL_LOAD_ADDR) + $(KERNEL_IMAGE_BYTES) )))
 KERNEL_LINK = 0xFFFFFFFF80400000
-KERNEL_SECTOR_CAP = 2048
-KERNEL_MAX_SECTORS := $(shell a=$$(($(FLOPPY_SECTORS)-$(KERNEL_LBA))); b=$(KERNEL_SECTOR_CAP); if [ $$a -lt $$b ]; then echo $$a; else echo $$b; fi)
+KERNEL_SECTOR_CAP := $(shell echo $$(( $(KERNEL_IMAGE_MIB) * 2048 )))
+# Disco de arranque: etapa 1, etapa 2 y la región entera del kernel. Antes era
+# un disquete de 2880 sectores, que ya no alcanza.
+DISK_SECTORS := $(shell echo $$(( $(KERNEL_LBA) + $(KERNEL_SECTOR_CAP) )))
+KERNEL_MAX_SECTORS := $(shell a=$$(($(DISK_SECTORS)-$(KERNEL_LBA))); b=$(KERNEL_SECTOR_CAP); if [ $$a -lt $$b ]; then echo $$a; else echo $$b; fi)
 KERNEL_MAX_BYTES := $(shell echo $$(( $(KERNEL_MAX_SECTORS) * 512 )))
+export KERNEL_IMAGE_MIB KERNEL_IMAGE_END
+
+# BOOT-02: KERNEL_PAD_KIB=N agrega N KiB de relleno (0xA5) al final de .data,
+# antes de la .bss, para probar un kernel grande (tests/qemu_bigkernel_test.sh,
+# siempre con BUILD_DIR aparte). Sin la variable el kernel es el de siempre: la
+# raíz es kernel.lap. Con ella, la raíz es una copia en $(BUILD_DIR) con los
+# import a src/ y un import más, pad.lap.
+KERNEL_PAD_KIB ?=
+ifneq ($(KERNEL_PAD_KIB),)
+KERNEL_ROOT = $(BUILD_DIR)/kernel_pad.lap
+else
+KERNEL_ROOT = $(KERNEL_SRC)/copihue/kernel.lap
+endif
 
 # Disco de datos, aparte de la imagen de arranque. 2048 sectores de
 # 512 bytes (1 MiB). QEMU lo cuelga como esclavo del IDE primario
@@ -197,6 +226,7 @@ $(STAGE2): $(BOOT_SRC)/stage2.lap $(KERNEL) $(COPIHUE) | $(BUILD_DIR)
 	  test $(KERNEL_LBA) -eq $$((1 + $(STAGE2_SECTORS))); \
 	  grep -q 'dq $(KERNEL_LBA);' $<; \
 	  grep -q 'dw 0; // KERNEL_SECTORS' $<; \
+	  grep -q '^    dw $(KERNEL_SECTOR_CAP); // KERNEL_SECTOR_CAP$$' $< || { echo "stage2.lap: el tope tiene que ser 'dw $(KERNEL_SECTOR_CAP); // KERNEL_SECTOR_CAP' (KERNEL_IMAGE_MIB=$(KERNEL_IMAGE_MIB))"; exit 1; }; \
 	  size=$$(wc -c < $(KERNEL) | tr -d ' '); \
 	  sectors=$$(( (size + 511) / 512 )); \
 	  echo "kernel.bin: $$size bytes, $$sectors sectors (max $(KERNEL_MAX_SECTORS))"; \
@@ -228,7 +258,16 @@ $(KERNEL): $(COPIHUE_KERNEL_SRC) $(COPIHUE) | $(BUILD_DIR)
 	    test "$$line" -gt "$$prev" || { echo "import $$base is out of order in $$root"; exit 1; }; \
 	    prev=$$line; \
 	  done
-	$(abspath $(COPIHUE)) --flat $(KERNEL_LINK) -S -o $(BUILD_DIR)/kernel.asm $(KERNEL_SRC)/copihue/kernel.lap
+	@grep -q '^const KERNEL_IMAGE_MIB = $(KERNEL_IMAGE_MIB);' $(KERNEL_SRC)/copihue/paging.lap || { echo "paging.lap no tiene const KERNEL_IMAGE_MIB = $(KERNEL_IMAGE_MIB);"; exit 1; }
+ifneq ($(KERNEL_PAD_KIB),)
+	@set -eu; \
+	  test "$(KERNEL_PAD_KIB)" -gt 0; \
+	  sed 's|^import "\([^/"]*\.lap\)";$$|import "$(abspath $(KERNEL_SRC))/copihue/\1";|' $(KERNEL_SRC)/copihue/kernel.lap > $(KERNEL_ROOT); \
+	  printf 'import "pad.lap";\n' >> $(KERNEL_ROOT); \
+	  printf '// BOOT-02: relleno de prueba, KERNEL_PAD_KIB=%s.\nsection ".data" {\n    data kernel_pad {\n        times %s db 0xA5;\n    }\n}\n' "$(KERNEL_PAD_KIB)" $$(( $(KERNEL_PAD_KIB) * 1024 )) > $(BUILD_DIR)/pad.lap; \
+	  echo "kernel: relleno de $(KERNEL_PAD_KIB) KiB en .data ($(KERNEL_ROOT))"
+endif
+	$(abspath $(COPIHUE)) --flat $(KERNEL_LINK) -S -o $(BUILD_DIR)/kernel.asm $(KERNEL_ROOT)
 	nasm -f bin -o $@ $(BUILD_DIR)/kernel.asm
 	@set -eu; \
 	  size=$$(wc -c < $@ | tr -d ' '); \
@@ -240,7 +279,7 @@ $(KERNEL): $(COPIHUE_KERNEL_SRC) $(COPIHUE) | $(BUILD_DIR)
 
 $(OS_IMAGE): $(BOOTLOADER) $(STAGE2) $(KERNEL) | $(BUILD_DIR)
 	@echo "Creating OS image..."
-	dd if=/dev/zero of=$@ bs=512 count=$(FLOPPY_SECTORS) status=none
+	dd if=/dev/zero of=$@ bs=512 count=$(DISK_SECTORS) status=none
 	dd if=$(BOOTLOADER) of=$@ conv=notrunc status=none
 	dd if=$(STAGE2) of=$@ bs=512 seek=1 conv=notrunc status=none
 	dd if=$(KERNEL) of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc status=none
@@ -475,6 +514,7 @@ ovmf-info:
 	@echo "OVMF_CODE=$(OVMF_CODE)"; echo "OVMF_VARS=$(OVMF_VARS)"; echo "OVMF_BIOS=$(OVMF_BIOS)"
 
 $(UEFI_STUB): src/uefi/loader.lap $(COPIHUE) | $(BUILD_DIR)
+	@grep -q '^const KERNEL_IMAGE_MIB = $(KERNEL_IMAGE_MIB);' $< || { echo "loader.lap no tiene const KERNEL_IMAGE_MIB = $(KERNEL_IMAGE_MIB);"; exit 1; }
 	mkdir -p $(UEFI_DIR)
 	$(abspath $(COPIHUE)) --flat 0x1000 --pic -S -o $(UEFI_DIR)/loader.asm $<
 	$(abspath $(COPIHUE)) --flat 0x1000 --pic -o $@ $<
@@ -557,6 +597,14 @@ qemu-test: $(OS_IMAGE)
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
 	$(TESTS_DIR)/qemu_cpu_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_cpu_test.sh $(OS_IMAGE) "-icount shift=4"
+	COPIHUE=$(abspath $(COPIHUE)) $(TESTS_DIR)/stage2_big_test.sh $(BUILD_DIR)
+	COPIHUE=$(abspath $(COPIHUE)) $(TESTS_DIR)/qemu_bigkernel_test.sh $(BUILD_DIR) $(KERNEL_IMAGE_MIB)
+
+# BOOT-02: solo el kernel grande (BIOS y UEFI) y los bordes de la etapa 2.
+.PHONY: qemu-bigkernel-test stage2-big-test
+qemu-bigkernel-test: $(KERNEL)
+	COPIHUE=$(abspath $(COPIHUE)) $(TESTS_DIR)/qemu_bigkernel_test.sh $(BUILD_DIR) $(KERNEL_IMAGE_MIB)
+stage2-big-test: $(OS_IMAGE)
 	COPIHUE=$(abspath $(COPIHUE)) $(TESTS_DIR)/stage2_big_test.sh $(BUILD_DIR)
 
 # Solo el arranque y las demos (tests/qemu_shell_test.sh): nx, hh, user, sched,
@@ -709,9 +757,11 @@ help:
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."
 	@echo "  make qemu-cpu-test  Solo la cuota de CPU por zona (tests/qemu_cpu_test.sh)."
+	@echo "  make qemu-bigkernel-test  Solo el kernel grande con relleno, BIOS y UEFI (tests/qemu_bigkernel_test.sh)."
+	@echo "  make stage2-big-test  Solo la carga hasta el tope y los bordes del marcador (tests/stage2_big_test.sh)."
 	@echo "  make debug      Igual que qemu, esperando gdb en tcp::1234."
 	@echo "  make clean      Borra build/."
 	@echo "  make help       Esta lista."
 	@echo ""
-	@echo "La etapa 2 pide ceil(tamaño de kernel.bin / 512) sectores (tope $(KERNEL_MAX_SECTORS))."
+	@echo "La etapa 2 pide ceil(tamaño de kernel.bin / 512) sectores (tope $(KERNEL_MAX_SECTORS), región de $(KERNEL_IMAGE_MIB) MiB)."
 	@echo "Compilador local: make COPIHUE=/ruta/al/copihue all"

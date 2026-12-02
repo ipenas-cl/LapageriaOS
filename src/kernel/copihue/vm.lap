@@ -210,7 +210,8 @@ fn vm_map_test() -> i64 {
         irq_restore(iflags);
         return vm_fail("badva", r_badva);
     }
-    r = map_page(hh_base() + 0x600000, b, 3 | pte_nx_bit());
+    // Justo pasado el fin de la región de la imagen (BOOT-02: kimg_end()).
+    r = map_page(hh_base() + kimg_end(), b, 3 | pte_nx_bit());
     if (r != MAP_E_BADVA) {
         irq_restore(iflags);
         return vm_fail("badva-hh", r);
