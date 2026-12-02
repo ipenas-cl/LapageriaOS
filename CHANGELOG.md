@@ -8,6 +8,13 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+EX-13b, pin de Copihue v0.45.6 (`b3c5d39`), desde v0.45.5. Agrega control de
+límites en arreglos globales (lectura, escritura, `&g[i]`, `gs[i].x`) y vuelve
+error `let x: i64 = P{...}` y `let q: *P = P{...}`. Todo el `.lap` compila sin
+cambios (la IDT es `[IdtEntry; 48]` con `limit = 48*16-1`: no hay escritura fuera
+de rango). `kernel.bin` sigue en 535886 bytes. `make qemu-test` pasa completo con
+OVMF 2025.11.
+
 UEFI: el cargador tolera páginas bajas que el firmware no suelta. OVMF 2025.11
 (Ubuntu 26.04, el nuevo `ubuntu-latest` de GitHub) deja una página de
 BootServicesData en 0x87000 y `AllocatePages` de 0x1000..0x9FFFF daba
