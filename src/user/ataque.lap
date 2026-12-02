@@ -20,6 +20,7 @@
 //   'r' div_raw(1, 0) (#DE por divisor cero)
 //   'm' rem_raw(1, 0) (#DE por divisor cero)
 //   'i' int 3 (la puerta de la IDT es DPL 0: da #GP, no #BP)
+//   'h' hlt, instrucción privilegiada (CPL 3: #GP con código 0)
 //
 // EX-04: la pila de un AXE1 está en 0x40F000 (tope 0x410000) con una guarda
 // sin mapa en 0x40E000, aparte de la página de E/S (0x401000).
@@ -185,6 +186,7 @@ fn attack(m: i64) {
         x = rem_raw(1, z);
     }
     if (m == 105) { int(3); }
+    if (m == 104) { hlt(); }
     if (m == 115) { x = deep(0); }
     if (m == 116) { x = *(0x40E000 as *u8); }
     if (m == 118) { sp_push(0x40E800); }
