@@ -18,6 +18,10 @@ literal de cadena en todos los modos y hace que el trap de un kernel (y el de
 de cadena indexados ni nombres que choquen con una `const`, y `kernel.bin`
 (553951 bytes), `stage2.bin` (2518), `boot.bin`, el cargador UEFI y los 20
 programas de usuario salen idénticos byte a byte a los de v0.45.7.
+`pmm_test_high` vuelve de `paging.lap` a `pmm.lap`, junto a `pmm_test`: usa
+`MAP_OK`, que se declara en `paging.lap` (importado después) y desde v0.45.9 se
+ve ahí (con v0.45.7: `use of undeclared variable 'MAP_OK'`). Deshace el rodeo
+de VM-01 / EX-14; `pmm`, `pmm high` y `pmm edge` dan lo mismo.
 
 BOOT-02, kernel grande por BIOS y por UEFI. La imagen (archivo + `.bss`) ya no
 es una sola página de 2 MiB: es una región de `KERNEL_IMAGE_MIB` MiB desde

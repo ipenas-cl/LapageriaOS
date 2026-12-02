@@ -268,23 +268,3 @@ fn demand_map(va: i64) -> i64 {
     zero_va(page);
     return MAP_OK;
 }
-
-// Segunda parte de `pmm` (pmm_test, pmm.lap): un marco de 2 MiB para arriba
-// solo se usa después de map_page.
-fn pmm_test_high() -> i64 {
-    let pa = alloc_high_page();
-    if (pa == 0) { puts("pmm high fail alloc\n"); return 0; }
-    if (pa < 0x200000) { puts("pmm high fail low\n"); return 0; }
-    if (map_page(0x300000, pa, 3 | pte_nx_bit()) != MAP_OK) { puts("pmm high fail map\n"); return 0; }
-    let p: *u8 = 0x300000;
-    p[0] = 0xAB;
-    p[4095] = 0xCD;
-    if (p[0] != 0xAB || p[4095] != 0xCD) { puts("pmm high fail write\n"); return 0; }
-    let old: i64 = 0;
-    if (unmap_page(0x300000, &old) != MAP_OK || old != pa) { puts("pmm high fail unmap\n"); return 0; }
-    if (free_page(pa) != PMM_OK) { puts("pmm high fail free\n"); return 0; }
-    puts("pmm high ok ");
-    put_hex(pa);
-    puts("\n");
-    return 0;
-}

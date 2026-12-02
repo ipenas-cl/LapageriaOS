@@ -242,8 +242,6 @@ fn page_is_free(pa: i64) -> i64 {
     return 0;
 }
 
-// pmm_test_high (mapea el marco) está en paging.lap: usa los MAP_*.
-
 fn pmm_test() -> i64 {
     let before = pmm_free;
     let a = alloc_page();
@@ -271,6 +269,28 @@ fn pmm_test() -> i64 {
     if (free_page(d) != PMM_OK || pmm_free != before) { puts("pmm fail restore\n"); return 0; }
     puts("pmm ok\n");
     return pmm_test_high();
+}
+
+// Segunda parte de `pmm`: un marco de 2 MiB para arriba solo se usa después de
+// map_page. Usa map_page y los MAP_* de paging.lap, que se importa después; desde
+// Copihue v0.45.9 una `const` se ve antes de su declaración, como las funciones
+// (en VM-01/EX-14 esta función tuvo que vivir en paging.lap).
+fn pmm_test_high() -> i64 {
+    let pa = alloc_high_page();
+    if (pa == 0) { puts("pmm high fail alloc\n"); return 0; }
+    if (pa < 0x200000) { puts("pmm high fail low\n"); return 0; }
+    if (map_page(0x300000, pa, 3 | pte_nx_bit()) != MAP_OK) { puts("pmm high fail map\n"); return 0; }
+    let p: *u8 = 0x300000;
+    p[0] = 0xAB;
+    p[4095] = 0xCD;
+    if (p[0] != 0xAB || p[4095] != 0xCD) { puts("pmm high fail write\n"); return 0; }
+    let old: i64 = 0;
+    if (unmap_page(0x300000, &old) != MAP_OK || old != pa) { puts("pmm high fail unmap\n"); return 0; }
+    if (free_page(pa) != PMM_OK) { puts("pmm high fail free\n"); return 0; }
+    puts("pmm high ok ");
+    put_hex(pa);
+    puts("\n");
+    return 0;
 }
 
 // Primer marco entre 1 MiB y 128 MiB que ningún tramo usable del E820 cubre
