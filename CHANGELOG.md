@@ -8,6 +8,15 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+IDT-01, interrupciones reales. Revisión de lo que ya estaba en la imagen:
+IDT de 48 entradas (`limit = 48*16-1`, vectores 0–47), excepciones 0–31 con
+vector y código de error (anillo 3 mata solo al proceso, anillo 0 detiene el
+kernel), PIC remapeado a 32–47, PIT a 100 Hz con `ticks`, IRQ1 con set 1 a
+ASCII, EOI y `sti`. No cambia código del kernel. `qemu_shell_test.sh` ahora
+afirma que `sendkey k`, `shift-b` y `shift-1` llegan a COM1 como `kB!` antes de
+Enter (antes solo se contaba `kbd_irqs`). `make qemu-test` da 236 `ok`;
+`kernel.bin` sigue en 535886 bytes y `stage2.bin` en 1990.
+
 EX-13b, pin de Copihue v0.45.6 (`b3c5d39`), desde v0.45.5. Agrega control de
 límites en arreglos globales (lectura, escritura, `&g[i]`, `gs[i].x`) y vuelve
 error `let x: i64 = P{...}` y `let q: *P = P{...}`. Todo el `.lap` compila sin
