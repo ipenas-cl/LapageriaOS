@@ -8,6 +8,16 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+EX-14, pin de Copihue v0.45.7 (`7c4e5f8`), desde v0.45.6. v0.45.7 comprueba el
+índice de `a[i] = v` sobre un arreglo local (trap en hosted o con `--checked`;
+con índice constante fuera de rango no compila) y vuelve error indexar un
+struct que no es arreglo. Todo el `.lap` compila sin cambios de código. Nada
+del árbol usa `--checked` ni hosted, así que ningún binario gana comprobaciones:
+`kernel.bin` (553925 bytes), `stage2.bin` (1990), `boot.bin`, el cargador UEFI
+y los programas de usuario salen idénticos byte a byte. `make qemu-test` da 243
+`ok`. Pedido nuevo en `docs/PEDIDOS_COPIHUE.md`: el trap de `--checked` es una
+salida por syscall de Linux y no sirve en el kernel.
+
 VM-01, memoria virtual y paginación (etapa 3). PMM: `free_page` devuelve
 `PMM_OK` o un error con nombre (`align`, `range`, `double`, `notowned`) y un
 segundo bitmap (`pmm_given`) hace que solo se libere lo que el PMM entregó
