@@ -1,27 +1,38 @@
 # Kernel en la mitad alta
 
-Desde SG-02 el kernel se enlaza en `0xFFFFFFFF80400000` y la etapa 2 lo copia al físico `0x400000`. Antes se enlazaba en `0xFFFFFFFF80010000` y se cargaba en `0x10000`, y ese `0x10000` no dejaba crecer el archivo: las pilas fijas de `0x60000` para arriba y el borde de 1 MiB limitaban imagen + `.bss` a `0x58000` (512 sectores). La base de la ventana sigue siendo `0xFFFFFFFF80000000`: PML4[511], PDPT[510], y la PD de `0x5000`, donde ahora [0] es la RAM baja (0..2 MiB, con la pila del shell) y [2] es la imagen (físico `0x400000`..`0x5FFFFF`, una página de 2 MiB). Esa dirección cabe en un desplazamiento con signo de 32 bits. Copihue v0.31.0 la acepta con `--flat`; no hay un pedido nuevo en [PEDIDOS_COPIHUE.md](PEDIDOS_COPIHUE.md) por la dirección.
+Desde SG-02 el kernel se enlaza en `0xFFFFFFFF80400000` y la etapa 2 lo copia al físico `0x400000`. Antes se enlazaba en `0xFFFFFFFF80010000` y se cargaba en `0x10000`, y ese `0x10000` no dejaba crecer el archivo: las pilas fijas de `0x60000` para arriba y el borde de 1 MiB limitaban imagen + `.bss` a `0x58000` (512 sectores). La base de la ventana sigue siendo `0xFFFFFFFF80000000`: PML4[511], PDPT[510], y la PD de `0x5000`, donde ahora [0] es la RAM baja (0..2 MiB, con la pila del shell) y desde BOOT-02 [2], [3], ... son la región de la imagen (físico `0x400000`..`0x7FFFFF` con `KERNEL_IMAGE_MIB = 4`: dos páginas de 2 MiB; antes era una sola, [2]). Esa dirección cabe en un desplazamiento con signo de 32 bits. Copihue v0.31.0 la acepta con `--flat`; no hay un pedido nuevo en [PEDIDOS_COPIHUE.md](PEDIDOS_COPIHUE.md) por la dirección.
 
 `0xFFFFFFFF80000000` es un `i64` negativo. `(va >> 39) & 511` igual da 511, y el índice de PDPT da 510. `hh_phys(va)` resta la base y recupera el físico. `kimg_phys()` (`0x400000`) y `kimg_va()` (`hh_base() + 0x400000`) están en `paging.lap`.
 
-## Layout del disco y de la carga (SG-02)
+## Layout del disco y de la carga (SG-02, BOOT-02)
 
-Imagen de arranque `build/lapageriaos.img`, 2880 sectores de 512 bytes (1,44 MB):
+Desde BOOT-02 todo sale de una constante del `Makefile`, `KERNEL_IMAGE_MIB` (hoy 4; par, entre 4 y 14): la región de la imagen es `0x400000`..`0x400000 + KERNEL_IMAGE_MIB MiB` (`KERNEL_IMAGE_END`, hoy `0x800000`), el tope del archivo es la región entera (`KERNEL_SECTOR_CAP = KERNEL_IMAGE_MIB · 2048` = 8192 sectores) y el disco de arranque mide `DISK_SECTORS = 9 + KERNEL_SECTOR_CAP` (antes era un disquete de 2880 sectores, que limitaba el kernel a 2871 sectores aunque el tope dijera otra cosa). `stage2.lap` (`dw 8192; // KERNEL_SECTOR_CAP`), `loader.lap` y `paging.lap` (`const KERNEL_IMAGE_MIB = 4;`) llevan el mismo número; `make` no compila si no coinciden.
+
+Imagen de arranque `build/lapageriaos.img`, 8201 sectores de 512 bytes (4198912 bytes):
 
 | LBA | Sectores | Contenido |
 |---|---|---|
 | 0 | 1 | etapa 1 (`boot.lap`) |
 | 1..8 | 8 | etapa 2 (`stage2.lap`, cargada en `0x8200`) |
-| 9..2056 | 2048 | región del kernel: `kernel.bin` ocupa el comienzo (`ceil(bytes / 512)`), el resto queda reservado |
-| 2057..2879 | 823 | libre |
+| 9..8200 | 8192 | región del kernel: `kernel.bin` ocupa el comienzo (`ceil(bytes / 512)`), el resto queda reservado |
 
-`KERNEL_MAX_SECTORS` del `Makefile` es `min(FLOPPY_SECTORS − 9, KERNEL_SECTOR_CAP)` = 2048 (1 MiB). Con este kernel: `kernel.bin` 239796 bytes = 469 sectores (LBA 9..477), `.bss` 22252 bytes; quedan 1579 de los 2048 sectores libres en la región (y 823 más después de ella). `make` rechaza (`kernel too large for stage 2`) un `kernel.bin` de más de 2048 sectores, y también uno cuyo archivo + `.bss` pase de `0x600000` (el fin de la página de 2 MiB de la imagen: queda 1 MiB para la `.bss`). Subir el tope más allá de 1 MiB de archivo pide una segunda entrada de PD (`0x600000`) y su división NX; ahora no hace falta.
+La `.bss` no ocupa sectores: `nasm -f bin` no la escribe en `kernel.bin` (el archivo es `.text` + `.data`) y `_start` (`kernel.lap`) la pone a cero entre `bss_start()` y `bss_end()`. Lo que limita es la memoria: archivo + `.bss` tienen que caber en la región. `make` rechaza `kernel too large for stage 2` (más sectores que el tope) y `kernel image and bss reach 0x..., past 0x800000`.
 
-Carga (stage2.lap): `INT 13h AH=42h` lee hasta 128 sectores (64 KiB) a `0x1000:0` (físico `0x10000`, el rebote) y `INT 15h AH=87h` copia ese trozo a `0x400000 + 64 KiB · k`. El destino es la base de 32 bits de un descriptor de esa llamada: no hace falta modo irreal ni código en `bits 32`. A20 ya está prendido. Después la etapa 2 arma la PD alta con [0] = `0x83` y [2] = `0x400083`, y salta con `jmp rax` a `0xFFFFFFFF80400000`. La región `0x10000`..`0x1FFFF` (el rebote) queda libre; `hh_retire` la saca de la tabla baja, así que leerla desde anillo 3 sigue siendo un `#PF` no presente (error `0x4`), como antes con la imagen.
+Carga (stage2.lap): primero valida el marcador `KERNEL_SECTORS` que escribe `make`: 0 imprime `Kernel empty!`, más que el tope (o con el bit 15 puesto: `>` es `setg`, con signo) imprime `Kernel size!`, y en los dos casos la etapa 2 se queda en `hlt` sin saltar. Después `INT 13h AH=42h` lee hasta 128 sectores (64 KiB) a `0x1000:0` (físico `0x10000`, el rebote) y `INT 15h AH=87h` copia ese trozo a `0x400000 + 64 KiB · k`. El destino es la base de 24 bits de un descriptor de esa llamada (el byte alto, `copy_gdt+28`, sube de `0x40` a `0x7F`): no hace falta modo irreal ni código en `bits 32`. A20 ya está prendido. Después la etapa 2 arma la PD alta con [0] = `0x83` y una entrada de 2 MiB por cada 4096 sectores del tope: [2] = `0x400083`, [3] = `0x600083`; y salta con `jmp rax` a `0xFFFFFFFF80400000`. El cargador UEFI hace lo mismo: rechaza `kernel.bin` vacío (`uefi: kernel.bin empty`) o mayor que la región (`uefi: kernel.bin too large, max=0x00400000`), los dos con `uefi: FAIL step=0x00000008 status=<tamaño>` y apagado; pide `KERNEL_IMAGE_MIB · 256` páginas en `0x400000` y llena las mismas entradas de PD. La región `0x10000`..`0x1FFFF` (el rebote) queda libre; `hh_retire` la saca de la tabla baja, así que leerla desde anillo 3 sigue siendo un `#PF` no presente (error `0x4`), como antes con la imagen.
 
-El PMM reserva toda la página de 2 MiB de la imagen (512 páginas; `pmm free` pasó de 32480 a 31968): así ninguna otra asignación puede quedar a la vez en esa página de la ventana alta del kernel y en un proceso. El disco de datos (`build/data.img`, [disco.md](disco.md)) y el sistema de archivos ([fs.md](fs.md)) no se tocan: son otro archivo, esclavo del IDE, y el layout de arriba es solo el de la imagen de arranque.
+El kernel deriva todo de `kimg_end()` y `kimg_pages2m()` (`paging.lap`): `hh_window` acepta `hh_base()` .. `hh_base() + kimg_end()`; `pmm_reserve_image` reserva la región entera (1024 páginas; si la `.bss` pasa del fin no reserva nada e imprime `pmm fail image`, ya no vuelve 0 en silencio); `nx_ranges` y `hh_retire` exigen la `.bss` dentro; `nx_split` arma una tabla de 4 KiB por cada página de 2 MiB (`kimg_pt[]`, `.text` sin escritura y el resto NX) y las cuelga en la PD alta [2 + k]; `vm map` prueba `badva` justo en `hh_base() + kimg_end()`; `pmm edge` suma `image-end -> notowned` (la última página de la región).
 
-Probado: `tests/stage2_big_test.sh` (lo corre `make qemu-test`) arma una imagen con la región llena, `kernel.bin` seguido de bytes aleatorios hasta 2048 sectores y la etapa 2 pidiendo 2048. El kernel llega al prompt (`hh on text=0xffffffff80400000`) y el volcado de la memoria física `0x480000`..`0x4FFFFF` (QEMU `pmemsave`, 512 KiB, 8 de los 16 trozos de 64 KiB) es idéntico a esos bytes del archivo. Los primeros 512 KiB de la región no se comparan: el kernel escribe en su `.data` y `.bss`, pero el arranque con ellos cargados sí pasó. Solo se corrió en QEMU 11.1.3 (TCG); INT 15h AH=87h en hardware real o con otro BIOS no se probó.
+Por qué 4 MiB y no más: el objetivo de BOOT-02 era al menos 4 MiB de imagen + `.bss`, y OVMF usa memoria fija desde `0x800000` (tablas de páginas y RAM temporal de SEC/PEI en la `.fdf` de OvmfPkgX64), así que `0x400000`..`0x7FFFFF` es lo que se probó por UEFI. Un valor mayor compila (hasta 14) pero no se probó por UEFI.
+
+El disco de datos (`build/data.img`, [disco.md](disco.md)) y el sistema de archivos ([fs.md](fs.md)) no se tocan: son otro archivo, esclavo del IDE, y el layout de arriba es solo el de la imagen de arranque.
+
+Probado (lo corre `make qemu-test`):
+
+- `tests/stage2_big_test.sh` lee el tope de `build/stage2.lap` (no es un número fijo de la prueba). Arma una imagen con `kernel.bin` seguido de bytes aleatorios hasta el tope (8192 sectores) y la etapa 2 pidiendo el tope: el kernel llega al prompt (`hh on text=0xffffffff80400000`) y la memoria física desde el primer múltiplo de 64 KiB después de archivo + `.bss` hasta `0x7FFFFF` (48 trozos con el kernel de hoy) es igual al archivo. Después una carga de alto (`cli; hlt; jmp -3` + aleatorio hasta el tope): los 64 trozos de 64 KiB iguales y RIP en la carga. Y los bordes del marcador: 1 se acepta (RIP en la carga); 0 muestra `Kernel empty!` en VGA; tope+1 y `0xFFFF` muestran `Kernel size!`; en los tres EIP queda en la etapa 2 y no hay prompt ni `hh on`.
+- `tests/qemu_bigkernel_test.sh` arma aparte (`make BUILD_DIR=build/kbig KERNEL_PAD_KIB=N`) un kernel con N KiB de relleno `0xA5` al final de `.data`, con N calculado para que el fin de imagen quede a 64 KiB del tope (hoy N = 3030: `kernel.bin` 3656671 bytes, 7142 sectores; `.bss` desde `0xFFFFFFFF8077CBE0` hasta `0xFFFFFFFF807EDCD4`). Por BIOS y por UEFI: prompt, `hh on`, `nx` con `wx=0 huge=0` y `leaves == code + nx`, `pmm edge` y `vm map ok`. Por BIOS además compara con `pmemsave` los bytes del archivo por encima de 2 MiB (físico `0x600000`..).
+- `tests/qemu_uefi_test.sh`: `kernel.bin` vacío y de tope+1 bytes fallan en el paso 8 con su línea y apagan; uno de exactamente el tope (carga de alto) se lee entero y salta.
+
+Solo se corrió en QEMU 11.1.3 (TCG, SeaBIOS y edk2 de Homebrew); INT 15h AH=87h en hardware real o con otro BIOS no se probó.
 
 ## Mapa
 
@@ -30,7 +41,7 @@ Probado: `tests/stage2_big_test.sh` (lo corre `make qemu-test`) arma una imagen 
 | Etapa 2 | `0x8200` | `0x8200` | Sigue. El salto ya ocurrió |
 | Tablas del arranque | `0x1000`..`0x5FFF` | igual | Siguen. CR3 es `0x1000` |
 | E820 | `0x8000` | `0x8000` | Sigue |
-| Imagen (`.text`, `.data`, `.bss`) | `0xFFFFFFFF80400000` + offset | `0x400000` + offset | Solo la ventana alta (nunca tuvo identidad baja) |
+| Imagen (`.text`, `.data`, `.bss`) | `0xFFFFFFFF80400000` + offset | `0x400000` + offset, hasta `KERNEL_IMAGE_END` (`0x800000`) | Solo la ventana alta (nunca tuvo identidad baja) |
 | Rebote de la etapa 2 (INT 13h) | `0x10000`..`0x1FFFF` | igual | Retirado de la tabla baja (`hh_retire`) |
 | VGA | `0xB8000` | `0xB8000` | Sigue, supervisor |
 | Página nula | `0x0`..`0xFFF` | — | Sin hoja desde VM-01 (`nx_split`): leer NULL en anillo 0 es `#PF` no presente |
@@ -57,7 +68,7 @@ El archivo mide 157775 bytes (`0x2684F`) y empieza en `_start` (`55 48 89 E5`). 
 
 GDT, IDT y TSS están en la `.bss`. `lgdt` y `lidt` reciben esa dirección alta. Al retirar la identidad, esas páginas dejan de estar en la tabla baja y el CPU las sigue por la ventana alta.
 
-> **SG-02.** Las secciones de abajo describen la mecánica con la imagen en `0x10000`. Hoy cambia esto: la imagen no tiene identidad baja (solo la PD alta [2] = `0x400083`, que `nx_split` parte en una tabla de 4 KiB con `.text` sin escritura y el resto NX); las dos tablas de la RAM baja (`kern_low_pt` y `kern_hh_pt`) llevan todo NX porque ya no hay código ahí; `nx_split` pide tres marcos bajos en vez de dos; y `hh_retire` retira de la tabla baja el rebote `0x10000`..`0x1FFFF`, no la imagen. La cuenta de hojas de la auditoría cambia (1521 hojas, 57 de código, 1464 NX en la corrida de SG-02); la prueba solo exige `leaves == code + nx`, `wx=0` y `huge=0`.
+> **SG-02.** Las secciones de abajo describen la mecánica con la imagen en `0x10000`. Hoy cambia esto: la imagen no tiene identidad baja (solo la PD alta [2] = `0x400083` y, desde BOOT-02, [3] = `0x600083`, que `nx_split` parte en una tabla de 4 KiB por página con `.text` sin escritura y el resto NX; pide un marco bajo más por cada 2 MiB); las dos tablas de la RAM baja (`kern_low_pt` y `kern_hh_pt`) llevan todo NX porque ya no hay código ahí; `nx_split` pide tres marcos bajos en vez de dos; y `hh_retire` retira de la tabla baja el rebote `0x10000`..`0x1FFFF`, no la imagen. La cuenta de hojas de la auditoría cambia (1521 hojas, 57 de código, 1464 NX en la corrida de SG-02); la prueba solo exige `leaves == code + nx`, `wx=0` y `huge=0`.
 
 ## Qué queda en identidad, y hasta cuándo
 
@@ -97,7 +108,7 @@ PML4[511] del proceso queda con el bit de acceso (bit 5) porque el kernel corre 
 
 ## Comando `hh`
 
-`hh` pide `nx_on` y la tabla alta. Imprime RIP y RSP con `put_hex64` y exige los dos dentro de la ventana de 2 MiB. Después comprueba que la hoja de `0x10000` no está presente, lee ese byte y espera `#PF` con error 0 y CR2 `0x10000` (`hh_kernel_fault` vuelve con `restore_context`, sin mapear). Copia a `0x400000` dos programas desnudos: uno lee `0xFFFFFFFF80010000` y otro, después de `syscall(11)`, lo escribe. El acceso es absoluto (`movzx` / `mov byte` con desplazamiento de 32 bits), así que los bytes copiados siguen apuntando al kernel. El segundo proceso imprime `hh ok sched` antes de su falta. Al volver, `nx_audit` tiene que dar `wx=0`, `huge=0` y `leaves == code + nx`. `nx` y `hh` sueltan sus procesos y restauran CR3 `0x1000` antes de auditar.
+`hh` pide `nx_on` y la tabla alta. Imprime RIP y RSP con `put_hex64` y exige los dos dentro de la ventana del kernel (`hh_window`: `hh_base()` .. `hh_base() + kimg_end()`). Después comprueba que la hoja de `0x10000` no está presente, lee ese byte y espera `#PF` con error 0 y CR2 `0x10000` (`hh_kernel_fault` vuelve con `restore_context`, sin mapear). Copia a `0x400000` dos programas desnudos: uno lee `0xFFFFFFFF80010000` y otro, después de `syscall(11)`, lo escribe. El acceso es absoluto (`movzx` / `mov byte` con desplazamiento de 32 bits), así que los bytes copiados siguen apuntando al kernel. El segundo proceso imprime `hh ok sched` antes de su falta. Al volver, `nx_audit` tiene que dar `wx=0`, `huge=0` y `leaves == code + nx`. `nx` y `hh` sueltan sus procesos y restauran CR3 `0x1000` antes de auditar.
 
 ## Qué se midió
 

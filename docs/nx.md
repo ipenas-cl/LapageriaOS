@@ -1,6 +1,8 @@
 # Bit NX y W^X
 
 > **SG-02:** desde esta versión la imagen está en el físico `0x400000` (VA `0xFFFFFFFF80400000`), no en `0x10000`; ver [higher-half.md](higher-half.md). Las direcciones de abajo son las de antes.
+>
+> **BOOT-02:** la imagen ya no es una sola página de 2 MiB sino la región `0x400000`..`KERNEL_IMAGE_END` (hoy 4 MiB: PD alta [2] y [3]). `nx_split` pide una tabla de 4 KiB por cada página de 2 MiB de la región (`kimg_pt[k]`, colgada en la PD alta [2 + k]), además de las dos de la RAM baja: con 4 MiB son cuatro marcos bajos. En cada tabla de la imagen, las páginas cuyo físico cae entero en `.text` llevan flags `1` y todas las demás (`.data`, `.bss` y lo que sobra de la región) `3` con el bit 63. La auditoría no cambia de regla (`wx=0`, `huge=0`, `leaves == code + nx`); solo suma 512 hojas NX por página de 2 MiB. `nx_ranges` y `hh_retire` exigen `__bss_end` dentro de la región (`kimg_end()`), no dentro de 2 MiB. `tests/qemu_bigkernel_test.sh` lo prueba con la `.bss` por encima de 3 MiB de imagen, por BIOS y por UEFI.
 
 QEMU arranca con `-cpu qemu64` (`make qemu`, `make debug`, `make qemu-test`, el humo de CI y `scripts/pre-commit.sh`). Ese modelo deja puesto el bit 20 de EDX en la hoja CPUID `0x80000001`. Sin ese bit el kernel no toca el MSR.
 

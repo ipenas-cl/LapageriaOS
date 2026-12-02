@@ -61,9 +61,12 @@ el prefijo `uefi:`:
    SimpleFileSystem)`; `OpenVolume`; `Open(L"kernel.bin")`. Es la ESP de la que
    salió el propio `BOOTX64.EFI`.
 2. Tamaño con `SetPosition(-1)` + `GetPosition` + `SetPosition(0)`. Acepta
-   1 byte a 1 MiB (el tope de `KERNEL_MAX_BYTES`).
-3. `AllocatePages(AllocateAddress, LoaderData, 512)` en `0x400000` (la página de
-   2 MiB del kernel) y `Read` directo ahí.
+   1 byte a `KERNEL_IMAGE_MIB` MiB (BOOT-02: hoy 4 MiB, la región entera; antes
+   1 MiB). Vacío: `uefi: kernel.bin empty`; mayor: `uefi: kernel.bin too large,
+   max=0x00400000`; los dos siguen con `uefi: FAIL step=0x00000008
+   status=<tamaño>` y apagan.
+3. `AllocatePages(AllocateAddress, LoaderData, KERNEL_IMAGE_MIB · 256)` en
+   `0x400000` (la región del kernel; antes 512 páginas) y `Read` directo ahí.
 4. `AllocatePages(AllocateAddress, …, 159)` en `0x1000..0x9FFFF`: tablas de
    páginas, mapa E820, trampolín y pila de stage2.
 5. `GetMemoryMap` + `ExitBootServices` con reintento de la clave (hasta 8).
@@ -76,8 +79,8 @@ el prefijo `uefi:`:
    descriptores de EFI → 16 entradas, 1 descartada (de más arriba de
    `0xE0000000`; no se imprimió cuál). `pmm.lap` solo usa los primeros 128 MiB.
 7. Arma en `0x1000..0x5FFF` las **mismas tablas que `stage2.lap`** (PML4[0] →
-   identidad de 0..2 MiB; PML4[511] → PDPT[510] → PD con 0..2 MiB y la imagen del
-   kernel, 2 MiB desde `0x400000`, en PD[2]).
+   identidad de 0..2 MiB; PML4[511] → PDPT[510] → PD con 0..2 MiB y la región del
+   kernel desde `0x400000`, una página de 2 MiB en PD[2], [3], ...).
 8. Copia un trampolín (`efi_tramp`, un `asm()` de Copihue) a `0x7000`, que está
    mapeado por identidad tanto en las tablas del firmware como en las nuevas (el
    código del PE no lo está en las nuevas). El trampolín pone la pila en
