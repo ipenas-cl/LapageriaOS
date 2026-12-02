@@ -108,13 +108,14 @@ fn trace_hit_z(id: i64, pid: i64, zone: i64, a0: i64, a1: i64) -> i64 {
     if (trace_lock() == 0) { return 0; }
     tr_count[id] = tr_count[id] + 1;
     let slot = tr_head & 63;
-    tr_ring[slot].time = ticks;
-    tr_ring[slot].id = id;
-    tr_ring[slot].pid = pid;
-    tr_ring[slot].zone = zone;
-    tr_ring[slot].a0 = a0;
-    tr_ring[slot].a1 = a1;
-    tr_ring[slot].tsc = rdtsc() as i64;
+    let e: *TrEv = &tr_ring[slot];
+    e->time = ticks;
+    e->id = id;
+    e->pid = pid;
+    e->zone = zone;
+    e->a0 = a0;
+    e->a1 = a1;
+    e->tsc = rdtsc() as i64;
     tr_head = (slot + 1) & 63;
     if (tr_used < 64) { tr_used = tr_used + 1; }
     else { tr_lost = tr_lost + 1; }
