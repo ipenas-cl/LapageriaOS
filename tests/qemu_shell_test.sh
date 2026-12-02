@@ -291,7 +291,9 @@ text_lo=$(($1)); text_hi=$(($2)); data_lo=$(($3)); data_hi=$(($4)); bss_lo=$(($5
 phys_text=$((text_lo - 0x80000000))
 phys_bss=$((bss_hi - 0x80000000))
 [ "$phys_text" -eq $((0x400000)) ] || fail "nx text is not physical 0x400000"
-[ "$phys_bss" -gt "$phys_text" ] && [ "$phys_bss" -le $((0x600000)) ] || fail "nx bss extends past the 2 MiB image page"
+# BOOT-02: el tope es el fin de la región de imagen (make exporta
+# KERNEL_IMAGE_END; 0x800000 con KERNEL_IMAGE_MIB=4 si se corre a mano).
+[ "$phys_bss" -gt "$phys_text" ] && [ "$phys_bss" -le $((${KERNEL_IMAGE_END:-0x800000})) ] || fail "nx bss extends past the kernel image region"
 # VM-01: err con su texto decodificado y cr2 en 64 bits (antes put_hex, 32 bits:
 # la dirección alta salía truncada).
 fetch=$(printf '%s\n' "$clean" | sed -n 's/^nx ok fetch err=\(0x[0-9a-f]*\) (p read kernel fetch) cr2=\(0x[0-9a-f]\{16\}\)$/\1 \2/p' | head -1)
@@ -433,7 +435,7 @@ clean=$(tr -d '\r' < "$SERIAL")
 pe_bad=$(printf '%s\n' "$clean" | grep '^pmm edge fail' | head -1)
 [ -z "$pe_bad" ] || fail "pmm edge: $pe_bad"
 for want in "zero -> notowned" "align -> align" "range -> range" "negative -> range" \
-            "free -> ok" "double -> double" "image -> notowned" "e820 -> notowned" \
+            "free -> ok" "double -> double" "image -> notowned" "image-end -> notowned" "e820 -> notowned" \
             "quota -> quota" "nomem -> nomem"; do
     printf '%s\n' "$clean" | grep -qx "pmm edge $want" || fail "pmm edge: missing 'pmm edge $want'"
 done

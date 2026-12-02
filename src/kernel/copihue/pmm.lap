@@ -108,22 +108,24 @@ fn pmm_mark_range(base: i64, len: i64) -> i64 {
 }
 
 // The image is copied to kimg_phys() (0x400000) by stage 2. .bss follows
-// kernel.bin and is not in the file. The whole 2 MiB page that holds the
-// image (PD[2] of the high window, kimg_phys() .. +2 MiB) belongs to the
-// kernel: file, .bss and the room to grow. Reserving all of it keeps the
-// PMM from handing out a frame that the high window also maps. make
-// rejects an image+bss past that page. Pages below 1MB are not managed.
+// kernel.bin and is not in the file. The whole image region (BOOT-02:
+// kimg_phys() .. kimg_end(), the 2 MiB pages from PD[2] of the high window)
+// belongs to the kernel: file, .bss and the room to grow. Reserving all of
+// it keeps the PMM from handing out a frame that the high window also maps.
+// make rejects an image+bss past the region. Pages below 1MB are not
+// managed. 1 if reserved; 0 if .bss ends past the region (nothing is
+// reserved and pmm_init says so: it is a failure, not a silent success).
 fn pmm_reserve_image() -> i64 {
     let a = kimg_phys();
     // bss_end es la dirección de enlace, en la mitad alta.
     let end = hh_phys(bss_end() as i64);
-    if (end > a + 0x200000) { return 0; }
-    let b = a + 0x200000;
+    if (end > kimg_end()) { return 0; }
+    let b = kimg_end();
     while (a < b) {
         pmm_take(a >> 12);
         a = a + 4096;
     }
-    return 0;
+    return 1;
 }
 
 fn pmm_init() -> i64 {
@@ -157,7 +159,7 @@ fn pmm_init() -> i64 {
         puts("e820 fallback 0x00100000-0x00200000\n");
         pmm_mark_range(0x100000, 0x100000);
     }
-    pmm_reserve_image();
+    if (pmm_reserve_image() == 0) { puts("pmm fail image\n"); }
     puts("pmm free=");
     put_int(pmm_free);
     puts(" base=");
@@ -292,7 +294,7 @@ fn pmm_e820_hole() -> i64 {
     let page = 32767;
     while (page >= 256) {
         let pa = page << 12;
-        let img = pa >= kimg_phys() && pa < kimg_phys() + 0x200000;
+        let img = pa >= kimg_phys() && pa < kimg_end();
         if (img == 0 && e820_usable(pa) == 0) { return pa; }
         page = page - 1;
     }
@@ -397,6 +399,8 @@ fn pmm_edge() -> i64 {
     if (pmm_edge_case("free", free_page(a), PMM_OK) == 0) { return 0; }
     if (pmm_edge_case("double", free_page(a), PMM_E_DOUBLE) == 0) { return 0; }
     if (pmm_edge_case("image", free_page(kimg_phys()), PMM_E_NOTOWNED) == 0) { return 0; }
+    // BOOT-02: la última página de la región también es de la imagen.
+    if (pmm_edge_case("image-end", free_page(kimg_end() - 4096), PMM_E_NOTOWNED) == 0) { return 0; }
     let hole = pmm_e820_hole();
     if (hole == 0) {
         puts("pmm edge fail e820 no hole\n");

@@ -34,22 +34,33 @@ fn hh_phys(va: i64) -> i64 {
     return va - hh_base();
 }
 
-// Ventana alta del kernel: base .. base + 6 MiB. Los primeros 2 MiB son
-// la RAM baja (pila del shell en 0xFFFFFFFF80090000, tablas); la imagen
-// está en la página de 2 MiB que empieza en kimg_phys() (PD alta [2]).
+// BOOT-02: región de la imagen (archivo + .bss) en MiB desde kimg_phys(). El
+// Makefile exige que sea su KERNEL_IMAGE_MIB (también stage2.lap y loader.lap
+// la mapean así). Todo lo que trata la imagen sale de kimg_end() y
+// kimg_pages2m(): ventana alta, reserva del PMM, división W^X.
+const KERNEL_IMAGE_MIB = 4;
+
+// Dónde la etapa 2 copia kernel.bin (Makefile KERNEL_LOAD_ADDR) y su
+// dirección virtual, que es hh_base() + kimg_phys() (Makefile KERNEL_LINK).
+fn kimg_phys() -> i64 { return 0x400000; }
+fn kimg_va() -> i64 { return hh_base() + kimg_phys(); }
+fn kimg_size() -> i64 { return KERNEL_IMAGE_MIB * 0x100000; }
+// Fin físico de la región (Makefile KERNEL_IMAGE_END), excluido.
+fn kimg_end() -> i64 { return kimg_phys() + kimg_size(); }
+// Páginas de 2 MiB de la región: PD alta [2] .. [2 + n - 1].
+fn kimg_pages2m() -> i64 { return KERNEL_IMAGE_MIB / 2; }
+
+// Ventana alta del kernel: base .. base + kimg_end(). Los primeros 2 MiB son
+// la RAM baja (pila del shell en 0xFFFFFFFF80090000, tablas); [1] está vacía;
+// la imagen ocupa las páginas de 2 MiB desde kimg_phys() (PD alta [2], ...).
 // Por debajo (más negativo) y por encima no entran. Una dirección >= 0
 // tampoco: 0xFFFFFFFF80000000 es el entero con signo más chico de esa
 // ventana.
 fn hh_window(va: i64) -> i64 {
     if (va < hh_base()) { return 0; }
-    if (va >= hh_base() + 0x600000) { return 0; }
+    if (va >= hh_base() + kimg_end()) { return 0; }
     return 1;
 }
-
-// Dónde la etapa 2 copia kernel.bin (Makefile KERNEL_LOAD_ADDR) y su
-// dirección virtual, que es hh_base() + kimg_phys() (Makefile KERNEL_LINK).
-fn kimg_phys() -> i64 { return 0x400000; }
-fn kimg_va() -> i64 { return hh_base() + 0x400000; }
 
 fn pte_nx_bit() -> i64 {
     let b = 1;

@@ -146,4 +146,56 @@ wait "$QPID" 2>/dev/null; QPID=""
 hasre '^uefi: FAIL step=0x00000004 status=0x[0-9a-f]{16}$' || fail "sin kernel.bin debía fallar en el paso 4 (Open) con un código de EFI"
 if has "LapageriaOS 0.8 (x86-64)"; then fail "sin kernel.bin NO debía haber banner del kernel"; fi
 echo "ok   sin kernel.bin: $(tr -d '\r' < "$SERIAL" | grep -E '^uefi: FAIL' | head -1), apaga y no finge un arranque"
+
+# --- 3. BOOT-02: bordes del tamaño de kernel.bin --------------------------------
+# El tope es la región de la imagen: KERNEL_IMAGE_MIB MiB (make lo exporta).
+CAP=$(( ${KERNEL_IMAGE_MIB:-4} * 1048576 ))
+CAPHEX=$(printf '0x%08x' "$CAP")
+# expect_reject <kernel.bin> <línea propia> <status>: falla en el paso 8 con esa
+# línea antes, apaga, y no hay salto ni banner.
+expect_reject() {
+    rm -rf "$TMP/esp3"
+    mkdir -p "$TMP/esp3/EFI/BOOT"
+    cp "$EFI" "$TMP/esp3/EFI/BOOT/BOOTX64.EFI"
+    cp "$1" "$TMP/esp3/kernel.bin"
+    start_qemu "$TMP/esp3"
+    for _ in $(seq 600); do
+        kill -0 "$QPID" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$QPID" 2>/dev/null; then fail "$2: QEMU no terminó (el cargador debía apagar)"; fi
+    wait "$QPID" 2>/dev/null; QPID=""
+    has "$2" || fail "falta '$2'"
+    has "uefi: FAIL step=0x00000008 status=$3" || fail "se esperaba 'uefi: FAIL step=0x00000008 status=$3'"
+    has "uefi: shutdown" || fail "$2: no apagó"
+    if has "uefi: ExitBootServices ok, jumping to kernel" || has "LapageriaOS 0.8 (x86-64)"; then
+        fail "$2: NO debía saltar al kernel"
+    fi
+    echo "ok   $2 / uefi: FAIL step=0x00000008 status=$3, apaga, sin salto ni banner"
+}
+: > "$TMP/empty.bin"
+expect_reject "$TMP/empty.bin" "uefi: kernel.bin empty" "0x00000000"
+head -c $((CAP + 1)) /dev/zero > "$TMP/over.bin"
+expect_reject "$TMP/over.bin" "uefi: kernel.bin too large, max=$CAPHEX" "$(printf '0x%08x' $((CAP + 1)))"
+
+# Exactamente el tope: se acepta. Una carga de alto (`cli; hlt; jmp -3` y ceros
+# hasta CAP): el cargador lee la región entera, sale de los servicios de
+# arranque y salta; RIP queda en 0xffffffff80400001..3.
+printf '\372\364\353\375' > "$TMP/cap.bin"
+head -c $((CAP - 4)) /dev/zero >> "$TMP/cap.bin"
+rm -rf "$TMP/esp3"
+mkdir -p "$TMP/esp3/EFI/BOOT"
+cp "$EFI" "$TMP/esp3/EFI/BOOT/BOOTX64.EFI"
+cp "$TMP/cap.bin" "$TMP/esp3/kernel.bin"
+start_qemu "$TMP/esp3"
+wait_for '^uefi: ExitBootServices ok, jumping to kernel$' 600 || fail "kernel.bin de $CAP bytes (el tope) no llegó al salto"
+has "$(printf 'uefi: esp kernel.bin size=0x%08x' "$CAP")" || fail "kernel.bin de $CAP bytes: tamaño mal leído"
+rip_ok=0
+for _ in $(seq 50); do
+    if echo "info registers" | socat - UNIX-CONNECT:"$MON" 2>/dev/null | tr -d '\r' | grep -Eq 'RIP=ffffffff8040000[123]'; then rip_ok=1; break; fi
+    sleep 0.1
+done
+[ "$rip_ok" -eq 1 ] || fail "kernel.bin de $CAP bytes: RIP no está en la carga de alto"
+stop_qemu
+echo "ok   kernel.bin de $CAP bytes (el tope): se lee entero, salta y RIP está en la carga"
 echo "ok   qemu_uefi_test"

@@ -8,28 +8,30 @@
 // SG-02: the kernel no longer lives under 1 MB. INT 13h reads at most
 // 128 sectors (64 KiB, offset 0) into the bounce buffer at 0x1000:0
 // (physical 0x10000), and INT 15h AH=87h copies that chunk to physical
-// 0x400000 + 64 KiB * k (the Makefile's KERNEL_PHYS). The total (up to
-// 2048 sectors = 1 MiB, Makefile KERNEL_MAX_SECTORS) is the marker
-// KERNEL_SECTORS. Conventional memory is not the limit any more: the
-// old 0x58000 ceiling came from the fixed stacks at 0x60000..0x90000.
-// The destination base is a 32-bit field of the INT 15h descriptor, so
-// the copy needs no unreal mode and no extra code in bits 32. `>`
-// compiles to setg (signed); the total has to stay <= 32767 for the
-// 128-sector cap to apply. 9 + 2048 still fits the 16-bit LBA word.
+// 0x400000 + 64 KiB * k (the Makefile's KERNEL_PHYS). The total is the
+// marker KERNEL_SECTORS. BOOT-02: it is checked here before any read: 0
+// prints "Kernel empty!", more than kern_cap (KERNEL_SECTOR_CAP, the whole
+// image region: KERNEL_IMAGE_MIB * 2048 sectors, 8192 = 4 MiB) or bit 15
+// set prints "Kernel size!", and both halt without booting. Conventional
+// memory is not the limit any more: the old 0x58000 ceiling came from the
+// fixed stacks at 0x60000..0x90000. The destination base is a 24-bit field
+// of the INT 15h descriptor (16 MiB), so the copy needs no unreal mode and
+// no extra code in bits 32. `>` compiles to setg (signed); the cap stays
+// <= 32767 (Makefile). 9 + cap still fits the 16-bit LBA word.
 //
 // What the kernel still requires from this file (qemu-test checks it):
 //   CR3 = 0x1000, PML4[0] = 0x2003, PDPT[0] = 0x3003, PD[0] = 0x83
 //   E820 count word at 0x8000, entries of 24 bytes at 0x8004
 //   GDT selectors 0x08/0x10 32-bit, 0x18/0x20 64-bit
 //   PML4[511] = 0x4003, PDPT[510] = 0x5003, HH PD[0] = 0x83 (RAM 0..2MB)
-//   HH PD[2] = 0x400083 (the kernel image: 2 MB at 0x400000, VA
-//   0xFFFFFFFF80400000)
+//   HH PD[2] = 0x400083, PD[3] = 0x600083, ... (the kernel image region:
+//   KERNEL_IMAGE_MIB at 0x400000, VA 0xFFFFFFFF80400000)
 //   stack 0xFFFFFFFF80090000, indirect jump to 0xFFFFFFFF80400000
 // The kernel is linked at 0xFFFFFFFF80400000 (`--flat`), which is the
 // frame it was copied to plus the higher-half base. A direct jmp does
 // not reach: the displacement does not fit in rel32. `jmp rax` does.
-// The 2 MB page of HH PD[2] is the only mapping of the image; there is
-// no low identity of it. The kernel splits it into 4 KB pages for W^X.
+// The 2 MB pages from HH PD[2] on are the only mapping of the image; there
+// is no low identity of it. The kernel splits them into 4 KB pages for W^X.
 // Do not add a `let` global here. --flat puts .bss before the address
 // calculation of an empty image only when it is empty; a global would
 // move _start off the first byte. Constants live in `data`.
@@ -61,6 +63,14 @@ data kern_packet {
 // propia y los de CS/SS del BIOS los llena el BIOS. Origen: límite 0xFFFF,
 // base 0x010000 (el rebote), acceso 0x93. Destino: la base 0..15 en +26,
 // la 16..23 en +28 (load_kernel la sube 0x01 por cada 64 KiB), acceso 0x93.
+// BOOT-02: tope del kernel en sectores, la región de imagen entera
+// (Makefile KERNEL_SECTOR_CAP = KERNEL_IMAGE_MIB * 2048; la regla de la etapa 2
+// exige esta línea tal cual). load_kernel rechaza un marcador en 0 o mayor que
+// este tope; setup_page_tables mapea una página de 2 MiB por cada 4096.
+data kern_cap {
+    dw 8192; // KERNEL_SECTOR_CAP
+}
+
 data copy_gdt {
     dq 0;
     dq 0;
@@ -81,6 +91,16 @@ data boot_msg {
 
 data disk_err_msg {
     db "Disk error!", 13, 10, 0;
+}
+
+// Dos causas, dos mensajes: marcador en 0 (no hay kernel que cargar) y
+// marcador mayor que el tope (no cabe en la región). Ninguno arranca.
+data kern_empty_msg {
+    db "Kernel empty!", 13, 10, 0;
+}
+
+data kern_size_msg {
+    db "Kernel size!", 13, 10, 0;
 }
 
 data no_lm_msg {
@@ -165,6 +185,13 @@ bits 16 naked fn enable_a20() {
 
 bits 16 naked fn load_kernel() {
     let total: u16 = *((kern_packet + 2) as *u16);
+    let cap: u16 = *((kern_cap + 0) as *u16);
+    // `>` es setg (con signo): un marcador con el bit 15 puesto sería
+    // negativo y pasaría la comparación, así que se rechaza antes. El tope
+    // es <= 32767 (Makefile).
+    if (total == 0) { jmp kernel_empty; }
+    if ((total & 0x8000) != 0) { jmp kernel_size; }
+    if (total > cap) { jmp kernel_size; }
     let lba: u16 = 9;
     let dst: u8 = 0x40;
     while (total != 0) {
@@ -272,12 +299,37 @@ bits 16 naked fn setup_page_tables() {
     *(0x1FF8 as *u32) = 0x4003;
     *(0x4FF0 as *u32) = 0x5003;
     *(0x5000 as *u32) = 0x83;
-    // Imagen del kernel: 2 MB desde 0x400000, VA 0xFFFFFFFF80400000.
-    *(0x5010 as *u32) = 0x400083;
+    // Imagen del kernel: la región entera desde 0x400000, VA
+    // 0xFFFFFFFF80400000. PD alta [2], [3], ...: una entrada de 2 MiB por
+    // cada 4096 sectores del tope (BOOT-02). Cada entrada es
+    // 0x400083 + 0x200000 * k: la palabra baja es 0x83 y la alta, 0x40 +
+    // 0x20 * k. El dword de arriba ya está en cero (rep_stosd).
+    let pde: u16 = 0x5010;
+    let hi: u16 = 0x40;
+    let left: u16 = *((kern_cap + 0) as *u16);
+    while (left != 0) {
+        *(pde as *u16) = 0x83;
+        *((pde + 2) as *u16) = hi;
+        pde = pde + 8;
+        hi = hi + 0x20;
+        left = left - 4096;
+    }
 }
 
 bits 16 naked fn disk_error() {
     si = disk_err_msg;
+    print_string();
+    while (1) { hlt(); }
+}
+
+bits 16 naked fn kernel_empty() {
+    si = kern_empty_msg;
+    print_string();
+    while (1) { hlt(); }
+}
+
+bits 16 naked fn kernel_size() {
+    si = kern_size_msg;
     print_string();
     while (1) { hlt(); }
 }

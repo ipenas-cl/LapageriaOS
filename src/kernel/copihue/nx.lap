@@ -66,8 +66,8 @@ fn nx_ranges() -> i64 {
     nx_bss_lo = section_start(".bss");
     nx_bss_hi = section_end(".bss");
     // El enlace es la mitad alta. El físico es esa dirección menos
-    // 0xFFFFFFFF80000000, y tiene que caber en la página de 2 MiB de la
-    // imagen (kimg_phys()).
+    // 0xFFFFFFFF80000000, y tiene que caber en la región de la imagen
+    // (kimg_phys() .. kimg_end()).
     if (hh_window(nx_text_lo) == 0) { return 0; }
     if (hh_window(nx_bss_hi - 1) == 0) { return 0; }
     let tlo = hh_phys(nx_text_lo);
@@ -83,9 +83,13 @@ fn nx_ranges() -> i64 {
     if (dhi > blo) { return 0; }
     if (bhi <= blo) { return 0; }
     if (tlo != kimg_phys()) { return 0; }
-    if (bhi > kimg_phys() + 0x200000) { return 0; }
+    if (bhi > kimg_end()) { return 0; }
     return 1;
 }
+
+// Tablas de 4 KiB de la imagen, una por página de 2 MiB (PD alta [2 + k]).
+// KERNEL_IMAGE_MIB va hasta 14: 7 tablas.
+let kimg_pt: [i64; 8];
 
 fn nx_phys(e: i64) -> i64 {
     return (e >> 12) << 12;
@@ -110,32 +114,50 @@ fn kguard_va(i: i64) -> i64 {
 
 fn nx_split() -> i64 {
     if (nx_ranges() == 0) { return 0; }
+    let npg = kimg_pages2m();
+    if (npg < 1 || npg > 7) { return 0; }
     let pt = alloc_low_page();
     let hpt = alloc_low_page();
-    let ipt = alloc_low_page();
-    if (pt == 0 || hpt == 0 || ipt == 0) { return 0; }
+    if (pt == 0 || hpt == 0) { return 0; }
+    // BOOT-02: una tabla por cada página de 2 MiB de la imagen.
+    let k = 0;
+    while (k < npg) {
+        kimg_pt[k] = alloc_low_page();
+        if (kimg_pt[k] == 0) { return 0; }
+        zero_va(kimg_pt[k]);
+        k = k + 1;
+    }
     zero_va(pt);
     zero_va(hpt);
-    zero_va(ipt);
     let nx = pte_nx_bit();
     let p: *u64 = pt as *u64;
     let h: *u64 = hpt as *u64;
-    let m: *u64 = ipt as *u64;
     let tlo = hh_phys(nx_text_lo);
     let thi = hh_phys(nx_text_hi);
-    let ibase = kimg_phys();
     let i = 0;
     while (i < 512) {
         // Los 2 MiB bajos (y su vista alta) ya no tienen código: todo
-        // lleva NX. El código está solo en la página de la imagen.
+        // lleva NX. El código está solo en la región de la imagen.
         let a = i << 12;
         p[i] = a | 3 | nx;
         h[i] = a | 3 | nx;
-        let ia = ibase + a;
-        let flags = 3 | nx;
-        if (ia >= tlo && ia + 4096 <= thi) { flags = 1; }
-        m[i] = ia | flags;
         i = i + 1;
+    }
+    // La imagen: .text sin escritura y ejecutable, el resto (.data, .bss y
+    // lo que sobra de la región) escribible y NX.
+    k = 0;
+    while (k < npg) {
+        let m: *u64 = kimg_pt[k] as *u64;
+        let ibase = kimg_phys() + k * 0x200000;
+        i = 0;
+        while (i < 512) {
+            let ia = ibase + (i << 12);
+            let flags = 3 | nx;
+            if (ia >= tlo && ia + 4096 <= thi) { flags = 1; }
+            m[i] = ia | flags;
+            i = i + 1;
+        }
+        k = k + 1;
     }
     // VM-01: la página nula (va 0..0xFFF) no está en la identidad. Una
     // desreferencia de NULL en anillo 0 es #PF no presente, y demand_map no la
@@ -158,10 +180,14 @@ fn nx_split() -> i64 {
     let pd: *u64 = 0x3000;
     pd[0] = pt | 3;
     // PD de la mitad alta, armada por la etapa 2 en 0x5000: [0] es la RAM
-    // baja y [2] la imagen (kimg_phys() = 0x400000).
+    // baja y [2], [3], ... la imagen (kimg_phys() = 0x400000).
     let hpd: *u64 = 0x5000;
     hpd[0] = hpt | 3;
-    hpd[2] = ipt | 3;
+    k = 0;
+    while (k < npg) {
+        hpd[2 + k] = kimg_pt[k] | 3;
+        k = k + 1;
+    }
     write_cr3(read_cr3());
     return 1;
 }
@@ -175,7 +201,7 @@ fn hh_retire() -> i64 {
     if (kern_low_pt == 0 || kern_hh_pt == 0) { return 0; }
     let lo = hh_phys(nx_text_lo);
     let hi = hh_phys(nx_bss_hi);
-    if (lo != kimg_phys() || hi <= lo || hi > kimg_phys() + 0x200000) { return 0; }
+    if (lo != kimg_phys() || hi <= lo || hi > kimg_end()) { return 0; }
     let p: *u64 = kern_low_pt as *u64;
     let a = 0x10000;
     while (a < 0x20000) {

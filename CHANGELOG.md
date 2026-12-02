@@ -8,6 +8,27 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+BOOT-02, kernel grande por BIOS y por UEFI. La imagen (archivo + `.bss`) ya no
+es una sola página de 2 MiB: es una región de `KERNEL_IMAGE_MIB` MiB desde
+`0x400000` (hoy 4, `0x400000`..`0x7FFFFF`, PD alta [2] y [3]), y de esa
+constante del `Makefile` salen el fin de imagen (`0x800000`), el tope del
+archivo (8192 sectores, antes 2048), el disco de arranque (9 + 8192 sectores,
+antes un disquete de 2880) y los números de `stage2.lap`, `loader.lap` y
+`paging.lap`, que `make` comprueba. La etapa 2 valida el marcador antes de leer
+(`Kernel empty!` con 0, `Kernel size!` sobre el tope o con el bit 15; antes
+arrancaba igual) y mapea una entrada de PD por cada 2 MiB. El cargador UEFI
+pide la región entera y rechaza `kernel.bin` vacío o mayor con dos líneas
+distintas antes de `uefi: FAIL step=0x00000008`. El kernel deriva la ventana
+alta, la reserva del PMM (que ahora informa `pmm fail image` en vez de volver
+en silencio), `nx_split` (una tabla por página de 2 MiB), `hh_retire` y `vm map`
+de `kimg_end()`; `pmm edge` suma `image-end`. La `.bss` ya no ocupaba sectores
+(la pone a cero `_start`). Pruebas: `tests/qemu_bigkernel_test.sh` (kernel con
+relleno, 3,6 MB de archivo y `.bss` por encima de 3 MiB, por BIOS y UEFI),
+`stage2_big_test.sh` con el tope leído de la etapa 2 y los bordes del marcador,
+y bordes de tamaño en `qemu_uefi_test.sh`. `stage2.bin` 1990 → 2518 bytes,
+`kernel.bin` 553925 → 553951, `.bss` 463028 → 463092. `make qemu-test` da 255
+`ok`.
+
 EX-14, pin de Copihue v0.45.7 (`7c4e5f8`), desde v0.45.6. v0.45.7 comprueba el
 índice de `a[i] = v` sobre un arreglo local (trap en hosted o con `--checked`;
 con índice constante fuera de rango no compila) y vuelve error indexar un
