@@ -243,13 +243,14 @@ interrupt fn irq_slave() {
 }
 
 fn set_gate(n: i64, handler: i64) -> i64 {
-    idt[n].off_lo = (handler & 0xFFFF) as u16;
-    idt[n].sel = 0x18;
-    idt[n].ist = 0;
-    idt[n].typ = 0x8E;
-    idt[n].off_mid = ((handler >> 16) & 0xFFFF) as u16;
-    idt[n].off_hi = (handler >> 32) as u32;
-    idt[n].zero = 0;
+    let g: *IdtEntry = &idt[n];
+    g->off_lo = (handler & 0xFFFF) as u16;
+    g->sel = 0x18;
+    g->ist = 0;
+    g->typ = 0x8E;
+    g->off_mid = ((handler >> 16) & 0xFFFF) as u16;
+    g->off_hi = (handler >> 32) as u32;
+    g->zero = 0;
     return 0;
 }
 
