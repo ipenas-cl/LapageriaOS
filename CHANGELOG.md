@@ -8,6 +8,26 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+VM-01, memoria virtual y paginación (etapa 3). PMM: `free_page` devuelve
+`PMM_OK` o un error con nombre (`align`, `range`, `double`, `notowned`) y un
+segundo bitmap (`pmm_given`) hace que solo se libere lo que el PMM entregó
+(antes liberar la imagen o un hueco del E820 lo metía al pool); `alloc_page`
+sigue dando pa o 0 y deja `nomem` o `quota` en `pmm_last_err`. `map_in` ya no
+pisa una hoja presente (`exists`) y separa `badva`, `nodir`, `huge`, `nomem`;
+`unmap_in` da `notmapped` y devuelve el marco que estaba; `protect_in` cambia
+permisos; una tabla nueva de la mitad alta entra sin bit de usuario. El `#PF`
+se imprime con el código decodificado y CR2/RIP en 64 bits (antes CR2 salía
+truncado). La página 0 ya no está en la identidad baja y `demand_map` solo
+cubre `0x200000`..`0x7FFFFFF`: leer NULL en anillo 0 detiene el kernel con
+diagnóstico (antes devolvía el IVT). Guardas sin hoja bajo las pilas de
+anillo 0 y `#DF` en su propia pila (`TSS.ist1`): un desborde imprime `#DF`
+en vez de un triple fault. Comandos `pmm edge`, `vm map`, `vm null`,
+`vm kguard`, `vm nullhalt`, `vm kovf`; `tests/qemu_vm_test.sh` nuevo; ataque
+`h` (hlt desde anillo 3, `#GP` 0) en `zatk`. `stage2_big_test.sh` compara el
+MiB entero con una carga de alto, porque `kernel.bin` + `.bss` ya no dejan un
+trozo intacto. `make qemu-test` da 243 `ok` (antes 236); `kernel.bin` pasa
+de 535886 a 553925 bytes; `stage2.bin` sigue en 1990.
+
 IDT-01, interrupciones reales. Revisión de lo que ya estaba en la imagen:
 IDT de 48 entradas (`limit = 48*16-1`, vectores 0–47), excepciones 0–31 con
 vector y código de error (anillo 3 mata solo al proceso, anillo 0 detiene el

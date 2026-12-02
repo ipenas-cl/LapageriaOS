@@ -33,9 +33,11 @@ Probado: `tests/stage2_big_test.sh` (lo corre `make qemu-test`) arma una imagen 
 | Imagen (`.text`, `.data`, `.bss`) | `0xFFFFFFFF80400000` + offset | `0x400000` + offset | Solo la ventana alta (nunca tuvo identidad baja) |
 | Rebote de la etapa 2 (INT 13h) | `0x10000`..`0x1FFFF` | igual | Retirado de la tabla baja (`hh_retire`) |
 | VGA | `0xB8000` | `0xB8000` | Sigue, supervisor |
-| Pilas de proceso, syscall y `TSS.rsp0` | `0x60000`, `0x68000`, `0x70000`, `0x78000`, `0x81000`, `0x86000` | igual | Siguen, supervisor, NX |
-| Pila del shell | `0xFFFFFFFF80090000` | `0x90000` | Las dos vistas; RSP usa la alta |
-| Heap de demanda | `0x200000` en adelante | el marco que asigne el PMM | NX, anillo 0, por debajo de 128 MB |
+| Página nula | `0x0`..`0xFFF` | — | Sin hoja desde VM-01 (`nx_split`): leer NULL en anillo 0 es `#PF` no presente |
+| Pilas de proceso, syscall y `TSS.rsp0` | `0x60000`, `0x68000`, `0x70000`, `0x78000`, `0x81000`, `0x86000` | igual | Siguen, supervisor, NX. Desde VM-01 la página más baja de cada una es una guarda sin hoja: `0x58000`, `0x60000`, `0x68000`, `0x70000`, `0x78000`, `0x81000` (cada pila pierde 4 KiB) |
+| Pila del shell | `0xFFFFFFFF80090000` | `0x90000` | Las dos vistas; RSP usa la alta. Guarda `0x86000` sin hoja en las dos tablas (VM-01) |
+| Pila de `#DF` | `kdf_stack` (`.bss`, 8 KiB) | en la imagen | `TSS.ist1`; la puerta 8 tiene `ist=1` (VM-01) |
+| Heap de demanda | `0x200000`..`0x7FFFFFF` | el marco que asigne el PMM | NX, anillo 0. Desde VM-01 `demand_map` solo cubre ese tramo (`demand_zone`); fuera de él un `#PF` de anillo 0 imprime el motivo y detiene el kernel |
 | MMIO e1000 | `0x10000000` | igual | Fuera de esta ventana |
 | Código y pila de usuario | `0x400000`, `0x401000`, `0x402000` | marcos del PMM | Mitad baja, bit de usuario |
 | Página privada de `sched` | `0x500000` | un marco | Mitad baja, bit de usuario |
