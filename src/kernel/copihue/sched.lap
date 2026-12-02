@@ -419,9 +419,17 @@ fn release_proc(pi: i64) -> i64 {
     let i = 0;
     while (i < n) {
         let pa = proc_pages[pi * 32 + i];
-        if (free_page(pa) != 0 && page_is_free(pa) != 0) {
+        let r = free_page(pa);
+        if (r == PMM_OK && page_is_free(pa) != 0) {
             f = f + 1;
             released_ok = released_ok + 1;
+        } else {
+            // Una página registrada que el PMM no acepta es un error del kernel.
+            puts("pmm free fail pa=");
+            put_hex64(pa);
+            puts(" err=");
+            puts(pmm_err_name(r));
+            puts("\n");
         }
         i = i + 1;
     }

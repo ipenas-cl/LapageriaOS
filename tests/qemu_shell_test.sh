@@ -420,6 +420,24 @@ if ! printf '%s\n' "$clean" | awk '
 fi
 echo "ok   user syscall, #PF on kernel read, returned to shell"
 
+# VM-01: bordes del PMM. Cada caso con su propio código (no un 0 para todo), el
+# agotamiento hasta nomem y la vuelta del pool a la misma cuenta.
+typewait "pmm edge" 600
+clean=$(tr -d '\r' < "$SERIAL")
+pe_bad=$(printf '%s\n' "$clean" | grep '^pmm edge fail' | head -1)
+[ -z "$pe_bad" ] || fail "pmm edge: $pe_bad"
+for want in "zero -> notowned" "align -> align" "range -> range" "negative -> range" \
+            "free -> ok" "double -> double" "image -> notowned" "e820 -> notowned" \
+            "quota -> quota" "nomem -> nomem"; do
+    printf '%s\n' "$clean" | grep -qx "pmm edge $want" || fail "pmm edge: missing 'pmm edge $want'"
+done
+pe=$(printf '%s\n' "$clean" | sed -n 's/^pmm edge ok frames=\([0-9][0-9]*\) hole=\(0x[0-9a-f]\{16\}\)$/\1 \2/p' | head -1)
+[ -n "${pe:-}" ] || fail "no 'pmm edge ok frames=N hole=0x...' line"
+set -- $pe
+[ "$1" -gt 256 ] || fail "pmm edge drained only $1 frames"
+[ $(($2)) -ge $((0x100000)) ] && [ $(($2)) -lt $((0x8000000)) ] || fail "pmm edge hole $2 is not between 1 MiB and 128 MiB"
+echo "ok   pmm edge: notowned (marco 0, imagen, hueco E820 $2), align, range, double, quota y nomem distintos; $1 marcos agotados y devueltos"
+
 # Two address spaces and the PIT round-robin. `sched` returns to the
 # prompt; the spins are user-mode, so this waits longer than a shell command.
 # pf y switch quedan prendidas para cotejar los contadores al volver.
