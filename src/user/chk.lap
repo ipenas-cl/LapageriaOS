@@ -1,0 +1,57 @@
+// El trap de límites de `--checked` en anillo 3 (EX-15). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --checked --sizes -o chk.axe chk.lap
+//
+// Desde Copihue v0.45.9, en `--flat` (y `--freestanding`, `--boot`) cada trap
+// de límites es un `ud2`; antes era la salida de Linux (`write` + `exit` por
+// `syscall`), que en este kernel entraba como una syscall cualquiera.
+//
+// Imprime `chk go` y escribe en un arreglo local de 4 con el índice 7, que sale
+// de un global para que no se pliegue (un índice constante fuera de rango no
+// compila). El chequeo tiene que atrapar: #UD (vector 6) con el RIP en el ud2
+// de ese chequeo, y el kernel mata solo a este proceso. Si la escritura pasara,
+// imprime `chk survived`. Sin cadenas: la salida va por la syscall 1.
+
+let k: i64 = 7;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn poke(i: i64) -> i64 {
+    let a: [i64; 4];
+    a[i] = 5;
+    return a[0];
+}
+
+fn chk_main() {
+    emit(99);
+    emit(104);
+    emit(107);
+    emit(32);
+    emit(103);
+    emit(111);
+    emit(10);
+    poke(k);
+    emit(99);
+    emit(104);
+    emit(107);
+    emit(32);
+    emit(115);
+    emit(117);
+    emit(114);
+    emit(118);
+    emit(105);
+    emit(118);
+    emit(101);
+    emit(100);
+    emit(10);
+}
+
+naked fn _start() {
+    chk_main();
+    rax = 5;
+    syscall();
+    hlt();
+}

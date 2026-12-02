@@ -138,6 +138,29 @@ printf '%s\n' "$out" | grep -qx "exit pid=1 freed=9" || fail "exec cal no devolv
 printf '%s\n' "$out" | grep -q "user killed" && fail "exec cal: lo mataron: $out"
 echo "ok   exec cal: const N en [T; N] y align(4096) let (datos en 0x401000, bss en 0x402000), freed=9"
 
+# 2c. EX-15: el trap de límites de --checked (Copihue v0.45.9) es un ud2. `chk`
+# escribe fuera de un arreglo local de 4 con un índice variable: tiene que morir
+# con #UD (vector 6), la línea de la excepción con el mismo RIP justo antes de
+# `user killed`, y en ese RIP de build/chk.axe (cabecera AXE2 de 32 bytes) tiene
+# que estar el ud2 (0F 0B). Con v0.45.7 el trap era `write` + `exit` por syscall.
+CHK_AXE=$(dirname "$IMAGE")/chk.axe
+[ -f "$CHK_AXE" ] || fail "no $CHK_AXE"
+typewait "exec chk" 600
+out=$(since "exec chk")
+printf '%s\n' "$out" | grep -qx "chk go" || fail "exec chk no arrancó: $out"
+printf '%s\n' "$out" | grep -q "chk survived" && fail "exec chk: la escritura fuera de rango pasó: $out"
+chk_kill=$(printf '%s\n' "$out" | grep '^user killed ' || true)
+printf '%s\n' "$chk_kill" | grep -Eqx 'user killed pid=1 vec=6 err=0x00000000 addr=0x0000000000400[0-9a-f]{3}' || fail "exec chk: se esperaba un #UD de anillo 3: [$chk_kill] $out"
+chk_rip=${chk_kill##* addr=}
+printf '%s\n' "$out" | awk -v e="exception: vector 6 #UD invalid opcode rip=$chk_rip" -v k="$chk_kill" '
+    prev == e && $0 == k { ok = 1 } { prev = $0 } END { exit !ok }
+' || fail "exec chk: falta 'exception: vector 6 #UD invalid opcode rip=$chk_rip' antes de user killed: $out"
+chk_bytes=$(od -An -tx1 -v -j "$((chk_rip - 0x400000 + 32))" -N 2 "$CHK_AXE" | tr -d ' \n')
+[ "$chk_bytes" = 0f0b ] || fail "exec chk: bytes en rip $chk_rip de chk.axe [$chk_bytes], se esperaba 0f0b"
+typewait "echo vivo chk" 50
+has "vivo chk" || fail "el shell no respondió después de exec chk"
+echo "ok   exec chk (--checked): el trap de límites es ud2, #UD vector 6 rip=$chk_rip (0f0b en chk.axe), muere solo el proceso y el shell responde"
+
 # 3. Zonas: cupo justo (9) y cupo corto (8).
 typewait "zone create p 9" 200
 typewait "zone exec p pag2" 900

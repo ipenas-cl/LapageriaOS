@@ -306,3 +306,11 @@ AXE2 de 3 páginas con `const N = 8;` como largo de `[u8; N]` (globales y local)
 y dos `align(4096) let`: `tab` (con valor) en `0x401000` y `zbuf` (bss) en
 `0x402000`. `--sizes` dice `data_at=0x401000` y `bss_at=0x402000`, y el programa
 las lee por nombre y por dirección. Imprime `cal ok` y devuelve 9 páginas.
+
+`src/user/chk.lap` (EX-15; `exec axe2plant` lo escribe como `chk`; `exec chk`)
+es el único programa del árbol compilado con `--checked` (`--flat 0x400000
+--axe2 --checked`). Con Copihue v0.45.9 el trap de límites de un `--flat` es un
+`ud2`: `chk` imprime `chk go`, escribe en un arreglo local de 4 con el índice 7
+(de un global) y muere con `exception: vector 6 #UD invalid opcode rip=...` y
+`user killed pid=1 vec=6 ... addr=...`, con el RIP en ese `ud2`. Si la
+escritura pasara, imprimiría `chk survived`.
