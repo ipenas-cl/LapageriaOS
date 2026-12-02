@@ -1,63 +1,77 @@
-# EX-13: pin de Copihue v0.45.5 (desde v0.45.1)
+# IDT-01: interrupciones reales (IDT, PIC, PIT, teclado)
 
-Rama `ex-13-copihue-0455`, base `origin/main` 30c28a5. Copihue v0.45.5, commit
-`41bfa50449aa9d0ad5fe15c7fee7750bebd0a379` (salta v0.45.2–v0.45.4). Tras borrar
-`build/copihue` y correr `make`, `git -C build/copihue rev-parse HEAD` devolvió
-ese commit.
+Rama `idt-01-pit-teclado`, base `origin/main` 43f82c3 (EX-13b). Copihue
+v0.45.6, commit `b3c5d39c3597e096db4d40d5dc64c3573927329c`: `git -C
+build/copihue rev-parse HEAD` devolvió ese commit antes de la corrida final.
+
+## Revisión: lo que ya estaba y se reutilizó
+
+Al revisar `main`, los puntos 1–5 ya estaban hechos y probados. No se tocó
+código del kernel.
+
+- `src/kernel/copihue/idt.lap`: `idt: [IdtEntry; 48]`, `idtr.limit = 48*16-1`,
+  puertas de 64 bits con selector 0x18. Excepciones 0–31 con `interrupt fn`
+  (`PfFrame` para las que traen código de error: 8, 10–14, 17, 21, 29, 30).
+  `exc_report` imprime vector, nombre, `err=` y, en #PF, `cr2=`. `user_exc`
+  mata solo al proceso si viene de anillo 3; `cpu_fault` detiene el kernel en
+  anillo 0 (NMI, #DF y #MC siempre fatales). El arreglo cubre 0–47: `idt[32]`
+  y `idt[33]` están dentro de rango.
+- `pic_remap`: maestro a 32, esclavo a 40, máscara maestro `0xFC` (IRQ0 e IRQ1).
+- `pit_init(100)`: canal 0, modo 3, divisor 11931 (~100,007 Hz). `irq_timer`
+  suma `ticks` y manda EOI a 0x20.
+- `src/kernel/copihue/keyboard.lap`: `irq_kbd` (vector 33) lee 0x60, traduce set
+  1 a ASCII (dígitos, letras, símbolos, Shift, espacio, Enter, retroceso), lo
+  pone en un anillo de 128 bytes y manda EOI. `read_line` (shell.lap) hace eco
+  con `putc`, que escribe en VGA y en COM1.
+- `sti` al final de `idt_init`.
+
+## Lo único que faltaba, y el cambio
+
+`qemu_shell_test.sh` comprobaba que IRQ1 entrega teclas (`kbd_irqs >= 8`) y,
+de forma implícita, el eco de los comandos. No afirmaba que una tecla concreta
+llegue como ASCII a la consola. Caso nuevo, justo tras el primer prompt:
+
+- `sendkey k`, `sendkey shift-b`, `sendkey shift-1`, sin Enter.
+- La última línea de COM1 debe ser exactamente `lapageria> kB!`. Sin Enter no
+  hay salida de comando: solo puede venir del eco de `read_line`. Cubre
+  minúscula, Shift+letra y Shift+dígito.
+- Después `sendkey ret` (el shell contesta `unknown command`); los casos que
+  siguen no cambian.
+
+Salida: `ok   sendkey k shift-b shift-1 -> 'kB!' on COM1`.
 
 ## Qué arranca (probado en QEMU)
 
-- `make qemu-test`: 235 `ok`, sale con 0, incluido `stage2_big_test`.
-- `make qemu-uefi-test`: ok (cargador, kernel de 535886 bytes leído de la ESP,
-  E820, PIT, shell, caso sin kernel.bin).
-- `make qemu-uefi-blk-test`: ok.
-- `make copihue-gaps-test`: ok.
+- `make qemu-test`: 236 `ok` (235 previos + el nuevo), sale con 0, incluido
+  `stage2_big_test`, `qemu_uefi_test` y `qemu_uefi_blk_test` (OVMF presente).
+  PIT: `ticks 100 -> 200 in 1008 ms`, luego `ticks` 485. `kbd_irqs` 163.
+- `make copihue-gaps-test`: ok (3 casos).
+
+Nota: `build/copihue` había quedado compilado en v0.45.5 (`41bfa50`) y el
+Makefile solo lo rehace si falta el binario. Se movió a
+`build/copihue-41bfa50-v0.45.5` (no se borró), se recompiló v0.45.6 y se corrió
+todo de nuevo; los números de arriba son de esa corrida.
 
 ## Tamaños
 
-| | v0.45.1 | v0.45.5 sin cambios | v0.45.5 con EX-13 |
-|---|---|---|---|
-| `kernel.bin` | 535886 (1047 sect.) | 539982 (1055 sect.) | 535886 (1047 sect.) |
-| fin del texto (`nx_text_pad`) | `0x7FFF9` (7 bytes de margen) | `0x80031` | `0x7FF42` (190 bytes de margen) |
-| `stage2.bin` | 1990 | 1990 | 1990 |
-| `loader.bin` (UEFI) | 6227 | — | 6227 |
+| | antes (main) | IDT-01 |
+|---|---|---|
+| `kernel.bin` | 535886 (1047 sect.) | 535886 (1047 sect.) |
+| `stage2.bin` | 1990 (máx. 4096) | 1990 |
+| bss / fin de imagen | 444532 / `0x4EF5C2` | igual |
 
-La .bss no cambió (444532 bytes); la imagen termina en `0x4EF5C2`.
-
-## Cambios
-
-1. `COPIHUE_COMMIT ?= v0.45.5` en el Makefile. `ci.yml` no fija versión: corre
-   `make all` (paso "Build image (fetches Copihue at the tag pinned in the
-   Makefile)") y `make qemu-test`, así que el pin del Makefile basta.
-2. El árbol compila sin errores con v0.45.5 (kernel, arranque, cargador UEFI,
-   programas de usuario, `tests/copihue`). No hay `return &...`; el único
-   `= &nombre` es `&idle_loop` (dirección de función).
-3. Tamaño: con v0.45.5, cada `idt[n].campo = v` y `tr_ring[slot].campo = v`
-   (arreglos globales de structs) emite unos 4 bytes más (`imul`/`lea`/`add` más
-   dos `mov`, en vez de `push`/`pop`). Son 14 escrituras, +56 bytes, y el texto
-   pasaba de `0x80000`. El `align 4096` sumaba 4 KiB y `stage2_big_test` (kernel +
-   .bss deben dejar un trozo de 64 KiB bajo 1 MiB) se quedaba sin nada que
-   comparar. Lo único que cambió en el asm fueron esas 14 escrituras (diff contra
-   el kernel compilado con v0.45.1). `set_gate` (idt.lap) y `trace_hit_z`
-   (trace.lap) toman ahora `let g: *IdtEntry = &idt[n]` / `let e: *TrEv =
-   &tr_ring[slot]` una vez y escriben con `->`, como `net.lap` con sus
-   descriptores.
-4. Docs: README (pin y viñeta EX-13), `docs/PEDIDOS_COPIHUE.md` (encabezado y
-   sección EX-13), `docs/exec.md`, `docs/hr03-ahci-blk.md`, CHANGELOG.
+Sin código nuevo en kernel ni en stage2: no se consume margen.
 
 ## Qué falta
 
-- Las novedades de v0.45.x (struct por valor como retorno, `-> str`, `-> []T`,
-  `str`/`[]T` como campo, `out: *P`) siguen sin usarse en el kernel.
-- El margen del texto bajo `0x80000` es de 190 bytes. Cualquier cambio de
-  código que lo supere suma 4 KiB y rompe `stage2_big_test`.
+- Sin APIC ni IOAPIC; el esclavo del PIC sigue enmascarado (las IRQ 8–15 solo
+  hacen EOI si llegan).
+- El teclado no traduce teclas extendidas (`E0`: flechas, etc.), Ctrl, Alt ni
+  Bloq Mayús; solo se descartan.
+- No se probó en QEMU una excepción de anillo 0 distinta de #PF/#UD que detenga
+  el kernel (los casos de anillo 0 cubiertos son `pf` y `ud2`).
 
-## Gaps de lenguaje (Copihue v0.45.5, sin parchear)
+## Copihue
 
-- En freestanding no se comprueba el índice de un arreglo **global** de structs:
-  en el asm de `set_gate` no hay comparación ni trap, ni con `idt[n].campo` ni con
-  `&idt[n]`. En el árbol los índices están acotados a mano (`slot = tr_head & 63`;
-  `set_gate` recibe vectores `< 48`, y `net.lap` limita la línea a 1..15).
-- El escape de una dirección del frame por un global, un campo, `*p` o una
-  llamada todavía no se detecta (v0.45.5 solo detecta el `return`). El árbol no
-  lo hace.
+Nada que pedir: todo se hizo con `interrupt fn` y lo ya existente. No hay
+entrada nueva en `docs/PEDIDOS_COPIHUE.md`.

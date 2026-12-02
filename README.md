@@ -246,7 +246,7 @@ Dos etapas en Copihue, modo largo, kernel en Copihue, VGA y COM1, shell con los 
 
 ### 2. Interrupciones y temporizador — en la imagen
 
-IDT de 48 entradas. Las excepciones de CPU 0–31 imprimen su nombre; `#PF` también imprime CR2. El PIC queda remapeado a los vectores 32–47. El PIT del canal 0 va a 100 Hz (`1193182/100`). El teclado usa IRQ1. La máscara del PIC maestro es `0xFC` (IRQ0 e IRQ1 abiertas). El esclavo queda enmascarado. El resto de líneas del maestro solo envía EOI. Esta etapa no incluye APIC.
+IDT de 48 entradas. Las excepciones de CPU 0–31 imprimen su nombre; `#PF` también imprime CR2. El PIC queda remapeado a los vectores 32–47. El PIT del canal 0 va a 100 Hz (`1193182/100`). El teclado usa IRQ1. La máscara del PIC maestro es `0xFC` (IRQ0 e IRQ1 abiertas). El esclavo queda enmascarado. El resto de líneas del maestro solo envía EOI. Esta etapa no incluye APIC. `make qemu-test` comprueba que el PIT avanza unos 100 ticks por segundo y que las teclas `k`, `Shift+b` y `Shift+1` enviadas con `sendkey` aparecen en COM1 como `kB!` antes de Enter.
 
 ### 3. Memoria virtual — parcial, en la imagen
 

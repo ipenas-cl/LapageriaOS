@@ -2,7 +2,8 @@
 # Boot LapageriaOS in QEMU, type shell commands with the monitor's sendkey and
 # check the replies on the serial console (the kernel mirrors VGA to COM1).
 # Also checks that the PIT counter advances by 100 ticks in about one second,
-# that a later `ticks` read is larger, that IRQ1 delivered keystrokes, and
+# that a later `ticks` read is larger, that keys sent with sendkey reach
+# COM1 as ASCII ("kB!", before Enter), that IRQ1 delivered keystrokes, and
 # that a deliberate #UD prints its exception line, that read_cr3 matches
 # the bootloader page table, and that a read of unmapped 0x200000 prints
 # that address from CR2 and then the loaded byte 0x00000000.
@@ -174,6 +175,20 @@ fi
 
 for _ in $(seq 100); do grep -q "lapageria> " "$SERIAL" 2>/dev/null && break; sleep 0.2; done
 grep -q "lapageria> " "$SERIAL" || fail "no shell prompt"
+
+# IDT-01: tecla -> IRQ1 -> set 1 -> ASCII -> consola. Sin `ret`, la línea
+# abierta en COM1 solo puede venir del eco de read_line: k, Shift+b y
+# Shift+1 deben quedar como "kB!" tras el prompt. Luego `ret` la cierra.
+for k in k shift-b shift-1; do mon "sendkey $k"; done
+echoed=""
+for _ in $(seq 30); do
+    echoed=$(tr -d '\r' < "$SERIAL" | tail -n 1)
+    [ "$echoed" = "lapageria> kB!" ] && break
+    sleep 0.1
+done
+[ "$echoed" = "lapageria> kB!" ] || fail "sendkey k shift-b shift-1: console line is '$echoed', want 'lapageria> kB!'"
+echo "ok   sendkey k shift-b shift-1 -> 'kB!' on COM1"
+mon "sendkey ret"; sleep 0.3
 
 CASES=("echo hello from copihue|hello from copihue" "add 40 2|42" "mul 6 -7|-42"
        "version|Copihue" "help|echo <text>" "nosuchcmd|unknown command")
