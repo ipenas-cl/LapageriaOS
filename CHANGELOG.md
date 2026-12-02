@@ -8,6 +8,15 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+UEFI: el cargador tolera páginas bajas que el firmware no suelta. OVMF 2025.11
+(Ubuntu 26.04, el nuevo `ubuntu-latest` de GitHub) deja una página de
+BootServicesData en 0x87000 y `AllocatePages` de 0x1000..0x9FFFF daba
+EFI_NOT_FOUND (`uefi: FAIL step=0x0c`), también con el código de PR 62. Ahora, si la
+reserva de golpe falla, reserva página por página y acepta las que no pudo solo
+si el mapa final las tiene como LoaderData o BootServices Code/Data (memoria
+que tras ExitBootServices es del SO); con cualquier otro tipo falla en el paso 0x0c.
+Probado con OVMF 2024.02 / 2025.02 / 2025.11.
+
 EX-13, pin de Copihue v0.45.5 (`41bfa50`), directo desde v0.45.1 (salta
 v0.45.2–v0.45.4). v0.45.5 comprueba límites en arreglos locales de structs y en
 campos `[T; N]`, copia el struct completo en `let t: P = *pp`, `h.p = e`,
