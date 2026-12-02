@@ -11,6 +11,9 @@
 // SG-02: every exception except #PF goes through user_exc. From ring 3
 // it kills only that process (user_kill, sched.lap); from ring 0 it is
 // cpu_fault, which prints and halts. NMI, #DF and #MC stay fatal.
+// EX-15: both print the same line (exc_report: vector, name, err if any,
+// rip in 64 bits). A ring-0 #UD under the `ud2` command's probe (ud_probe)
+// returns to the command instead of halting.
 //
 // #PF prints the error code decoded, CR2 and RIP (pf_line, 64 bits). A
 // not-present fault from ring 0 inside the demand zone (0x200000..0x8000000)
@@ -149,6 +152,42 @@ fn cpu_fault(vec: i64, err: i64, has_err: i64, rip: i64) -> i64 {
     return 0;
 }
 
+// EX-15: sonda del comando `ud2` (shell.lap), como la de `vm null` (vm.lap):
+// ud_probe en 1, contexto en ud_ctx. Un #UD de anillo 0 con la sonda puesta
+// imprime la línea de exc_report (vector 6 y RIP en 64 bits), guarda el RIP en
+// ud_rip y vuelve al comando con restore_context: no se reintenta el ud2 ni se
+// detiene el kernel. Sin la sonda, un #UD de anillo 0 sigue en cpu_fault.
+let ud_probe: i64 = 0;
+let ud_miss: i64 = 0;
+let ud_rip: i64 = 0;
+let ud_ctx: Ctx;
+
+fn ud_kernel_fault(rip: i64) -> i64 {
+    ud_rip = rip;
+    ud_probe = 0;
+    exc_report(6, 0, 0, 0, rip);
+    restore_context(&ud_ctx);
+    return 0;
+}
+
+// Ejecuta ud2 con la sonda. 1 si dio #UD (ud_rip queda con el RIP guardado,
+// el del ud2), 0 si la instrucción pasó.
+fn ud_run() -> i64 {
+    ud_miss = 1;
+    ud_rip = 0;
+    let iflags: u64 = irq_save();
+    if (save_context(&ud_ctx) == 0) {
+        ud_ctx.rip = label_addr(after_ud_probe);
+        ud_probe = 1;
+        ud2();
+        ud_miss = 0;
+    }
+    label after_ud_probe;
+    ud_probe = 0;
+    irq_restore(iflags);
+    return ud_miss;
+}
+
 // Toda excepción de CPU salvo #PF (exc14, que tiene sus propios casos).
 // Venida de anillo 3 (CS & 3 == 3) mata solo a ese proceso por el mismo
 // camino que #GP y #PF: user_kill (sched.lap) lo da de baja como exit y
@@ -158,11 +197,14 @@ fn cpu_fault(vec: i64, err: i64, has_err: i64, rip: i64) -> i64 {
 // también de anillo 3: NMI (2, es externa), #DF (8) y #MC (18), abortos
 // que no se pueden atribuir al proceso ni reanudar.
 fn user_exc(vec: i64, err: i64, has_err: i64, rip: i64, cs: i64) -> i64 {
+    if (vec == 6 && ud_probe != 0 && (cs & 3) != 3) {
+        return ud_kernel_fault(rip);
+    }
     if ((cs & 3) != 3 || vec == 2 || vec == 8 || vec == 18) {
         return cpu_fault(vec, err, has_err, rip);
     }
     if (sched_on != 0) {
-        user_kill(vec, err, rip);
+        user_kill(vec, err, has_err, rip);
         return 0;
     }
     cli();
@@ -227,7 +269,7 @@ interrupt fn exc14(frame: *PfFrame) {
     }
     if (sched_on != 0 && (frame.error_code & 4) != 0) {
         if (user_fault_rec() == 0) {
-            user_kill(14, frame.error_code, read_cr2());
+            user_kill(14, frame.error_code, 1, read_cr2());
             return;
         }
         note_user_fault(frame.error_code);

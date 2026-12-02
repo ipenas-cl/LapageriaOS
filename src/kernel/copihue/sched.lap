@@ -502,10 +502,13 @@ fn user_fault_rec() -> i64 {
 
 // Mata al proceso en curso por un fallo de anillo 3: lo da de baja como
 // exit (devuelve sus páginas y su cupo de zona) y sigue con el otro
-// proceso o vuelve al shell. addr es CR2 en un #PF y RIP en un #GP.
-fn user_kill(vec: i64, err: i64, addr: i64) -> i64 {
+// proceso o vuelve al shell. addr es CR2 en un #PF y RIP en el resto.
+// EX-15: salvo en #PF, antes va la misma línea que de anillo 0
+// (exc_report: `exception: vector N <nombre> [err=...] rip=<64 bits>`).
+fn user_kill(vec: i64, err: i64, has_err: i64, addr: i64) -> i64 {
     uline_flush(cur_i);
     putc('\n');
+    if (vec != 14) { exc_report(vec, err, has_err, 0, addr); }
     puts("user killed pid=");
     put_int(proc_pid[cur_i]);
     puts(" vec=");

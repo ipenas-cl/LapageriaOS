@@ -2,9 +2,11 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.7, commit
-`7c4e5f87a7611dab8f3fc9b2011f064521f32a74` (EX-14). `git -C build/copihue
-rev-parse HEAD` después del `make` devolvió ese commit. Hasta EX-13b el pin era
+Compilador fijado en el Makefile: v0.45.9, commit
+`d934bc49af868b5f5e69c5f25d8cd6e89203daad` (EX-15). `git -C build/copihue
+rev-parse HEAD` después del `make` devolvió ese commit. Hasta EX-14 el pin era
+v0.45.7 (`7c4e5f87a7611dab8f3fc9b2011f064521f32a74`; EX-15 salta v0.45.8).
+Hasta EX-13b el pin era
 v0.45.6 (`b3c5d39c3597e096db4d40d5dc64c3573927329c`); EX-13 saltó v0.45.2–v0.45.4.
 Hasta EX-12 el pin era v0.45.1 (`d1a5fc392d5d3f1951d45d615cb7c6bca6d8607f`,
 salta v0.45.0). Hasta EX-11
@@ -25,6 +27,33 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## EX-15 (pin v0.45.9: `const` antes de su declaración, trap `ud2`)
+
+Sin pedidos nuevos. Se cierran dos de antes:
+
+- **El trap de límites de `--checked` en freestanding (pedido de EX-14,
+  abajo): cerrado por v0.45.9 (hallazgo 53).** En `--freestanding`, `--flat`,
+  `--boot` y `--pe-efi` cada etiqueta de trap es un `ud2`, sin texto ni
+  `syscall`. Con el ejemplo de abajo, `copihue --flat 0x400000 --checked -S`
+  emite en `.Lbounds_error_0` solo `ud2` (con v0.45.7, dos `syscall`).
+  Comprobado en QEMU con `src/user/chk.lap` (el único programa del árbol con
+  `--checked`, un AXE2 de anillo 3): `exec chk` muere con `exception: vector 6
+  #UD invalid opcode rip=0x0000000000400...` y `user killed pid=1 vec=6`, y en
+  ese RIP de `build/chk.axe` está `0F 0B` (`tests/qemu_axe2_test.sh`, 2c). El
+  kernel sigue sin `--checked`: sus índices variables siguen acotados a mano.
+- **Una `const` usada antes de su declaración (rodeo de VM-01 / EX-14):
+  cerrado por v0.45.9 (hallazgo 51).** `pmm_test_high` usa `MAP_OK` de
+  `paging.lap`, que se importa después de `pmm.lap`; con v0.45.7 eso daba `use
+  of undeclared variable 'MAP_OK'` y la función tuvo que vivir en `paging.lap`.
+  Volvió a `pmm.lap`.
+
+v0.45.8 y v0.45.9 vuelven error de compilación varias cosas (índice constante
+fuera de rango en la lectura o `&a[i]` de un local, `[T; 0]`, una función, un
+global, un `for` o un `match` con el nombre de una `const`) y comprueban el
+índice de un literal de cadena en todos los modos, con trap `ud2`. Nada de eso
+está en el árbol: todo compila sin cambios y los binarios de antes de EX-15
+salen idénticos byte a byte a los de v0.45.7.
 
 ## EX-14 (pin v0.45.7: store en arreglo local, índice sobre struct)
 

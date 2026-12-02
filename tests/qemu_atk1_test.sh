@@ -169,6 +169,19 @@ exc_run() {
     printf '%s\n' "$got" | grep -Eq "^$want" || fail "attack $mode: bytes at RIP $rip are [$got], want $want"
 }
 exc_run u 6 0x00000000 '0f0b'
+# EX-15: el #UD de anillo 3 (modo 'u', ud2 en ataque.lap) tiene, justo antes de
+# `user killed ... vec=6 ... addr=RIP`, la misma línea que de anillo 0
+# (exc_report) con ese RIP, y el shell responde enseguida. Antes de EX-15 no
+# había línea de excepción para un proceso muerto: esta prueba falla.
+ud_kill=$(tr -d '\r' < "$SERIAL" | grep '^user killed ' | tail -1)
+ud_addr=${ud_kill##* addr=}
+printf '%s\n' "$ud_kill" | grep -Eqx 'user killed pid=1 vec=6 err=0x00000000 addr=0x00000000004[0-9a-f]{5}' || fail "ud2 anillo 3: [$ud_kill]"
+tr -d '\r' < "$SERIAL" | awk -v e="exception: vector 6 #UD invalid opcode rip=$ud_addr" -v k="$ud_kill" '
+    prev == e && $0 == k { ok = 1 } { prev = $0 } END { exit !ok }
+' || fail "ud2 anillo 3: falta 'exception: vector 6 #UD invalid opcode rip=$ud_addr' justo antes de [$ud_kill]"
+typewait "echo vivo ud" 50
+has "vivo ud" || fail "ud2 anillo 3: el shell no respondió después"
+echo "ok   ud2 anillo 3: exception: vector 6 #UD invalid opcode rip=$ud_addr, user killed pid=1 vec=6, el shell responde"
 exc_run z 0 0x00000000 '(48)?f7'
 exc_run r 0 0x00000000 '(48)?f7'
 exc_run m 0 0x00000000 '(48)?f7'

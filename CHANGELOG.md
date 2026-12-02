@@ -8,6 +8,44 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+EX-15, pin de Copihue v0.45.9 (`d934bc4`), desde v0.45.7 (salta v0.45.8).
+v0.45.8 vuelve error de compilación un índice constante fuera de rango en la
+lectura o en `&a[i]` de un arreglo local y los arreglos `[T; 0]`; v0.45.9 deja
+usar una `const` antes de su declaración, rechaza una función, un global, un
+`for` o un `match` con el nombre de una `const`, comprueba el índice de un
+literal de cadena en todos los modos y hace que el trap de un kernel (y el de
+`--checked`) sea `ud2`. El árbol compila sin cambios de código: no hay literales
+de cadena indexados ni nombres que choquen con una `const`, y `kernel.bin`
+(553951 bytes), `stage2.bin` (2518), `boot.bin`, el cargador UEFI y los 20
+programas de usuario salen idénticos byte a byte a los de v0.45.7.
+`pmm_test_high` vuelve de `paging.lap` a `pmm.lap`, junto a `pmm_test`: usa
+`MAP_OK`, que se declara en `paging.lap` (importado después) y desde v0.45.9 se
+ve ahí (con v0.45.7: `use of undeclared variable 'MAP_OK'`). Deshace el rodeo
+de VM-01 / EX-14; `pmm`, `pmm high` y `pmm edge` dan lo mismo.
+Manejador de #UD (vector 6): el comando `ud2` ya no detiene el kernel. Corre
+el `ud2` con una sonda (`ud_run` y `ud_kernel_fault`, `idt.lap`, como la de
+`vm null`): el manejador imprime `exception: vector 6 #UD invalid opcode
+rip=0x...` (el RIP del `ud2`, 64 bits), vuelve al comando, que imprime `ud2 ok
+vec=6 rip=...`, y el shell sigue. Sin la sonda, un #UD de anillo 0 sigue en
+`cpu_fault` (imprime y detiene). De anillo 3, `user_kill` imprime antes de
+`user killed ... vec=N` la misma línea de `exc_report` (todo vector salvo #PF,
+que tiene su propia línea), así que anillo 0 y anillo 3 dan el mismo formato.
+Pruebas: `qemu_shell_test.sh` (`ud2` en anillo 0: línea con RIP, `ud2 ok` con
+el mismo RIP, `0F 0B` en ese RIP de `kernel.bin` y un `echo` después; antes el
+bloque iba al final porque dejaba la CPU en `hlt`) y `qemu_atk1_test.sh` (modo
+`u`: la línea de la excepción justo antes de `user killed pid=1 vec=6` con el
+mismo RIP, y un `echo` después). Las dos fallan contra `dd54f79`.
+`--checked` en un programa de anillo 3: `src/user/chk.lap`, un AXE2 compilado
+con `--flat 0x400000 --axe2 --checked`, escribe fuera de un arreglo local con un
+índice variable; con v0.45.9 el trap es un `ud2` y `exec chk` muere con #UD en
+ese `ud2` (`qemu_axe2_test.sh`, 2c). `exec axe2plant` lo escribe como `chk`.
+Cierra el pedido de EX-14 (`docs/PEDIDOS_COPIHUE.md`). El kernel sigue sin
+`--checked`. `kernel.bin` 553951 → 558118 bytes: el texto creció 578 bytes y
+cruzó una página (`align 4096` antes de los datos, por NX), así que el archivo
+suma 4 KiB de relleno; `.bss` 463092 → 463156; fin de imagen 0x4f84d3 →
+0x4f955a (tope 0x800000). `stage2.bin` sin cambios (2518 bytes). `make
+qemu-test` da 257 `ok` (255 antes).
+
 BOOT-02, kernel grande por BIOS y por UEFI. La imagen (archivo + `.bss`) ya no
 es una sola página de 2 MiB: es una región de `KERNEL_IMAGE_MIB` MiB desde
 `0x400000` (hoy 4, `0x400000`..`0x7FFFFF`, PD alta [2] y [3]), y de esa

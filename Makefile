@@ -144,7 +144,7 @@ QEMU_CPU = -cpu qemu64
 # existir antes de esas reglas: si no, la etapa 1 y la etapa 2 no esperan
 # al compilador (el CI de la etapa 2 falló así la primera vez).
 COPIHUE_REPO   ?= https://github.com/ipenas-cl/copihue.git
-COPIHUE_COMMIT ?= v0.45.7
+COPIHUE_COMMIT ?= v0.45.9
 COPIHUE_DIR     = $(BUILD_DIR)/copihue
 COPIHUE       ?= $(COPIHUE_DIR)/copihue
 
@@ -169,6 +169,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/pag2_img.lap \
                      $(KERNEL_SRC)/copihue/atk2_img.lap \
                      $(KERNEL_SRC)/copihue/cal_img.lap \
+                     $(KERNEL_SRC)/copihue/chk_img.lap \
                      $(KERNEL_SRC)/copihue/exec.lap \
                      $(KERNEL_SRC)/copihue/zone_img.lap \
                      $(KERNEL_SRC)/copihue/atk_img.lap \
@@ -350,6 +351,19 @@ $(CAL_IMG): src/user/cal.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(CAL_AXE) src/user/cal.lap > $(CAL_SIZES)
 	scripts/chksizes.sh $(CAL_SIZES) data=8 bss=8 data_at=0x401000 bss_at=0x402000 entry=0x400000
 	scripts/mkaxe.sh -a $(CAL_AXE) $@ cal_fill
+
+# El trap de límites de --checked en anillo 3 (EX-15). Con Copihue v0.45.9 cada
+# trap de un --flat es un ud2: `exec chk` escribe fuera de un arreglo local y
+# tiene que morir con #UD (vector 6) en ese ud2. Es el único programa del árbol
+# que se compila con --checked. `exec axe2plant` lo escribe como chk.
+CHK_AXE = $(BUILD_DIR)/chk.axe
+CHK_SIZES = $(BUILD_DIR)/chk.sizes
+CHK_IMG = $(KERNEL_SRC)/copihue/chk_img.lap
+
+$(CHK_IMG): src/user/chk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --checked --sizes -o $(CHK_AXE) src/user/chk.lap > $(CHK_SIZES)
+	scripts/chksizes.sh $(CHK_SIZES) data=8 bss=0 text_bytes=4096 image=4104 entry=0x400000 data_at=0x401000
+	scripts/mkaxe.sh -a $(CHK_AXE) $@ chk_fill
 
 # Programa de la zona. Misma cabecera AXE1; zone plant lo escribe como ztest.
 ZONE_BIN = $(BUILD_DIR)/zona.bin
