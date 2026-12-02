@@ -12,8 +12,10 @@
 // it kills only that process (user_kill, sched.lap); from ring 0 it is
 // cpu_fault, which prints and halts. NMI, #DF and #MC stay fatal.
 //
-// #PF prints read_cr2() as well as the error code. A not-present fault
-// from ring 0 allocates a frame and maps it. A fault from ring 3 does not:
+// #PF prints the error code decoded, CR2 and RIP (pf_line, 64 bits). A
+// not-present fault from ring 0 inside the demand zone (0x200000..0x8000000)
+// allocates a frame and maps it; anywhere else (NULL, low RAM) the kernel
+// prints why and halts. A fault from ring 3 does not:
 // the kernel's 2MB identity page has no user bit, and resume_shell returns
 // to the shell instead of retrying the instruction.
 
@@ -80,7 +82,35 @@ fn exc_name(vec: i64) -> *u8 {
     return "reserved";
 }
 
-fn exc_report(vec: i64, err: i64, has_err: i64, fault_addr: i64) -> i64 {
+// Bits 0..4 del código de error de #PF, en texto: (p|np) (read|write)
+// (user|kernel) y, si están, rsvd y fetch. Ej.: (np write kernel).
+fn pf_err_text(err: i64) -> i64 {
+    putc('(');
+    if ((err & 1) != 0) { puts("p"); } else { puts("np"); }
+    if ((err & 2) != 0) { puts(" write"); } else { puts(" read"); }
+    if ((err & 4) != 0) { puts(" user"); } else { puts(" kernel"); }
+    if ((err & 8) != 0) { puts(" rsvd"); }
+    if ((err & 16) != 0) { puts(" fetch"); }
+    putc(')');
+    return 0;
+}
+
+// La línea de un #PF: código decodificado, CR2 y RIP en 64 bits.
+fn pf_line(err: i64, cr2: i64, rip: i64) -> i64 {
+    puts("exception: vector 14 #PF page fault err=");
+    put_hex(err);
+    putc(' ');
+    pf_err_text(err);
+    puts(" cr2=");
+    put_hex64(cr2);
+    puts(" rip=");
+    put_hex64(rip);
+    puts("\n");
+    return 0;
+}
+
+fn exc_report(vec: i64, err: i64, has_err: i64, fault_addr: i64, rip: i64) -> i64 {
+    if (vec == 14) { return pf_line(err, fault_addr, rip); }
     puts("exception: vector ");
     put_int(vec);
     putc(' ');
@@ -89,25 +119,32 @@ fn exc_report(vec: i64, err: i64, has_err: i64, fault_addr: i64) -> i64 {
         puts(" err=");
         put_hex(err);
     }
-    if (vec == 14) {
-        puts(" cr2=");
-        put_hex(fault_addr);
-    }
+    puts(" rip=");
+    put_hex64(rip);
     puts("\n");
     return 0;
 }
 
-fn cpu_fault(vec: i64, err: i64, has_err: i64) -> i64 {
+fn cpu_fault(vec: i64, err: i64, has_err: i64, rip: i64) -> i64 {
     let fault_addr = 0;
     if (vec == 14) { fault_addr = read_cr2(); }
     cli();
-    exc_report(vec, err, has_err, fault_addr);
+    exc_report(vec, err, has_err, fault_addr, rip);
     if (vec == 14 && (err & 4) != 0) {
         puts("user blocked\n");
         resume_shell();
         while (1) { hlt(); }
     }
-    if (vec == 14 && (err & 1) == 0 && demand_map(fault_addr) != 0) { return 0; }
+    // Página no presente de anillo 0: solo la zona de demanda (demand_zone,
+    // paging.lap) recibe un marco. La página nula y la RAM baja, no.
+    if (vec == 14 && (err & 1) == 0) {
+        let r = demand_map(fault_addr);
+        if (r == MAP_OK) { return 0; }
+        puts("kernel #PF not demand-mapped: ");
+        puts(map_err_name(r));
+        puts("\n");
+    }
+    puts("kernel halted\n");
     while (1) { hlt(); }
     return 0;
 }
@@ -122,14 +159,14 @@ fn cpu_fault(vec: i64, err: i64, has_err: i64) -> i64 {
 // que no se pueden atribuir al proceso ni reanudar.
 fn user_exc(vec: i64, err: i64, has_err: i64, rip: i64, cs: i64) -> i64 {
     if ((cs & 3) != 3 || vec == 2 || vec == 8 || vec == 18) {
-        return cpu_fault(vec, err, has_err);
+        return cpu_fault(vec, err, has_err, rip);
     }
     if (sched_on != 0) {
         user_kill(vec, err, rip);
         return 0;
     }
     cli();
-    exc_report(vec, err, has_err, 0);
+    exc_report(vec, err, has_err, 0, rip);
     puts("user blocked\n");
     resume_shell();
     while (1) { hlt(); }
@@ -165,6 +202,12 @@ interrupt fn exc14(frame: *PfFrame) {
     if (nx_probe != 0 && (frame.error_code & 4) == 0) {
         if (nx_kernel_fault(frame) != 0) { return; }
     }
+    // Sonda de `vm` (vm.lap): lectura de anillo 0 que tiene que fallar.
+    // Vuelve al comando sin demandar ni detener.
+    if (vm_probe != 0 && (frame.error_code & 4) == 0) {
+        vm_kernel_fault(frame);
+        return;
+    }
     // Lectura de anillo 0 a una página baja del kernel ya retirada.
     // No se demanda: la identidad no vuelve.
     if (hh_probe != 0 && (frame.error_code & 4) == 0) {
@@ -191,7 +234,7 @@ interrupt fn exc14(frame: *PfFrame) {
         frame.rip = patch_rip;
         return;
     }
-    cpu_fault(14, frame.error_code, 1);
+    cpu_fault(14, frame.error_code, 1, frame.rip);
 }
 interrupt fn exc15(frame: *InterruptFrame) { user_exc(15, 0, 0, frame.rip, frame.cs); }
 interrupt fn exc16(frame: *InterruptFrame) { user_exc(16, 0, 0, frame.rip, frame.cs); }
@@ -295,6 +338,10 @@ fn idt_init() -> i64 {
     set_gate(6, &exc6);
     set_gate(7, &exc7);
     set_gate(8, &exc8);
+    // #DF en la pila IST1 (kdf_stack, gdt.lap): un desborde de pila del kernel
+    // que cae en una guarda llega acá con una pila que sirve.
+    let df: *IdtEntry = &idt[8];
+    df->ist = 1;
     set_gate(9, &exc9);
     set_gate(10, &exc10);
     set_gate(11, &exc11);

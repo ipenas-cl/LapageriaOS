@@ -50,3 +50,19 @@ En la imagen anterior (v0.31.0, kernel en `0x10000`), tres `make qemu-test` segu
 En esta imagen la cuenta cambia porque la ventana alta suma otras 512 hojas y `hh_retire` saca las 44 de la imagen en la tabla baja: 512 − 44 + 512 + la página de `pf` = 981, y 37 de ellas son código. Tres `make qemu-test` seguidos terminaron en 0 e imprimieron `ok   nx fetch=0x00000011 write=0x00000003 user=0x00000015 audit wx=0 leaves=981 code=37 nx=944`. `put_hex` sigue mostrando 32 bits, así que el mapa sale con `0x80010000` y `0x80035000`; la prueba resta `0x80000000` y exige físico `0x10000`. El humo de 10 s con `-cpu qemu64` salió 124 y mostró `nx efer on`, `nx wp on` y `hh on text=0xffffffff80010000`.
 
 Copihue v0.31.0 alcanza para esto: `cpuid` / `cpuid_edx`, `rdmsr` / `wrmsr`, `read_cr0` / `write_cr0`, `read_cr2` y un `<<` de 63 bits guardado en 8 bytes (`mov qword`). El único `as` nuevo de este archivo es `p[0] = (old) as u8`: el byte de `.text` que la sonda iba a escribir. El bit 63 no pasa por ese `as`. No se agregó un pedido ni un `asm()`.
+
+## VM-01: formato del `#PF`, página nula y guardas de pila
+
+La línea del `#PF` sale de `pf_line` (`idt.lap`), la misma para `cpu_fault`, las sondas de `nx`, `hh` y `vm` y los fallos de anillo 3 de las demos: código en hexadecimal y decodificado (bits 0..4: `p`/`np`, `read`/`write`, `user`/`kernel`, `rsvd`, `fetch`), y CR2 y RIP en 64 bits. Antes CR2 salía con `put_hex` (32 bits): una dirección de la mitad alta aparecía truncada (`0x80400000`). Las líneas `nx ok ...` también traen el texto y CR2 en 64 bits:
+
+```
+exception: vector 14 #PF page fault err=0x00000011 (p read kernel fetch) cr2=<D> rip=<D>
+nx ok fetch err=0x00000011 (p read kernel fetch) cr2=<D>
+exception: vector 14 #PF page fault err=0x00000000 (np read kernel) cr2=0x0000000000200000 rip=0xffffffff80xxxxxx
+```
+
+`<D>` es la primera página de `.data` en 64 bits (`0xffffffff80…`); cambia con el tamaño del kernel y la prueba la compara con `nx map`. En el fetch RIP es igual a CR2. Ése es el formato que exige `tests/qemu_shell_test.sh`. Las otras excepciones suman ` rip=` en 64 bits.
+
+`nx_split` deja la página 0 fuera de la identidad baja (`p[0] = 0`): leer NULL en anillo 0 es `#PF` no presente con CR2 0 (`vm null`, con sonda). `demand_map` ya no la tapa: solo da marcos en `0x200000`..`0x7FFFFFF` (`demand_zone`, `paging.lap`). Fuera de ese tramo `cpu_fault` imprime `kernel #PF not demand-mapped: badva` y `kernel halted` (`vm nullhalt`, `tests/qemu_vm_test.sh`). Antes de VM-01 esa lectura devolvía el byte del IVT (`0x53`) y el comando seguía.
+
+También en `nx_split`, la página más baja de cada pila de anillo 0 queda sin hoja (`kguard_va`, siete en la tabla baja; la del shell, `0x86000`, también en la alta). Un desborde da `#PF`, y como ese `#PF` no se puede apilar, `#DF`, que corre en `kdf_stack` (`TSS.ist1`). `vm kguard` comprueba las hojas, la IST y lee la guarda `0x60000` con la sonda; `vm kovf` desborda la pila del shell de verdad y la prueba exige `exception: vector 8 #DF double fault err=0x00000000 rip=...` y `kernel halted` sin triple fault. La auditoría sigue exigiendo `leaves == code + nx`, `wx=0` y `huge=0`; hay 9 hojas menos (página 0 y ocho guardas).

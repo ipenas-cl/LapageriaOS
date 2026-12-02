@@ -373,7 +373,8 @@ fn zone_sys_alloc() -> i64 {
     let pa = alloc_high_page();
     if (pa == 0) {
         charge_zone = 0;
-        if (zone_pages[z] >= zone_cap[z]) { return 0 - 1; }
+        // Cuota de la zona: -1 (como arriba). Sin memoria en el sistema: -3.
+        if (pmm_last_err == PMM_E_QUOTA) { return 0 - 1; }
         return 0 - 3;
     }
     if (track(pi, pa) == 0) {

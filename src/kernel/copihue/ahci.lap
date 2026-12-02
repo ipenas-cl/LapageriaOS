@@ -151,7 +151,7 @@ fn ahci_map_bar() -> i64 {
     pci_wr(0, ahci_dev, ahci_fun, 4, 0x0406);
     let off = 0;
     while (off < size) {
-        if (map_page(AHCI_ABAR + off, AHCI_ABAR + off, 0x1B | pte_nx_bit()) == 0) { return 5; }
+        if (map_ident(AHCI_ABAR + off, 0x1B | pte_nx_bit()) != MAP_OK) { return 5; }
         off = off + 4096;
     }
     ahci_mmio = AHCI_ABAR;

@@ -11,7 +11,31 @@
 // the bootloader's 2MB identity map, so the kernel can use it as a page
 // table. A free page at or above 2MB is only reachable after map_page.
 
+// Resultados de free_page y valores de pmm_last_err (VM-01). Cada uno dice una
+// sola cosa. alloc_page y compañía siguen devolviendo la dirección o 0: el
+// marco 0 nunca se gestiona, así que 0 es solo "no hubo marco", y el motivo
+// queda en pmm_last_err.
+const PMM_OK = 0;
+// pa no es múltiplo de 4096.
+const PMM_E_ALIGN = 1;
+// pa fuera de 0 .. 128 MiB (lo que cubre el bitmap).
+const PMM_E_RANGE = 2;
+// El marco ya está libre en el pool.
+const PMM_E_DOUBLE = 3;
+// El PMM nunca entregó ese marco: bajo 1 MiB, la página de la imagen o un
+// hueco no usable del E820.
+const PMM_E_NOTOWNED = 4;
+// No queda marco libre en el rango pedido.
+const PMM_E_NOMEM = 5;
+// La zona que paga (charge_zone) llegó a su cuota.
+const PMM_E_QUOTA = 6;
+
+// Bit en 1: el marco está libre en el pool.
 let pmm_bitmap: [u8; 4096];
+// Bit en 1: alloc_from entregó el marco y nadie lo devolvió. free_page solo
+// acepta marcos con este bit; un marco con los dos bits en 0 no es del PMM.
+let pmm_given: [u8; 4096];
+let pmm_last_err: i64 = 0;
 let pmm_free: i64 = 0;
 let pmm_lo: i64 = 0;
 let pmm_hi: i64 = 0;
@@ -144,18 +168,44 @@ fn pmm_init() -> i64 {
     return 0;
 }
 
+fn pmm_err_name(code: i64) -> *u8 {
+    if (code == PMM_OK) { return "ok"; }
+    if (code == PMM_E_ALIGN) { return "align"; }
+    if (code == PMM_E_RANGE) { return "range"; }
+    if (code == PMM_E_DOUBLE) { return "double"; }
+    if (code == PMM_E_NOTOWNED) { return "notowned"; }
+    if (code == PMM_E_NOMEM) { return "nomem"; }
+    if (code == PMM_E_QUOTA) { return "quota"; }
+    return "?";
+}
+
+// Dirección del marco o 0. pmm_last_err: PMM_OK, PMM_E_QUOTA o PMM_E_NOMEM.
+// Se saltan de a 64 páginas los qwords del bitmap en cero (todo ocupado): con el
+// pool casi vacío, `pmm edge` pide decenas de miles de marcos seguidos.
 fn alloc_from(lo: i64, hi: i64) -> i64 {
-    if (charge_zone > 0 && zone_room(charge_zone) == 0) { return 0; }
+    if (charge_zone > 0 && zone_room(charge_zone) == 0) {
+        pmm_last_err = PMM_E_QUOTA;
+        return 0;
+    }
+    let words: *u64 = pmm_bitmap as *u64;
     let page = lo;
     while (page < hi) {
+        if ((page & 63) == 0 && page + 64 <= hi && words[page >> 6] == 0) {
+            page = page + 64;
+            continue;
+        }
         if (pmm_take(page) != 0) {
+            let bi = page >> 3;
+            pmm_given[bi] = (pmm_given[bi] | pmm_mask(page)) as u8;
             if (charge_zone > 0) { zone_account_alloc(charge_zone); }
             let pa = page << 12;
             if (tr_en[5] != 0) { trace_hit(5, proc_pid[cur_i], pa, 0); }
+            pmm_last_err = PMM_OK;
             return pa;
         }
         page = page + 1;
     }
+    pmm_last_err = PMM_E_NOMEM;
     return 0;
 }
 
@@ -163,18 +213,21 @@ fn alloc_page() -> i64 { return alloc_from(256, 32768); }
 fn alloc_low_page() -> i64 { return alloc_from(256, 512); }
 fn alloc_high_page() -> i64 { return alloc_from(512, 32768); }
 
+// Devuelve un marco al pool. PMM_OK solo si alloc_from lo había entregado; si
+// no, un código que dice por qué no (ver PMM_E_*), y el pool no cambia.
 fn free_page(pa: i64) -> i64 {
-    if ((pa & 4095) != 0) { return 0; }
+    if ((pa & 4095) != 0) { return PMM_E_ALIGN; }
+    if (pa < 0 || pa >= 0x8000000) { return PMM_E_RANGE; }
     let page = pa >> 12;
-    if (page < 256 || page >= 32768) { return 0; }
     let bi = page >> 3;
     let mask = pmm_mask(page);
-    let cur = pmm_bitmap[bi];
-    if ((cur & mask) != 0) { return 0; }
-    let r = pmm_set_free(page);
-    if (r != 0 && charge_zone > 0) { zone_account_free(charge_zone); }
-    if (r != 0 && tr_en[6] != 0) { trace_hit(6, proc_pid[cur_i], pa, 0); }
-    return r;
+    if ((pmm_bitmap[bi] & mask) != 0) { return PMM_E_DOUBLE; }
+    if ((pmm_given[bi] & mask) == 0) { return PMM_E_NOTOWNED; }
+    pmm_given[bi] = (pmm_given[bi] & ~mask) as u8;
+    pmm_set_free(page);
+    if (charge_zone > 0) { zone_account_free(charge_zone); }
+    if (tr_en[6] != 0) { trace_hit(6, proc_pid[cur_i], pa, 0); }
+    return PMM_OK;
 }
 
 fn page_is_free(pa: i64) -> i64 {
@@ -187,22 +240,7 @@ fn page_is_free(pa: i64) -> i64 {
     return 0;
 }
 
-fn pmm_test_high() -> i64 {
-    let pa = alloc_high_page();
-    if (pa == 0) { puts("pmm high fail alloc\n"); return 0; }
-    if (pa < 0x200000) { puts("pmm high fail low\n"); return 0; }
-    if (map_page(0x300000, pa, 3 | pte_nx_bit()) == 0) { puts("pmm high fail map\n"); return 0; }
-    let p: *u8 = 0x300000;
-    p[0] = 0xAB;
-    p[4095] = 0xCD;
-    if (p[0] != 0xAB || p[4095] != 0xCD) { puts("pmm high fail write\n"); return 0; }
-    if (unmap_page(0x300000) == 0) { puts("pmm high fail unmap\n"); return 0; }
-    if (free_page(pa) == 0) { puts("pmm high fail free\n"); return 0; }
-    puts("pmm high ok ");
-    put_hex(pa);
-    puts("\n");
-    return 0;
-}
+// pmm_test_high (mapea el marco) está en paging.lap: usa los MAP_*.
 
 fn pmm_test() -> i64 {
     let before = pmm_free;
@@ -220,15 +258,198 @@ fn pmm_test() -> i64 {
     pb[0] = 0x22;
     pc[0] = 0x33;
     if (pa[0] != 0x11 || pb[0] != 0x22 || pc[0] != 0x33) { puts("pmm fail write\n"); return 0; }
-    if (free_page(a) == 0 || free_page(b) == 0 || free_page(c) == 0) { puts("pmm fail free\n"); return 0; }
+    if (free_page(a) != PMM_OK || free_page(b) != PMM_OK || free_page(c) != PMM_OK) { puts("pmm fail free\n"); return 0; }
     if (pmm_free != before) { puts("pmm fail recount\n"); return 0; }
-    if (free_page(a) != 0) { puts("pmm fail double\n"); return 0; }
+    if (free_page(a) != PMM_E_DOUBLE) { puts("pmm fail double\n"); return 0; }
     let d = alloc_page();
     if (d == 0) { puts("pmm fail reuse\n"); return 0; }
     let pd: *u8 = d as *u8;
     pd[0] = 0x44;
     if (pd[0] != 0x44) { puts("pmm fail rewrite\n"); return 0; }
-    if (free_page(d) == 0 || pmm_free != before) { puts("pmm fail restore\n"); return 0; }
+    if (free_page(d) != PMM_OK || pmm_free != before) { puts("pmm fail restore\n"); return 0; }
     puts("pmm ok\n");
     return pmm_test_high();
+}
+
+// Primer marco entre 1 MiB y 128 MiB que ningún tramo usable del E820 cubre
+// (en QEMU con 128 MiB, el tramo reservado del final), fuera de la página de la
+// imagen. 0 si no hay. Para `pmm edge`: free_page tiene que negarlo.
+fn e820_usable(pa: i64) -> i64 {
+    let nptr: *u16 = 0x8000;
+    let n = nptr[0];
+    if (n < 0 || n > 16) { n = 0; }
+    let i = 0;
+    while (i < n) {
+        let base = e820_base(i);
+        let end = base + e820_len(i);
+        if (e820_kind(i) == 1 && (e820_acpi(i) & 1) != 0 && pa >= base && pa + 4096 <= end) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn pmm_e820_hole() -> i64 {
+    let page = 32767;
+    while (page >= 256) {
+        let pa = page << 12;
+        let img = pa >= kimg_phys() && pa < kimg_phys() + 0x200000;
+        if (img == 0 && e820_usable(pa) == 0) { return pa; }
+        page = page - 1;
+    }
+    return 0;
+}
+
+let pmm_edge_map: [u8; 4096];
+let pmm_edge_dup: i64 = 0;
+
+// Toma marcos con alloc_page hasta que dé 0. Los anota en pmm_edge_map; un
+// marco entregado dos veces suma pmm_edge_dup. Devuelve cuántos tomó.
+fn pmm_edge_drain() -> i64 {
+    let i = 0;
+    while (i < 4096) {
+        pmm_edge_map[i] = 0;
+        i = i + 1;
+    }
+    pmm_edge_dup = 0;
+    let n = 0;
+    while (1) {
+        let pa = alloc_page();
+        if (pa == 0) { return n; }
+        let page = pa >> 12;
+        let mask = pmm_mask(page);
+        let cur = pmm_edge_map[page >> 3];
+        if ((cur & mask) != 0) { pmm_edge_dup = pmm_edge_dup + 1; }
+        pmm_edge_map[page >> 3] = (cur | mask) as u8;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Devuelve los marcos de pmm_edge_drain. Cuántos volvieron con PMM_OK.
+fn pmm_edge_refill() -> i64 {
+    let ok = 0;
+    let page = 256;
+    while (page < 32768) {
+        if ((pmm_edge_map[page >> 3] & pmm_mask(page)) != 0) {
+            if (free_page(page << 12) == PMM_OK) { ok = ok + 1; }
+        }
+        page = page + 1;
+    }
+    return ok;
+}
+
+// alloc_page cargado a una zona con la cuota llena. Usa una ranura de zona
+// libre, de paso (viva, tope 0, 0 páginas), y la deja como estaba. Devuelve
+// pmm_last_err, o -1 si no había ranura o si alloc_page entregó un marco.
+fn pmm_edge_quota() -> i64 {
+    let z = 1;
+    while (z < 8 && zone_live[z] != 0) { z = z + 1; }
+    if (z >= 8) { return 0 - 1; }
+    let cap = zone_cap[z];
+    let pages = zone_pages[z];
+    zone_live[z] = 1;
+    zone_cap[z] = 0;
+    zone_pages[z] = 0;
+    let old = charge_zone;
+    charge_zone = z;
+    let pa = alloc_page();
+    let err = pmm_last_err;
+    charge_zone = old;
+    zone_live[z] = 0;
+    zone_cap[z] = cap;
+    zone_pages[z] = pages;
+    if (pa != 0) {
+        free_page(pa);
+        return 0 - 1;
+    }
+    return err;
+}
+
+fn pmm_edge_case(tag: *u8, got: i64, want: i64) -> i64 {
+    if (got != want) {
+        puts("pmm edge fail ");
+        puts(tag);
+        puts(" got=");
+        puts(pmm_err_name(got));
+        puts(" want=");
+        puts(pmm_err_name(want));
+        puts("\n");
+        return 0;
+    }
+    puts("pmm edge ");
+    puts(tag);
+    puts(" -> ");
+    puts(pmm_err_name(got));
+    puts("\n");
+    return 1;
+}
+
+// `pmm edge`: cada borde de free_page y de alloc_page con su código. Deja el
+// pool como estaba (misma cuenta, mismos marcos libres).
+fn pmm_edge() -> i64 {
+    let before = pmm_free;
+    if (pmm_edge_case("zero", free_page(0), PMM_E_NOTOWNED) == 0) { return 0; }
+    if (pmm_edge_case("align", free_page(0x1001), PMM_E_ALIGN) == 0) { return 0; }
+    if (pmm_edge_case("range", free_page(0x8000000), PMM_E_RANGE) == 0) { return 0; }
+    if (pmm_edge_case("negative", free_page(0 - 4096), PMM_E_RANGE) == 0) { return 0; }
+    let a = alloc_page();
+    if (a == 0) { return pmm_edge_case("alloc", pmm_last_err, PMM_OK); }
+    if (pmm_edge_case("free", free_page(a), PMM_OK) == 0) { return 0; }
+    if (pmm_edge_case("double", free_page(a), PMM_E_DOUBLE) == 0) { return 0; }
+    if (pmm_edge_case("image", free_page(kimg_phys()), PMM_E_NOTOWNED) == 0) { return 0; }
+    let hole = pmm_e820_hole();
+    if (hole == 0) {
+        puts("pmm edge fail e820 no hole\n");
+        return 0;
+    }
+    if (pmm_edge_case("e820", free_page(hole), PMM_E_NOTOWNED) == 0) { return 0; }
+    if (pmm_free != before) {
+        puts("pmm edge fail count\n");
+        return 0;
+    }
+    if (pmm_edge_case("quota", pmm_edge_quota(), PMM_E_QUOTA) == 0) { return 0; }
+    if (pmm_free != before) {
+        puts("pmm edge fail quota count\n");
+        return 0;
+    }
+    // Agotamiento. Sin interrupciones y sin mapear nada: map_in pediría tablas
+    // con alloc_low_page y el pool está vacío.
+    let iflags: u64 = irq_save();
+    let old = charge_zone;
+    charge_zone = 0;
+    let taken = pmm_edge_drain();
+    let empty_err = pmm_last_err;
+    let empty_free = pmm_free;
+    let again = alloc_page();
+    let again_err = pmm_last_err;
+    let back = pmm_edge_refill();
+    charge_zone = old;
+    irq_restore(iflags);
+    if (pmm_edge_case("nomem", empty_err, PMM_E_NOMEM) == 0) { return 0; }
+    if (again != 0 || again_err != PMM_E_NOMEM || empty_free != 0 || pmm_edge_dup != 0) {
+        puts("pmm edge fail drain free=");
+        put_int(empty_free);
+        puts(" dup=");
+        put_int(pmm_edge_dup);
+        puts("\n");
+        return 0;
+    }
+    if (taken != before || back != taken || pmm_free != before) {
+        puts("pmm edge fail refill taken=");
+        put_int(taken);
+        puts(" back=");
+        put_int(back);
+        puts(" before=");
+        put_int(before);
+        puts(" after=");
+        put_int(pmm_free);
+        puts("\n");
+        return 0;
+    }
+    puts("pmm edge ok frames=");
+    put_int(taken);
+    puts(" hole=");
+    put_hex64(hole);
+    puts("\n");
+    return 1;
 }

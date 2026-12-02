@@ -12,6 +12,7 @@
 #   qemu-fast-test  Solo la retransmisión rápida de TCP con pérdida real (tests/qemu_fast_test.sh).
 #   qemu-burst-test  Solo la pérdida de varios segmentos en una ráfaga de TCP (tests/qemu_burst_test.sh).
 #   qemu-shell-test  Solo el arranque, las demos (nx, hh, user, sched con guarda) y el resto del shell (tests/qemu_shell_test.sh).
+#   qemu-vm-test  Solo la lectura de NULL en anillo 0 sin sonda: diagnóstico y alto (tests/qemu_vm_test.sh).
 #   qemu-stab-test  6 corridas de las dos baterías de ataques, de la retransmisión rápida y de la pérdida en ráfaga,
 #              con -icount shift=7 y sin icount.
 #   qemu-tcp-test  Solo la prueba de TCP (tests/qemu_tcp_test.sh).
@@ -129,6 +130,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/usermode.lap \
                      $(KERNEL_SRC)/copihue/nx.lap \
                      $(KERNEL_SRC)/copihue/hh.lap \
+                     $(KERNEL_SRC)/copihue/vm.lap \
                      $(KERNEL_SRC)/copihue/idt.lap \
                      $(KERNEL_SRC)/copihue/ata.lap \
                      $(KERNEL_SRC)/copihue/blk.lap \
@@ -162,7 +164,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-testqemu-shell-test mkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-trace-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-trace-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -534,6 +536,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/mkaxe_test.sh
 	dd if=/dev/zero of=$(DATA_IMG) bs=512 count=$(DATA_SECTORS) status=none
 	$(TESTS_DIR)/qemu_shell_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_vm_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_udp_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_big_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_axe2_test.sh $(OS_IMAGE)
@@ -565,6 +568,10 @@ qemu-shell-test: $(OS_IMAGE)
 # Solo la red por IRQ y UDP. Usa una copia nueva del disco de datos.
 qemu-udp-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_udp_test.sh $(OS_IMAGE)
+
+# VM-01: NULL en anillo 0 sin sonda detiene el kernel con diagnóstico (tests/qemu_vm_test.sh).
+qemu-vm-test: $(OS_IMAGE) $(DATA_IMG)
+	$(TESTS_DIR)/qemu_vm_test.sh $(OS_IMAGE)
 
 # HR-01: lectura de sectores por AHCI (tests/qemu_ahci_test.sh). Arranca por
 # BIOS+IDE como siempre y cuelga un controlador AHCI con un disco SATA.

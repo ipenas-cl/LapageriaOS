@@ -173,6 +173,9 @@ exc_run z 0 0x00000000 '(48)?f7'
 exc_run r 0 0x00000000 '(48)?f7'
 exc_run m 0 0x00000000 '(48)?f7'
 exc_run i 13 0x0000001a 'cd03'
+# VM-01: instrucción privilegiada (hlt, F4) desde anillo 3: #GP con código 0 y
+# RIP en la instrucción del programa; muere solo el proceso.
+exc_run h 13 0x00000000 'f4'
 # EX-04: la pila de un AXE1 (0x40F000, tope 0x410000) tiene una guarda sin mapa
 # en 0x40E000, aparte de la página de E/S (0x401000). Una recursión sin fin tiene
 # que caer en la guarda (0x40Exxx, escritura sin página: error 6); tocarla y un
@@ -193,9 +196,9 @@ printf '%s\n' "$zk" | grep -q ' pag=0 ' || fail "zone k kept pages after being k
 printf '%s\n' "$zk" | grep -q 'proc=0/' || fail "zone k kept a process after being killed ($zk)"
 typewait "echo vivo2" 50
 has "vivo2" || fail "shell did not answer after the attacks"
-[ "$base_n" = 16 ] || fail "esperaba 16 ataques AXE1 de base, corrieron $base_n"
+[ "$base_n" = 17 ] || fail "esperaba 17 ataques AXE1 de base, corrieron $base_n"
 [ "$guard_n" = 4 ] || fail "esperaba 4 ataques a la guarda, corrieron $guard_n"
-echo "ok   ring 3 vs AXE1: $base_n ataques (leer/escribir kernel, ejecutar kernel, ejecutar pila y página NX, escribir su código, no canónica, sin mapa, #UD, #DE x3, int 3) mataron solo al proceso"
+echo "ok   ring 3 vs AXE1: $base_n ataques (leer/escribir kernel, ejecutar kernel, ejecutar pila y página NX, escribir su código, no canónica, sin mapa, #UD, #DE x3, int 3, hlt) mataron solo al proceso"
 echo "ok   guarda de la pila AXE1 (0x40E000): recursión sin fin, leer la guarda, push con rsp en ella y marco local de 8 KiB con el sondeo de v0.44.2 ($guard_n ataques) mataron solo al proceso, zona k sin páginas"
 
 # EX-04: el desborde mata solo a ese proceso. exec2 corre dos AXE1 a la vez en la

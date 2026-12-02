@@ -87,7 +87,7 @@ fn take_table(pi: i64) -> i64 {
 }
 
 fn map_user(pi: i64, va: i64, pa: i64, flags: i64) -> i64 {
-    if (map_in(proc_pml4[pi], va, pa, flags) == 0) { return 0; }
+    if (map_in(proc_pml4[pi], va, pa, flags) != MAP_OK) { return 0; }
     if (last_alloc_pt != 0) {
         if (track(pi, last_alloc_pt) == 0) { return 0; }
     }
@@ -419,9 +419,17 @@ fn release_proc(pi: i64) -> i64 {
     let i = 0;
     while (i < n) {
         let pa = proc_pages[pi * 32 + i];
-        if (free_page(pa) != 0 && page_is_free(pa) != 0) {
+        let r = free_page(pa);
+        if (r == PMM_OK && page_is_free(pa) != 0) {
             f = f + 1;
             released_ok = released_ok + 1;
+        } else {
+            // Una página registrada que el PMM no acepta es un error del kernel.
+            puts("pmm free fail pa=");
+            put_hex64(pa);
+            puts(" err=");
+            puts(pmm_err_name(r));
+            puts("\n");
         }
         i = i + 1;
     }
@@ -596,11 +604,13 @@ fn alias_both() -> i64 {
 }
 
 fn paint_secret(pa: i64) -> i64 {
-    if (map_page(0x300000, pa, 3 | pte_nx_bit()) == 0) { return 0; }
+    if (map_page(0x300000, pa, 3 | pte_nx_bit()) != MAP_OK) { return 0; }
     let created = last_alloc_pt;
     let b: *u8 = 0x300000;
     b[0] = 0xA5;
-    unmap_page(0x300000);
+    // El marco es del proceso (track): no se libera aquí.
+    let old: i64 = 0;
+    if (unmap_page(0x300000, &old) != MAP_OK || old != pa) { return 0; }
     if (created != 0) {
         let root = cr3_root();
         let pml4: *u64 = root as *u64;
@@ -628,7 +638,8 @@ fn copy_user(pi: i64, src: i64, n: i64, code: i64) -> i64 {
         i = i + 1;
     }
     write_cr3(0x1000);
-    if (map_in(proc_pml4[pi], 0x400000, code, 5) == 0) { return 0; }
+    // Mismo marco, ahora de solo lectura y ejecutable.
+    if (protect_in(proc_pml4[pi], 0x400000, 5) != MAP_OK) { return 0; }
     return 1;
 }
 
@@ -867,7 +878,7 @@ fn build_image(pi: i64, src: i64, n: i64, text_n: i64, mem_n: i64) -> i64 {
     write_cr3(0x1000);
     i = 0;
     while (i < tpg) {
-        if (map_in(proc_pml4[pi], 0x400000 + i * 4096, proc_img[pi * 16 + i], 5) == 0) { return build_fail(); }
+        if (protect_in(proc_pml4[pi], 0x400000 + i * 4096, 5) != MAP_OK) { return build_fail(); }
         i = i + 1;
     }
     proc_io[pi] = 0x410000;

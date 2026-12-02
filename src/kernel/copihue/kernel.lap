@@ -17,6 +17,7 @@ import "sched.lap";
 import "usermode.lap";
 import "nx.lap";
 import "hh.lap";
+import "vm.lap";
 import "idt.lap";
 import "ata.lap";
 import "blk.lap";
