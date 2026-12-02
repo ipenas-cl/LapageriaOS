@@ -58,6 +58,7 @@ data efi_strs {
     db "uefi: ExitBootServices ok, jumping to kernel", 0;
     db "uefi: shutdown", 0;
     db "uefi: e820 truncated, entries dropped=", 0;
+    db "uefi: low pages held by boot services memory (reclaimed after exit), pages=", 0;
 }
 
 fn efi_str(n: i64) -> i64 {
@@ -205,6 +206,27 @@ fn efi_e820(mm: i64, msize: i64, dsz: i64, sa: i64) -> i64 {
     return n;
 }
 
+// Con páginas bajas que el firmware no soltó: el mapa solo las puede tener como
+// LoaderData (las nuestras, tipo 2) o memoria de los servicios de arranque
+// (BootServicesCode/Data, 3 y 4), que tras ExitBootServices es del SO. Cualquier
+// otro tipo en 0x1000..0x9FFFF (runtime, ACPI, reservado, MMIO) devuelve 0.
+fn efi_low_ok(mm: i64, msize: i64, dsz: i64) -> i64 {
+    let off = 0;
+    while (off + dsz <= msize) {
+        let d: i64 = mm + off;
+        let tp: *u32 = d as *u32;
+        let t = tp[0] & 0xFFFFFFFF;
+        let qp: *u64 = d as *u64;
+        let base = qp[1];
+        let end = base + qp[3] * 4096;
+        if (base < 0xA0000 && end > 0x1000) {
+            if (t != 2 && t != 3 && t != 4) { return 0; }
+        }
+        off = off + dsz;
+    }
+    return 1;
+}
+
 // Las tablas de stage2.lap (setup_page_tables), a mano en 0x1000..0x5FFF.
 fn efi_tables() -> i64 {
     let z: *u64 = 0x1000 as *u64;
@@ -305,9 +327,24 @@ fn efi_main(systab: i64, image: i64, sa: i64) -> i64 {
     w[6] = 0x1000;
     f = bs[5];
     r = f(2, 2, 159, sa + 48);
-    if (r != 0) { return efi_die(systab, 12, r); }
+    let held = 0;
+    if (r != 0) {
+        // Algún firmware (OVMF 2025.11, Ubuntu 26.04) deja una página de
+        // BootServicesData en 0x87000: AllocatePages de 159 páginas da NOT_FOUND.
+        // Se reserva página por página lo que se pueda; las que no, se aceptan solo
+        // si el mapa final las marca como memoria de los servicios de arranque
+        // (efi_low_ok), que tras ExitBootServices es del SO.
+        let pg = 1;
+        while (pg < 160) {
+            w[6] = pg * 4096;
+            r = f(2, 2, 1, sa + 48);
+            if (r != 0) { held = held + 1; }
+            pg = pg + 1;
+        }
+    }
     efi_say(5);
     efi_crlf();
+    if (held != 0) { efi_sayv(11, held); }
 
     // 5. Búfer del mapa (64 KiB) y ExitBootServices con la clave al día.
     r = f(0, 2, 16, sa + 56);
@@ -320,6 +357,7 @@ fn efi_main(systab: i64, image: i64, sa: i64) -> i64 {
         f = bs[7];
         r = f(sa + 64, mm, sa + 72, sa + 80, sa + 88);
         if (r != 0) { return efi_die(systab, 14, r); }
+        if (held != 0 && efi_low_ok(mm, w[8], w[10]) == 0) { return efi_die(systab, 12, 0 - 1); }
         f = bs[29];
         r = f(image, w[9]);
         if (r == 0) { done = 1; }
