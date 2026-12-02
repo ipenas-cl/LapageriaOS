@@ -8,22 +8,6 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
-EX-13, pin de Copihue v0.45.5 (`41bfa50`), directo desde v0.45.1 (salta
-v0.45.2–v0.45.4). v0.45.5 comprueba límites en arreglos locales de structs y en
-campos `[T; N]`, copia el struct completo en `let t: P = *pp`, `h.p = e`,
-`a[i] = e`, revisa al compilar el tipo de un argumento o valor struct, exige
-`let u: P = ...` cuando el valor es un struct sin tipo (`*pp`, `s`, `a[i]`, `h.p`)
-y vuelve error devolver una dirección del frame. Todo el `.lap` compila sin
-errores. Lo que cambió es el tamaño: `idt[n].campo = v` y `tr_ring[slot].campo = v`
-emiten unos 4 bytes más por escritura (+56) y el texto del kernel pasaba de
-`0x80000` (`0x80031`; +4 KiB de relleno, `kernel.bin` de 539982 bytes, y
-`stage2_big_test` sin trozo que comparar). `set_gate` y `trace_hit_z` toman
-`&idt[n]` / `&tr_ring[slot]` una vez y escriben con `->`: el texto termina en
-`0x7FF42` (190 bytes de margen, antes 7), `kernel.bin` 535886 bytes (1047
-sectores) y `stage2.bin` 1990 bytes.
-`make qemu-test` da 235 `ok` (incluido `stage2_big_test`); `make qemu-uefi-test`,
-`make qemu-uefi-blk-test` y `make copihue-gaps-test` pasan.
-
 EX-12, pin de Copihue v0.45.1 (`d1a5fc3`), saltando v0.45.0. v0.45.1 trae structs
 por valor como retorno, `-> str`/`-> []T` y `str`/`[]T` como campo de struct, y
 arregla corrupción de memoria con structs por valor (literal como argumento; copia

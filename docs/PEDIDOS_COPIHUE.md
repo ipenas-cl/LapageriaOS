@@ -2,11 +2,9 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.5, commit
-`41bfa50449aa9d0ad5fe15c7fee7750bebd0a379` (EX-13). `git -C build/copihue
-rev-parse HEAD` después del `make` devolvió ese commit. Salta v0.45.2–v0.45.4.
-Hasta EX-12 el pin era v0.45.1 (`d1a5fc392d5d3f1951d45d615cb7c6bca6d8607f`,
-salta v0.45.0). Hasta EX-11
+Compilador fijado en el Makefile: v0.45.1, commit
+`d1a5fc392d5d3f1951d45d615cb7c6bca6d8607f` (EX-12). `git -C build/copihue
+rev-parse HEAD` después del `make` devolvió ese commit. Salta v0.45.0. Hasta EX-11
 el pin era v0.44.7 (`53dfca74e0f0b2d5c091aefcee305419cb01394e`, trae
 `--flat ADDR --pic`, que usa el cargador UEFI desde HR-04). Hasta EX-10 el pin
 era v0.44.6 (`509746b53d2c79daf816532c8a30abec3b83757d`, trae `ms64 fn` para UEFI;
@@ -24,34 +22,6 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
-
-## EX-13 (pin v0.45.5: límites y copia de structs, escape del frame)
-
-Sin pedidos nuevos. v0.45.2–v0.45.5 vuelven error de compilación: pasar a un
-parámetro `P` un struct de otro tipo, un entero o un `*P` (y un `P` a un `*P` sin
-`&`); inicializar o asignar un `P` con algo que no es `P`; un índice constante
-fuera de rango en un campo `[T; N]`; `let u = *pp` / `= s` / `= a[i]` / `= h.p`
-sin tipo cuando el valor es un struct; y devolver una dirección del frame
-(`&local`, `&x.f`, `&x[i]`, `&P{}`). Todo el `.lap` del árbol (kernel, arranque,
-cargador UEFI, programas de usuario y `tests/copihue`) compila sin errores con
-v0.45.5. No hay `return &...` en el árbol; el único `= &nombre` es
-`&idle_loop` (dirección de función).
-
-Lo que cambió fue el tamaño. Con v0.45.5 cada `idt[n].campo = v` y
-`tr_ring[slot].campo = v` (arreglo global de structs) emite unos 4 bytes más que
-con v0.45.1: 14 escrituras, +56 bytes, y el texto del kernel pasaba de `0x80000`
-(terminaba en `0x80031`; el `align 4096` agregaba 4 KiB y `stage2_big_test` se
-quedaba sin trozo de 64 KiB que comparar). `set_gate` (idt.lap) y `trace_hit_z`
-(trace.lap) toman ahora `&idt[n]` / `&tr_ring[slot]` una vez y escriben los
-campos con `->`. El texto termina en `0x7FF42`: 190 bytes de margen (antes 7).
-`kernel.bin` sigue en 535886 bytes.
-
-Sigue abierto (no se pide nada): el índice de un arreglo **global** de structs no
-se comprueba en freestanding (en el asm de `set_gate` no hay comparación ni trap,
-ni con `idt[n].campo` ni con `&idt[n]`). Los índices del árbol están acotados a
-mano: `slot = tr_head & 63`, y `set_gate` solo se llama con vectores `< 48`. El
-escape de una dirección del frame por un global, un campo, `*p` o una llamada
-todavía no se detecta.
 
 ## EX-12 (pin v0.45.1: structs por valor, `str`/`[]T` como campo)
 
