@@ -66,6 +66,7 @@ fn cmd_help() -> i64 {
     puts("  hh              kernel en la mitad alta\n");
     puts("  pmm             allocate and free physical pages\n");
     puts("  pmm edge        bordes del PMM con su codigo de error\n");
+    puts("  vm map|null     map/unmap con sus codigos; lectura de NULL en anillo 0\n");
     puts("  user            enter ring 3 and syscall\n");
     puts("  sched           two processes, separate pages\n");
     puts("  disk            data disk checksum (backend de blk: ATA o AHCI)\n");
@@ -410,6 +411,7 @@ fn run_command() -> i64 {
         pmm_test();
         return 0;
     }
+    if (cmd_is("vm")) { cmd_vm(); return 0; }
     if (cmd_is("user")) { enter_user(); return 0; }
     if (cmd_is("sched")) { sched_demo(); return 0; }
     // Disco de datos: identify, bloque con CRC y un byte corrompido.

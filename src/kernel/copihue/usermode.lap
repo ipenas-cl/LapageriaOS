@@ -226,7 +226,7 @@ fn enter_user() -> i64 {
         puts("user fail alloc\n");
         return 0;
     }
-    if (map_page(0x400000, code, 3 | pte_nx_bit()) == 0 || map_page(0x40F000, stack, 7 | pte_nx_bit()) == 0) {
+    if (map_page(0x400000, code, 3 | pte_nx_bit()) != MAP_OK || map_page(0x40F000, stack, 7 | pte_nx_bit()) != MAP_OK) {
         puts("user fail map\n");
         return 0;
     }
@@ -236,11 +236,20 @@ fn enter_user() -> i64 {
         return 0;
     }
     zero_va(0x40F000);
-    map_page(0x400000, code, 5);
+    if (protect_in(cr3_root(), 0x400000, 5) != MAP_OK) {
+        puts("user fail map\n");
+        return 0;
+    }
     // EX-05: guarda debajo de la pila. La pila está en 0x40F000 (tope
     // 0x410000); 0x40E000 queda sin mapa y un desborde cae ahí. Se comprueba
     // la hoja de la pila y una lectura de verdad de la guarda desde el kernel.
-    unmap_page(0x40E000);
+    // Nadie la mapeó: lo esperado es MAP_E_NOTMAPPED. MAP_OK querría decir que
+    // había un marco ahí.
+    let gpa: i64 = 0;
+    if (unmap_page(0x40E000, &gpa) != MAP_E_NOTMAPPED) {
+        puts("user fail guard\n");
+        return 0;
+    }
     let sl = nx_leaf(cr3_root(), 0x40F000);
     let gl = nx_leaf(cr3_root(), 0x40E000);
     if ((sl & 7) != 7 || (sl >> 63) == 0 || (gl & 1) != 0 || guard_probe(cr3_root()) == 0) {

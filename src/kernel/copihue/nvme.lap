@@ -52,7 +52,7 @@ fn nvme_map(dev: i64, fun: i64) -> i64 {
     if ((bar & 6) == 4) { pci_wr(0, dev, fun, 0x14, 0); }
     // Memoria; sin bus master (no hay DMA todavía); bit 10: sin INTx.
     pci_wr(0, dev, fun, 4, 0x0402);
-    if (map_page(NVME_BAR, NVME_BAR, 0x1B | pte_nx_bit()) == 0) { return 5; }
+    if (map_ident(NVME_BAR, 0x1B | pte_nx_bit()) != MAP_OK) { return 5; }
     return 0;
 }
 

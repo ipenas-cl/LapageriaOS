@@ -240,22 +240,7 @@ fn page_is_free(pa: i64) -> i64 {
     return 0;
 }
 
-fn pmm_test_high() -> i64 {
-    let pa = alloc_high_page();
-    if (pa == 0) { puts("pmm high fail alloc\n"); return 0; }
-    if (pa < 0x200000) { puts("pmm high fail low\n"); return 0; }
-    if (map_page(0x300000, pa, 3 | pte_nx_bit()) == 0) { puts("pmm high fail map\n"); return 0; }
-    let p: *u8 = 0x300000;
-    p[0] = 0xAB;
-    p[4095] = 0xCD;
-    if (p[0] != 0xAB || p[4095] != 0xCD) { puts("pmm high fail write\n"); return 0; }
-    if (unmap_page(0x300000) == 0) { puts("pmm high fail unmap\n"); return 0; }
-    if (free_page(pa) != PMM_OK) { puts("pmm high fail free\n"); return 0; }
-    puts("pmm high ok ");
-    put_hex(pa);
-    puts("\n");
-    return 0;
-}
+// pmm_test_high (mapea el marco) está en paging.lap: usa los MAP_*.
 
 fn pmm_test() -> i64 {
     let before = pmm_free;

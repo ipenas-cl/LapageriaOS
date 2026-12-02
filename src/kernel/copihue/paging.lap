@@ -65,58 +65,160 @@ fn cr3_root() -> i64 {
     return (read_cr3() >> 12) << 12;
 }
 
-fn map_in(root: i64, va: i64, pa: i64, flags: i64) -> i64 {
-    last_alloc_pt = 0;
-    if (pa < 0 || root <= 0) { return 0; }
-    if (va < 0 && hh_window(va) == 0) { return 0; }
+// Resultados de map_in, unmap_in y protect_in (VM-01). 0 es éxito y cada error
+// dice una sola cosa. Empiezan en 11 para no confundirse con los PMM_E_*.
+const MAP_OK = 0;
+// map_in: la va ya tiene una hoja presente. No se pisa (fuga o alias).
+const MAP_E_EXISTS = 11;
+// unmap_in, protect_in: la va no tiene hoja presente. No es éxito.
+const MAP_E_NOTMAPPED = 12;
+// va no canónica, o de la mitad alta fuera de la ventana del kernel.
+const MAP_E_BADVA = 13;
+// Falta la entrada de PML4 o de PDPT: map_in no crea esos niveles.
+const MAP_E_NODIR = 14;
+// La va cae dentro de una página grande (2 MiB o 1 GiB).
+const MAP_E_HUGE = 15;
+// No hubo marco para la tabla nueva; pmm_last_err dice si fue nomem o quota.
+const MAP_E_NOMEM = 16;
+// root no es una tabla (<= 0 o sin alinear), o pa negativo o sin alinear.
+const MAP_E_ARG = 17;
+
+fn map_err_name(code: i64) -> *u8 {
+    if (code == MAP_OK) { return "ok"; }
+    if (code == MAP_E_EXISTS) { return "exists"; }
+    if (code == MAP_E_NOTMAPPED) { return "notmapped"; }
+    if (code == MAP_E_BADVA) { return "badva"; }
+    if (code == MAP_E_NODIR) { return "nodir"; }
+    if (code == MAP_E_HUGE) { return "huge"; }
+    if (code == MAP_E_NOMEM) { return "nomem"; }
+    if (code == MAP_E_ARG) { return "arg"; }
+    return "?";
+}
+
+// Física de una entrada: bits 12..51. El << 1 tira el bit 63 (NX) antes del
+// >> aritmético; los bits 52..62 no se usan.
+fn pte_pa(e: i64) -> i64 {
+    return ((e << 1) >> 13) << 12;
+}
+
+// 1 si va es canónica y, en la mitad alta, cae en la ventana del kernel.
+fn va_ok(va: i64) -> i64 {
+    if (va < 0) { return hh_window(va); }
+    if ((va >> 47) != 0) { return 0; }
+    return 1;
+}
+
+// Baja de root hasta el PD de va. Deja su física en pd_out[0] (0 si no hay).
+fn map_walk(root: i64, va: i64, pd_out: *i64) -> i64 {
+    pd_out[0] = 0;
+    if (root <= 0 || (root & 4095) != 0) { return MAP_E_ARG; }
+    if (va_ok(va) == 0) { return MAP_E_BADVA; }
     let pml4: *u64 = root as *u64;
     let e = pml4[(va >> 39) & 511];
-    if ((e & 1) == 0) { return 0; }
-    let pdpt: *u64 = ((e >> 12) << 12) as *u64;
+    if ((e & 1) == 0) { return MAP_E_NODIR; }
+    let pdpt: *u64 = pte_pa(e) as *u64;
     e = pdpt[(va >> 30) & 511];
-    if ((e & 1) == 0) { return 0; }
-    let pd: *u64 = ((e >> 12) << 12) as *u64;
+    if ((e & 1) == 0) { return MAP_E_NODIR; }
+    if ((e & 128) != 0) { return MAP_E_HUGE; }
+    pd_out[0] = pte_pa(e);
+    return MAP_OK;
+}
+
+// Hoja de va en el PT, o 0 con el código en *code_out. Una entrada de PD sin
+// tabla es MAP_E_NOTMAPPED.
+fn map_leaf_slot(root: i64, va: i64, code_out: *i64) -> *u64 {
+    let pdpa: i64 = 0;
+    let r = map_walk(root, va, &pdpa);
+    code_out[0] = r;
+    if (r != MAP_OK) { return 0 as *u64; }
+    let pd: *u64 = pdpa as *u64;
+    let e = pd[(va >> 21) & 511];
+    if ((e & 1) == 0) {
+        code_out[0] = MAP_E_NOTMAPPED;
+        return 0 as *u64;
+    }
+    if ((e & 128) != 0) {
+        code_out[0] = MAP_E_HUGE;
+        return 0 as *u64;
+    }
+    let pt: *u64 = pte_pa(e) as *u64;
+    return &pt[(va >> 12) & 511];
+}
+
+// Mapea va -> pa con flags. MAP_OK o un MAP_E_*. Nunca pisa una hoja presente:
+// para cambiar permisos está protect_in, y para cambiar el marco, unmap_in
+// primero. Una tabla nueva entra al PD con el bit de usuario solo en la mitad
+// baja (7); en la ventana del kernel va con 3.
+fn map_in(root: i64, va: i64, pa: i64, flags: i64) -> i64 {
+    last_alloc_pt = 0;
+    if (pa < 0 || (pa & 4095) != 0) { return MAP_E_ARG; }
+    let pdpa: i64 = 0;
+    let r = map_walk(root, va, &pdpa);
+    if (r != MAP_OK) { return r; }
+    let pd: *u64 = pdpa as *u64;
     let i2 = (va >> 21) & 511;
-    e = pd[i2];
-    if ((e & 128) != 0) { return 0; }
+    let e = pd[i2];
+    if ((e & 1) != 0 && (e & 128) != 0) { return MAP_E_HUGE; }
     if ((e & 1) == 0) {
         let table = alloc_low_page();
-        if (table == 0) { return 0; }
+        if (table == 0) { return MAP_E_NOMEM; }
         zero_va(table);
-        pd[i2] = table | 7;
+        if (va < 0) { pd[i2] = table | 3; } else { pd[i2] = table | 7; }
         last_alloc_pt = table;
         e = pd[i2];
     }
-    let pt: *u64 = ((e >> 12) << 12) as *u64;
-    pt[(va >> 12) & 511] = ((pa >> 12) << 12) | flags;
+    let pt: *u64 = pte_pa(e) as *u64;
+    let i1 = (va >> 12) & 511;
+    if ((pt[i1] & 1) != 0) { return MAP_E_EXISTS; }
+    pt[i1] = pa | flags;
     invlpg(va);
-    return 1;
+    return MAP_OK;
 }
 
 fn map_page(va: i64, pa: i64, flags: i64) -> i64 {
     return map_in(cr3_root(), va, pa, flags);
 }
 
-fn unmap_in(root: i64, va: i64) -> i64 {
-    if (root <= 0) { return 0; }
-    if (va < 0 && hh_window(va) == 0) { return 0; }
-    let pml4: *u64 = root as *u64;
-    let e = pml4[(va >> 39) & 511];
-    if ((e & 1) == 0) { return 0; }
-    let pdpt: *u64 = ((e >> 12) << 12) as *u64;
-    e = pdpt[(va >> 30) & 511];
-    if ((e & 1) == 0) { return 0; }
-    let pd: *u64 = ((e >> 12) << 12) as *u64;
-    e = pd[(va >> 21) & 511];
-    if ((e & 1) == 0 || (e & 128) != 0) { return 0; }
-    let pt: *u64 = ((e >> 12) << 12) as *u64;
-    pt[(va >> 12) & 511] = 0;
-    invlpg(va);
-    return 1;
+// MMIO en identidad (ahci, net, nvme), que se puede pedir más de una vez: la
+// misma va ya mapeada a sí misma es MAP_OK. Mapeada a otro marco sigue siendo
+// MAP_E_EXISTS.
+fn map_ident(va: i64, flags: i64) -> i64 {
+    let r = map_page(va, va, flags);
+    if (r == MAP_E_EXISTS && pte_pa(nx_leaf(cr3_root(), va)) == va) { return MAP_OK; }
+    return r;
 }
 
-fn unmap_page(va: i64) -> i64 {
-    return unmap_in(cr3_root(), va);
+// Saca la hoja de va y hace invlpg. pa_out[0] queda con el marco que estaba
+// (0 si no había); el que llama decide si lo libera. MAP_E_NOTMAPPED si la va
+// no estaba mapeada.
+fn unmap_in(root: i64, va: i64, pa_out: *i64) -> i64 {
+    pa_out[0] = 0;
+    let r: i64 = 0;
+    let slot = map_leaf_slot(root, va, &r);
+    if (r != MAP_OK) { return r; }
+    let old = slot[0];
+    if ((old & 1) == 0) { return MAP_E_NOTMAPPED; }
+    slot[0] = 0;
+    invlpg(va);
+    pa_out[0] = pte_pa(old);
+    return MAP_OK;
+}
+
+fn unmap_page(va: i64, pa_out: *i64) -> i64 {
+    return unmap_in(cr3_root(), va, pa_out);
+}
+
+// Cambia los flags de una hoja presente y conserva su marco (por ejemplo, el
+// código de usuario que pasa de escritura a 5 después de copiarlo).
+fn protect_in(root: i64, va: i64, flags: i64) -> i64 {
+    let r: i64 = 0;
+    let slot = map_leaf_slot(root, va, &r);
+    if (r != MAP_OK) { return r; }
+    let old = slot[0];
+    if ((old & 1) == 0) { return MAP_E_NOTMAPPED; }
+    slot[0] = pte_pa(old) | flags;
+    invlpg(va);
+    return MAP_OK;
 }
 
 fn zero_va(va: i64) -> i64 {
@@ -129,19 +231,46 @@ fn zero_va(va: i64) -> i64 {
     return 0;
 }
 
-// Not-present fault from ring 0: back the faulting page with a real frame
-// and zero it. Pages at or above 2MB are preferred so the identity-mapped
-// window stays available for page tables.
-fn demand_map(va: i64) -> i64 {
+fn demand_zone(va: i64) -> i64 {
     if (va < 0 || va >= 0x8000000) { return 0; }
+    return 1;
+}
+
+// Not-present fault from ring 0 inside the demand zone: back the faulting
+// page with a real frame and zero it. Pages at or above 2MB are preferred so
+// the identity-mapped window stays available for page tables. MAP_OK, or
+// MAP_E_BADVA outside the zone, or why the map failed.
+fn demand_map(va: i64) -> i64 {
+    if (demand_zone(va) == 0) { return MAP_E_BADVA; }
     let page = (va >> 12) << 12;
     let pa = alloc_high_page();
     if (pa == 0) { pa = alloc_page(); }
-    if (pa == 0) { return 0; }
-    if (map_page(page, pa, 3 | pte_nx_bit()) == 0) {
+    if (pa == 0) { return MAP_E_NOMEM; }
+    let r = map_page(page, pa, 3 | pte_nx_bit());
+    if (r != MAP_OK) {
         free_page(pa);
-        return 0;
+        return r;
     }
     zero_va(page);
-    return 1;
+    return MAP_OK;
+}
+
+// Segunda parte de `pmm` (pmm_test, pmm.lap): un marco de 2 MiB para arriba
+// solo se usa después de map_page.
+fn pmm_test_high() -> i64 {
+    let pa = alloc_high_page();
+    if (pa == 0) { puts("pmm high fail alloc\n"); return 0; }
+    if (pa < 0x200000) { puts("pmm high fail low\n"); return 0; }
+    if (map_page(0x300000, pa, 3 | pte_nx_bit()) != MAP_OK) { puts("pmm high fail map\n"); return 0; }
+    let p: *u8 = 0x300000;
+    p[0] = 0xAB;
+    p[4095] = 0xCD;
+    if (p[0] != 0xAB || p[4095] != 0xCD) { puts("pmm high fail write\n"); return 0; }
+    let old: i64 = 0;
+    if (unmap_page(0x300000, &old) != MAP_OK || old != pa) { puts("pmm high fail unmap\n"); return 0; }
+    if (free_page(pa) != PMM_OK) { puts("pmm high fail free\n"); return 0; }
+    puts("pmm high ok ");
+    put_hex(pa);
+    puts("\n");
+    return 0;
 }

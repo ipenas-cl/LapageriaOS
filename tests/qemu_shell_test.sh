@@ -438,6 +438,24 @@ set -- $pe
 [ $(($2)) -ge $((0x100000)) ] && [ $(($2)) -lt $((0x8000000)) ] || fail "pmm edge hole $2 is not between 1 MiB and 128 MiB"
 echo "ok   pmm edge: notowned (marco 0, imagen, hueco E820 $2), align, range, double, quota y nomem distintos; $1 marcos agotados y devueltos"
 
+# VM-01: map_in no pisa una hoja (exists), unmap_in de algo sin mapa no es éxito
+# (notmapped) y devuelve el marco, va mala, sin directorio, página grande y sin
+# tabla por falta de memoria, cada uno con su código. Con X -> A en la TLB, el
+# unmap tiene que invalidarla: la lectura de X después es #PF no presente.
+off=$(wc -c < "$SERIAL" | tr -d ' ')
+typewait "vm map" 200
+win=$(tail -c +$((off + 1)) "$SERIAL" | tr -d '\r')
+vm_bad=$(printf '%s\n' "$win" | grep '^vm map fail' | head -1)
+[ -z "$vm_bad" ] || fail "vm map: $vm_bad"
+printf '%s\n' "$win" | grep -qx "vm map exists=exists notmapped=notmapped badva=badva nodir=nodir huge=huge nomem=nomem" \
+    || fail "vm map: result codes line missing or wrong"
+vmx=$(printf '%s\n' "$win" | sed -n 's/^vm map ok unmap=frame invlpg=fault kpde=3 va=\(0x[0-9a-f]\{16\}\) free=\([0-9][0-9]*\)$/\1 \2/p' | head -1)
+[ -n "${vmx:-}" ] || fail "no 'vm map ok ... kpde=3' line"
+set -- $vmx
+printf '%s\n' "$win" | grep -Eqx "exception: vector 14 #PF page fault err=0x00000000 \(np read kernel\) cr2=$1 rip=0xffffffff80[0-9a-f]{6}" \
+    || fail "vm map: the read of $1 after unmap did not #PF (stale TLB?)"
+echo "ok   vm map: exists, notmapped, badva, nodir, huge, nomem; unmap devuelve el marco, #PF tras unmap (invlpg), tabla alta sin bit U; pmm free=$2"
+
 # Two address spaces and the PIT round-robin. `sched` returns to the
 # prompt; the spins are user-mode, so this waits longer than a shell command.
 # pf y switch quedan prendidas para cotejar los contadores al volver.

@@ -80,6 +80,33 @@ fn exc_name(vec: i64) -> *u8 {
     return "reserved";
 }
 
+// Bits 0..4 del código de error de #PF, en texto: (p|np) (read|write)
+// (user|kernel) y, si están, rsvd y fetch. Ej.: (np write kernel).
+fn pf_err_text(err: i64) -> i64 {
+    putc('(');
+    if ((err & 1) != 0) { puts("p"); } else { puts("np"); }
+    if ((err & 2) != 0) { puts(" write"); } else { puts(" read"); }
+    if ((err & 4) != 0) { puts(" user"); } else { puts(" kernel"); }
+    if ((err & 8) != 0) { puts(" rsvd"); }
+    if ((err & 16) != 0) { puts(" fetch"); }
+    putc(')');
+    return 0;
+}
+
+// La línea de un #PF: código decodificado, CR2 y RIP en 64 bits.
+fn pf_line(err: i64, cr2: i64, rip: i64) -> i64 {
+    puts("exception: vector 14 #PF page fault err=");
+    put_hex(err);
+    putc(' ');
+    pf_err_text(err);
+    puts(" cr2=");
+    put_hex64(cr2);
+    puts(" rip=");
+    put_hex64(rip);
+    puts("\n");
+    return 0;
+}
+
 fn exc_report(vec: i64, err: i64, has_err: i64, fault_addr: i64) -> i64 {
     puts("exception: vector ");
     put_int(vec);
@@ -107,7 +134,7 @@ fn cpu_fault(vec: i64, err: i64, has_err: i64) -> i64 {
         resume_shell();
         while (1) { hlt(); }
     }
-    if (vec == 14 && (err & 1) == 0 && demand_map(fault_addr) != 0) { return 0; }
+    if (vec == 14 && (err & 1) == 0 && demand_map(fault_addr) == MAP_OK) { return 0; }
     while (1) { hlt(); }
     return 0;
 }
@@ -164,6 +191,12 @@ interrupt fn exc14(frame: *PfFrame) {
     // escritura. restore_context vuelve al comando; no se reintenta.
     if (nx_probe != 0 && (frame.error_code & 4) == 0) {
         if (nx_kernel_fault(frame) != 0) { return; }
+    }
+    // Sonda de `vm` (vm.lap): lectura de anillo 0 que tiene que fallar.
+    // Vuelve al comando sin demandar ni detener.
+    if (vm_probe != 0 && (frame.error_code & 4) == 0) {
+        vm_kernel_fault(frame);
+        return;
     }
     // Lectura de anillo 0 a una página baja del kernel ya retirada.
     // No se demanda: la identidad no vuelve.

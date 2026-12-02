@@ -1,0 +1,370 @@
+// VM-01: pruebas de memoria virtual desde el shell. Corren en anillo 0 con las
+// tablas del arranque (CR3 0x1000) y dejan el PMM y las tablas como estaban.
+//
+//   vm map    map_in / unmap_in / protect_in: cada resultado con su código,
+//             sin pisar un mapeo, y el invlpg de unmap probado con la TLB llena.
+//   vm null   lectura de la dirección 0 desde anillo 0 con la sonda: #PF de
+//             página no presente y la página nula sigue sin mapa (demand_map
+//             tampoco la mapea).
+//
+// La sonda es la de nx/hh: vm_probe en 1, contexto guardado en vm_ctx, y el
+// #PF de anillo 0 (exc14) vuelve con restore_context en vez de demandar o
+// detenerse.
+
+let vm_probe: i64 = 0;
+let vm_miss: i64 = 0;
+let vm_err: i64 = 0;
+let vm_cr2: i64 = 0;
+let vm_rip: i64 = 0;
+let vm_ctx: Ctx;
+// Siempre 0. La dirección nula sale de una variable, no de un literal.
+let vm_zero: i64 = 0;
+// Marcos de la ventana baja tomados para agotar alloc_low_page (vm map nomem).
+let vm_low: [i64; 256];
+
+fn vm_kernel_fault(frame: *PfFrame) -> i64 {
+    vm_err = frame.error_code;
+    vm_cr2 = read_cr2();
+    vm_rip = frame.rip;
+    vm_probe = 0;
+    pf_line(vm_err, vm_cr2, vm_rip);
+    restore_context(&vm_ctx);
+    return 0;
+}
+
+// Lee un byte de va con la sonda. 1 si dio #PF (vm_err, vm_cr2 quedan con el
+// fallo), 0 si la lectura pasó (vm_err queda con el byte leído).
+fn vm_read_probe(va: i64) -> i64 {
+    vm_miss = 1;
+    vm_err = 0 - 1;
+    vm_cr2 = 0 - 1;
+    let iflags: u64 = irq_save();
+    if (save_context(&vm_ctx) == 0) {
+        vm_ctx.rip = label_addr(after_vm_probe);
+        vm_probe = 1;
+        let p: *u8 = va as *u8;
+        let b = p[0];
+        vm_miss = 0;
+        vm_err = b;
+    }
+    label after_vm_probe;
+    vm_probe = 0;
+    irq_restore(iflags);
+    return vm_miss;
+}
+
+fn vm_fail(tag: *u8, got: i64) -> i64 {
+    puts("vm map fail ");
+    puts(tag);
+    puts(" got=");
+    puts(map_err_name(got));
+    puts("\n");
+    return 0;
+}
+
+// Entrada del PD de las tablas del arranque (PML4 0x1000) para la va baja va.
+fn vm_boot_pd() -> *u64 {
+    let pml4: *u64 = 0x1000;
+    let pdpt: *u64 = pte_pa(pml4[0]) as *u64;
+    return pte_pa(pdpt[0]) as *u64;
+}
+
+// Una ranura vacía del PD bajo entre 512 MiB y 1 GiB (ahí no hay RAM ni MMIO):
+// su índice, o 0 si no hay ninguna.
+fn vm_free_slot() -> i64 {
+    let pd = vm_boot_pd();
+    let i = 256;
+    while (i < 512) {
+        if (pd[i] == 0) { return i; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Toma todos los marcos de la ventana baja (alloc_low_page) y devuelve cuántos.
+fn vm_drain_low() -> i64 {
+    let n = 0;
+    while (n < 256) {
+        let pa = alloc_low_page();
+        if (pa == 0) { return n; }
+        vm_low[n] = pa;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Devuelve los n marcos de vm_drain_low. Cuántos volvieron con PMM_OK.
+fn vm_refill_low(n: i64) -> i64 {
+    let ok = 0;
+    let i = 0;
+    while (i < n) {
+        if (free_page(vm_low[i]) == PMM_OK) { ok = ok + 1; }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn vm_map_test() -> i64 {
+    if (cr3_root() != 0x1000) {
+        puts("vm map fail cr3\n");
+        return 0;
+    }
+    let before = pmm_free;
+    let slot = vm_free_slot();
+    if (slot == 0) {
+        puts("vm map fail slot\n");
+        return 0;
+    }
+    let pd = vm_boot_pd();
+    let x = slot << 21;
+    x = x + 0x5000;
+    let a = alloc_low_page();
+    let b = alloc_low_page();
+    if (a == 0 || b == 0) {
+        puts("vm map fail alloc\n");
+        return 0;
+    }
+    // B ya trae 0xBB, escrito por la identidad baja (B < 2 MiB).
+    let pb: *u8 = b as *u8;
+    pb[0] = 0xBB;
+    let px: *u8 = x as *u8;
+    let iflags: u64 = irq_save();
+    // 1. X -> A en una ranura sin tabla: map_in crea la tabla.
+    let r = map_page(x, a, 3 | pte_nx_bit());
+    let table = last_alloc_pt;
+    if (r != MAP_OK || table == 0) {
+        irq_restore(iflags);
+        return vm_fail("map", r);
+    }
+    // Una tabla de la mitad baja lleva el bit de usuario en el PD (7).
+    if ((pd[slot] & 7) != 7) {
+        irq_restore(iflags);
+        return vm_fail("lowpde", r);
+    }
+    px[0] = 0xAA;
+    // Leer X deja la traducción X -> A en la TLB.
+    if (px[0] != 0xAA) {
+        irq_restore(iflags);
+        return vm_fail("write", r);
+    }
+    // 2. X otra vez, a B: no se pisa. X sigue leyendo A.
+    let r_exists = map_page(x, b, 3 | pte_nx_bit());
+    if (r_exists != MAP_E_EXISTS || px[0] != 0xAA || pte_pa(nx_leaf(0x1000, x)) != a) {
+        irq_restore(iflags);
+        return vm_fail("exists", r_exists);
+    }
+    // 3. unmap devuelve el marco que estaba.
+    let got: i64 = 0;
+    r = unmap_page(x, &got);
+    if (r != MAP_OK || got != a) {
+        irq_restore(iflags);
+        return vm_fail("unmap", r);
+    }
+    irq_restore(iflags);
+    // La TLB tenía X -> A. Sin el invlpg de unmap_in, esta lectura pasaría.
+    if (vm_read_probe(x) == 0) {
+        puts("vm map fail stale tlb read=");
+        put_hex(vm_err);
+        puts("\n");
+        return 0;
+    }
+    if ((vm_err & 1) != 0 || vm_cr2 != x) { return vm_fail("stale", MAP_OK); }
+    iflags = irq_save();
+    // 4. Ya no está mapeado: no es éxito.
+    got = 0 - 1;
+    let r_notmapped = unmap_page(x, &got);
+    if (r_notmapped != MAP_E_NOTMAPPED || got != 0) {
+        irq_restore(iflags);
+        return vm_fail("notmapped", r_notmapped);
+    }
+    // protect_in tampoco cambia permisos de algo que no está.
+    r = protect_in(0x1000, x, 1);
+    if (r != MAP_E_NOTMAPPED) {
+        irq_restore(iflags);
+        return vm_fail("protect", r);
+    }
+    // 5. X -> B: se lee 0xBB, no el 0xAA de A.
+    r = map_page(x, b, 3 | pte_nx_bit());
+    if (r != MAP_OK || last_alloc_pt != 0) {
+        irq_restore(iflags);
+        return vm_fail("remap", r);
+    }
+    if (px[0] != 0xBB) {
+        irq_restore(iflags);
+        puts("vm map fail remap read=");
+        put_hex(px[0]);
+        puts("\n");
+        return 0;
+    }
+    got = 0;
+    r = unmap_page(x, &got);
+    if (r != MAP_OK || got != b) {
+        irq_restore(iflags);
+        return vm_fail("unmap2", r);
+    }
+    // 6. va no canónica y va de la mitad alta fuera de la ventana del kernel.
+    let nc = 1;
+    nc = nc << 47;
+    let r_badva = map_page(nc, b, 3 | pte_nx_bit());
+    if (r_badva != MAP_E_BADVA || unmap_page(nc, &got) != MAP_E_BADVA) {
+        irq_restore(iflags);
+        return vm_fail("badva", r_badva);
+    }
+    r = map_page(hh_base() + 0x600000, b, 3 | pte_nx_bit());
+    if (r != MAP_E_BADVA) {
+        irq_restore(iflags);
+        return vm_fail("badva-hh", r);
+    }
+    // 7. PML4[1] no existe en las tablas del arranque: map_in no crea PDPT.
+    let nd = 1;
+    nd = nd << 39;
+    let r_nodir = map_page(nd, b, 3 | pte_nx_bit());
+    if (r_nodir != MAP_E_NODIR || unmap_page(nd, &got) != MAP_E_NODIR) {
+        irq_restore(iflags);
+        return vm_fail("nodir", r_nodir);
+    }
+    // La tabla de X ya no tiene hojas: se saca del PD y se devuelve.
+    pd[slot] = 0;
+    invlpg(x);
+    if (free_page(table) != PMM_OK) {
+        irq_restore(iflags);
+        return vm_fail("table", MAP_OK);
+    }
+    // 8. Página de 2 MiB. nx_split partió todas las del arranque en 4 KiB, así
+    // que se pone una de paso en la ranura vacía (física 0, supervisor, NX). No
+    // se lee ni se escribe por ella; se borra enseguida.
+    pd[slot] = pte_nx_bit() | 0x83;
+    let r_huge = map_page(x, b, 3 | pte_nx_bit());
+    let r_huge2 = unmap_page(x, &got);
+    let r_huge3 = protect_in(0x1000, x, 1);
+    pd[slot] = 0;
+    invlpg(x);
+    if (r_huge != MAP_E_HUGE || r_huge2 != MAP_E_HUGE || r_huge3 != MAP_E_HUGE) {
+        irq_restore(iflags);
+        return vm_fail("huge", r_huge);
+    }
+    // 9. Sin marcos en la ventana baja no hay tabla nueva: nomem, y pmm_last_err
+    // dice por qué. Nada se mapea mientras el pool bajo está vacío.
+    let taken = vm_drain_low();
+    let r_nomem = map_page(x, b, 3 | pte_nx_bit());
+    let why = pmm_last_err;
+    let slot_after = pd[slot];
+    let back = vm_refill_low(taken);
+    irq_restore(iflags);
+    if (r_nomem != MAP_E_NOMEM || why != PMM_E_NOMEM || slot_after != 0 || back != taken) {
+        return vm_fail("nomem", r_nomem);
+    }
+    // 10. Una tabla nueva de la mitad alta va sin bit de usuario (3, no 7). PD[1]
+    // de la ventana (0xFFFFFFFF80200000..) está vacío desde el arranque.
+    let hpd: *u64 = 0x5000;
+    let r_kpde = MAP_OK;
+    let kpde = 0;
+    if (hpd[1] == 0) {
+        let hv = hh_base() + 0x3FF000;
+        r_kpde = map_page(hv, b, 3 | pte_nx_bit());
+        let ht = last_alloc_pt;
+        kpde = hpd[1] & 7;
+        if (r_kpde == MAP_OK) { unmap_page(hv, &got); }
+        if (ht != 0) {
+            hpd[1] = 0;
+            invlpg(hv);
+            free_page(ht);
+        }
+        if (r_kpde != MAP_OK || ht == 0 || kpde != 3) { return vm_fail("kpde", r_kpde); }
+    } else {
+        return vm_fail("kpde-busy", MAP_OK);
+    }
+    if (free_page(a) != PMM_OK || free_page(b) != PMM_OK) { return vm_fail("free", MAP_OK); }
+    if (pmm_free != before) {
+        puts("vm map fail leak before=");
+        put_int(before);
+        puts(" after=");
+        put_int(pmm_free);
+        puts("\n");
+        return 0;
+    }
+    puts("vm map exists=");
+    puts(map_err_name(r_exists));
+    puts(" notmapped=");
+    puts(map_err_name(r_notmapped));
+    puts(" badva=");
+    puts(map_err_name(r_badva));
+    puts(" nodir=");
+    puts(map_err_name(r_nodir));
+    puts(" huge=");
+    puts(map_err_name(r_huge));
+    puts(" nomem=");
+    puts(map_err_name(r_nomem));
+    puts("\n");
+    puts("vm map ok unmap=frame invlpg=fault kpde=");
+    put_int(kpde);
+    puts(" va=");
+    put_hex64(x);
+    puts(" free=");
+    put_int(pmm_free);
+    puts("\n");
+    return 1;
+}
+
+fn vm_null_test() -> i64 {
+    if ((nx_leaf(cr3_root(), 0) & 1) != 0) {
+        puts("vm fail null mapped\n");
+        return 0;
+    }
+    let mem = pmm_free;
+    if (vm_read_probe(vm_zero) == 0) {
+        puts("vm fail null read=");
+        put_hex(vm_err);
+        puts("\n");
+        return 0;
+    }
+    if (vm_err != 0 || vm_cr2 != 0) {
+        puts("vm fail null err=");
+        put_hex(vm_err);
+        puts(" cr2=");
+        put_hex64(vm_cr2);
+        puts("\n");
+        return 0;
+    }
+    // demand_map ya no da marco a la página nula, ni a la RAM baja, ni más
+    // allá de 128 MiB.
+    let d0 = demand_map(vm_zero);
+    let d1 = demand_map(0x1FF000);
+    let d2 = demand_map(0x8000000);
+    if (d0 != MAP_E_BADVA || d1 != MAP_E_BADVA || d2 != MAP_E_BADVA) {
+        puts("vm fail null demand=");
+        puts(map_err_name(d0));
+        puts("\n");
+        return 0;
+    }
+    if ((nx_leaf(cr3_root(), 0) & 1) != 0 || pmm_free != mem) {
+        puts("vm fail null mapped\n");
+        return 0;
+    }
+    puts("vm ok null err=");
+    put_hex(vm_err);
+    putc(' ');
+    pf_err_text(vm_err);
+    puts(" cr2=");
+    put_hex64(vm_cr2);
+    puts("\n");
+    puts("vm ok null pte=0 demand=");
+    puts(map_err_name(d0));
+    puts("\n");
+    return 1;
+}
+
+fn cmd_vm() -> i64 {
+    parse_pos = 2;
+    while (parse_pos < line_len && line[parse_pos] == ' ') { parse_pos++; }
+    if (parse_pos + 2 < line_len && line[parse_pos] == 'm' && line[parse_pos + 1] == 'a' && line[parse_pos + 2] == 'p') {
+        vm_map_test();
+        return 0;
+    }
+    if (parse_pos + 3 < line_len && line[parse_pos] == 'n' && line[parse_pos + 1] == 'u' && line[parse_pos + 2] == 'l' && line[parse_pos + 3] == 'l') {
+        vm_null_test();
+        return 0;
+    }
+    puts("usage: vm map|null\n");
+    return 0;
+}
