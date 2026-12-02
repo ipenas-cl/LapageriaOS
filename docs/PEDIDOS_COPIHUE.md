@@ -2,9 +2,11 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.7, commit
-`7c4e5f87a7611dab8f3fc9b2011f064521f32a74` (EX-14). `git -C build/copihue
-rev-parse HEAD` después del `make` devolvió ese commit. Hasta EX-13b el pin era
+Compilador fijado en el Makefile: v0.45.9, commit
+`d934bc49af868b5f5e69c5f25d8cd6e89203daad` (EX-15). `git -C build/copihue
+rev-parse HEAD` después del `make` devolvió ese commit. Hasta EX-14 el pin era
+v0.45.7 (`7c4e5f87a7611dab8f3fc9b2011f064521f32a74`; EX-15 salta v0.45.8).
+Hasta EX-13b el pin era
 v0.45.6 (`b3c5d39c3597e096db4d40d5dc64c3573927329c`); EX-13 saltó v0.45.2–v0.45.4.
 Hasta EX-12 el pin era v0.45.1 (`d1a5fc392d5d3f1951d45d615cb7c6bca6d8607f`,
 salta v0.45.0). Hasta EX-11

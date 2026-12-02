@@ -8,6 +8,17 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+EX-15, pin de Copihue v0.45.9 (`d934bc4`), desde v0.45.7 (salta v0.45.8).
+v0.45.8 vuelve error de compilación un índice constante fuera de rango en la
+lectura o en `&a[i]` de un arreglo local y los arreglos `[T; 0]`; v0.45.9 deja
+usar una `const` antes de su declaración, rechaza una función, un global, un
+`for` o un `match` con el nombre de una `const`, comprueba el índice de un
+literal de cadena en todos los modos y hace que el trap de un kernel (y el de
+`--checked`) sea `ud2`. El árbol compila sin cambios de código: no hay literales
+de cadena indexados ni nombres que choquen con una `const`, y `kernel.bin`
+(553951 bytes), `stage2.bin` (2518), `boot.bin`, el cargador UEFI y los 20
+programas de usuario salen idénticos byte a byte a los de v0.45.7.
+
 BOOT-02, kernel grande por BIOS y por UEFI. La imagen (archivo + `.bss`) ya no
 es una sola página de 2 MiB: es una región de `KERNEL_IMAGE_MIB` MiB desde
 `0x400000` (hoy 4, `0x400000`..`0x7FFFFF`, PD alta [2] y [3]), y de esa
