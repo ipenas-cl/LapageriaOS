@@ -8,6 +8,16 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+PIN24, pin de Copihue v0.45.24 (`40b815e`), desde v0.45.19 (salta v0.45.20 a
+v0.45.23). El árbol compila sin errores ni cambios: el `-S` de `boot`, `stage2`,
+el kernel y los 24 programas de usuario es igual con las dos versiones salvo la
+línea de versión del encabezado. Las reglas nuevas de escape de direcciones del
+marco (0.45.20–0.45.23) no encuentran nada; ninguna función se llama `syscall2`
+ni se llama directo a una `syscall fn`. `kernel.bin` 656800 bytes, `.bss`
+467540, fin de imagen `0x5127f4`, `stage2.bin` 2521: iguales. `make qemu-test`
+271 `ok`, como antes. v0.45.24 trae el retorno doble de syscall (`syscall2`,
+`-> (i64, i64)`), que cierra el pedido de la etapa 4.
+
 WEB, servidor HTTP/1.0 de anillo 3. `src/user/httpd.lap` es un AXE2 del
 compilador (`--flat 0x400000 --axe2 --checked`) sobre las syscalls TCP 17, 18,
 20, 21 y 22; `tcp plant` lo escribe como `httpd` y `exec httpd` lo corre.
