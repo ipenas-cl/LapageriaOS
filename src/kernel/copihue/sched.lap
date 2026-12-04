@@ -471,6 +471,12 @@ fn release_proc(pi: i64) -> i64 {
     proc_stk[pi] = 0;
     udp_release(pi);
     tcp_release(pi);
+    // SCHED: un padre dormido en wait despierta: si al hijo lo retiraron (halt,
+    // kill, el tope de CPU) no va a haber exit que lo despierte. Su wait vuelve
+    // a mirar y da lo que corresponda (el zombi si salió con exit; si no,
+    // WAIT_E_NOENT o WAIT_E_NOCHILD).
+    let par = parent_slot(pi);
+    if (par >= 0 && proc_state[par] == 6) { proc_state[par] = 1; }
     // Etapa 4: sus hijos quedan sin padre (un zombi suyo se libera).
     orphan_children(pi);
     return f;

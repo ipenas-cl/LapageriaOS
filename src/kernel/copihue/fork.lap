@@ -57,8 +57,9 @@ const EXEC_E_NAME = -58;
 
 // wait: el que llama no tiene hijos (wait(-1)).
 const WAIT_E_NOCHILD = -60;
-// wait: el hijo existe y sigue vivo, con flags & 1 (no bloquear), o sin otro
-// proceso que pueda correr mientras se espera.
+// wait: el hijo existe y sigue vivo, con flags & 1 (no bloquear). SCHED: sin
+// flags & 1 wait duerme aunque no haya otro proceso que pueda correr (antes
+// daba este código en ese caso).
 const WAIT_E_ALIVE = -61;
 // wait: ningún proceso (vivo o zombi) tiene ese pid.
 const WAIT_E_NOENT = -62;
@@ -386,7 +387,15 @@ fn sys_fork() -> i64 {
 
 // Duerme a me (estado 6) y pasa a q. Al despertar, el proceso vuelve a
 // ejecutar el `syscall` de wait con los mismos argumentos (como udp_park):
-// rax = 31, rdi = pid, rsi = flags; rdx en 0. No vuelve.
+// rax = 31, rdi = pid, rsi = flags; rdx en 0. Los demás GPR van en 0 (forge)
+// salvo rbp, el del usuario. No vuelve.
+// SCHED: q = -1 (nadie más listo). Con zonas en segundo plano la CPU vuelve
+// al shell (bg_shell), que sigue atendiendo. Si no, pasa a la tarea ociosa
+// (idle_loop, hlt en su propia pila, anillo 0): el PIT (timer_idle_switch)
+// reanuda al primer proceso que quede listo, el hijo que despierta del recv
+// por el plazo o por la red. Sin espera activa. Cuando el hijo sale,
+// exit_current despierta al padre (6 -> 1) y el padre vuelve a ejecutar su
+// wait, que recoge al zombi.
 fn wait_park(me: i64, q: i64, pid: i64, flags: i64) -> i64 {
     read_user_ctx();
     let urbp = user_rbp();
@@ -396,8 +405,15 @@ fn wait_park(me: i64, q: i64, pid: i64, flags: i64) -> i64 {
     fr[8] = pid;
     fr[9] = flags;
     fr[10] = urbp;
-    switch_to(q);
+    if (q >= 0) {
+        switch_to(q);
+        proc_state[me] = 6;
+        resume_frame();
+    }
     proc_state[me] = 6;
+    if (bg_on != 0 && shell_ksp != 0) { bg_shell(); }
+    idle_on = 1;
+    saved_ksp = idle_forge();
     resume_frame();
     return 0;
 }
@@ -405,7 +421,8 @@ fn wait_park(me: i64, q: i64, pid: i64, flags: i64) -> i64 {
 // Syscall 31. pid > 0 es ese hijo; -1 es cualquiera (un zombi primero). Con
 // un zombi: libera la ranura y da (su pid, su código). Con el hijo vivo:
 // WAIT_E_ALIVE si flags & 1; si no, duerme hasta que un hijo salga y vuelve a
-// mirar. Todo error da WAIT_NOCODE como código. No escribe en memoria del
+// mirar, aunque no haya otro proceso listo (SCHED: antes daba WAIT_E_ALIVE).
+// Todo error da WAIT_NOCODE como código. No escribe en memoria del
 // proceso: el código va por rdx (sys_user).
 fn sys_wait(pid: i64, flags: i64) -> WaitRes {
     if (sched_on == 0) { return wait_err(SYS_E_CTX); }
@@ -430,8 +447,8 @@ fn sys_wait(pid: i64, flags: i64) -> WaitRes {
     }
     if ((flags & 1) != 0) { return wait_err(WAIT_E_ALIVE); }
     let q = other_runnable(me);
-    // Nadie más puede correr (el hijo duerme en recv): no hay a quién ceder.
-    if (q < 0 || proc_ksp[q] == 0) { return wait_err(WAIT_E_ALIVE); }
+    // Nadie más puede correr (el hijo duerme en recv): wait_park duerme igual.
+    if (q >= 0 && proc_ksp[q] == 0) { q = 0 - 1; }
     wait_park(me, q, pid, flags);
     return wait_err(WAIT_E_ALIVE);
 }
