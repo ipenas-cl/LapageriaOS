@@ -311,9 +311,15 @@ interrupt fn irq_timer(frame: *InterruptFrame) {
         udp_tick();
         saved_cs = frame.cs;
         saved_ksp = frame as i64 - 120;
-        if (timer_should_switch() != 0) {
+        let sw = timer_should_switch();
+        // ZONAS-IP: zonas en segundo plano y una tecla esperando: el shell.
+        bg_preempt(sw);
+        if (sw != 0) {
             frame = (saved_ksp + 120) as *InterruptFrame;
         }
+    } else if (bg_on != 0) {
+        // El shell atiende y los procesos esperan: los plazos de recv siguen.
+        udp_tick();
     }
 }
 

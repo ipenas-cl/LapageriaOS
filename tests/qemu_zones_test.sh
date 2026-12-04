@@ -145,8 +145,8 @@ typewait "fs mkdir /m" 30
 mf /m/mq "name=mq" "program=ztest" "mem=12"
 want "fs cat /m/mq" "fs live name=mq"
 want "zone create /m/mq" "zone created 1 mq defined"
-zl mq | grep -qx "zone list 1 mq estado=defined mem=0/12 max=0 cpu=0/20 ticks=0/- prog=ztest" || fail "zone list mq defined: $(zl mq)"
-echo "ok   (a) manifiesto de 3 líneas con fs append; zone create /m/mq: zone created 1 mq defined; zone list: estado=defined mem=0/12 prog=ztest"
+zl mq | grep -qx "zone list 1 mq estado=defined mem=0/12 max=0 cpu=0/20 ticks=0/- prog=ztest ip=-" || fail "zone list mq defined: $(zl mq)"
+echo "ok   (a) manifiesto de 3 líneas con fs append; zone create /m/mq: zone created 1 mq defined; zone list: estado=defined mem=0/12 prog=ztest ip=-"
 
 # ---- (b) y (c) memoria: ztest en mq ----
 typewait "zone boot mq" 300
@@ -184,7 +184,7 @@ st=$(printf '%s\n' "$w" | sed -n 's/^zone cpu-stopped hog pid=1 ticks=\([0-9]*\)
 [ -n "$st" ] || fail "zone boot hog sin 'zone cpu-stopped hog pid=1 ticks=N/30': $(printf '%s' "$w" | tr '\n' '|')"
 [ "$st" -ge 30 ] && [ "$st" -le 35 ] || fail "cpu-stopped con $st ticks; esperaba de 30 a 35"
 printf '%s\n' "$w" | grep -q 'zone leak\|user killed' && fail "zone boot hog: fuga o fallo"
-zl hog | grep -qx "zone list 2 hog estado=cpu-stopped mem=0/16 max=[0-9]* cpu=10/20 ticks=$st/30 prog=parcpu" || fail "zone list hog: $(zl hog)"
+zl hog | grep -qx "zone list 2 hog estado=cpu-stopped mem=0/16 max=[0-9]* cpu=10/20 ticks=$st/30 prog=parcpu ip=-" || fail "zone list hog: $(zl hog)"
 echo "ok   (c) CPU: parcpu en hog (cpu=10, cputot=30) pide 90 ticks y el kernel la detiene en $st: estado cpu-stopped, mem=0/16"
 want "zone halt hog" "zone fail 45 zona-no-corre"
 typewait "fs write /zonas/hog/q y" 30
@@ -222,7 +222,7 @@ bad /m/th 43 limite-enorme "name=th" "program=ztest" "cputot=100001"
 bad /m/s9 49 syscall-no-permitida "name=s9" "program=ztest" "syscalls=1,5,9"
 bad /m/s32 49 syscall-no-permitida "name=s32" "program=ztest" "syscalls=1,32"
 bad /m/se 37 valor-no-numerico "name=se" "program=ztest" "syscalls=1,,5"
-bad /m/ip 48 ip-no-soportada "name=ip" "program=ztest" "ip=10.0.2.16"
+bad /m/ip 60 ip-mal-formada "name=ip" "program=ztest" "ip=10.0.2"
 bad /m/pb 47 programa-invalido "name=pb" "program=a/b"
 bad /m/bn 56 base-invalida "name=bn" "program=ztest" "base=/nada"
 mf /m/big "x=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "x=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" \
@@ -230,7 +230,7 @@ mf /m/big "x=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "x=bbb
     "x=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 want "zone create /m/big" "zone fail 33 manifiesto-largo"
 echo "ok   (e) manifiesto: inexistente 31, ilegible 32, largo 33, sin '=' 34, clave desconocida 35 y repetida 36, no numérico 37 (abc, -1, lista vacía), falta name 38 y program 39"
-echo "ok   (e) límites: nombre de 9 o con '.' 40; mem 0 / cpu 0 / cputot 0 dan 42; mem 4097 / 20 cifras, cpu 21, cputot 100001 dan 43; syscall 9 o 32 da 49; ip 48; programa con '/' 47; base inexistente 56"
+echo "ok   (e) límites: nombre de 9 o con '.' 40; mem 0 / cpu 0 / cputot 0 dan 42; mem 4097 / 20 cifras, cpu 21, cputot 100001 dan 43; syscall 9 o 32 da 49; ip=10.0.2 da 60 (el 48 quedó retirado, ZONAS-IP); programa con '/' 47; base inexistente 56"
 
 mf /m/n8 "name=abcdefgh" "program=ztest" "mem=4096"
 want "zone create /m/n8" "zone created 3 abcdefgh defined"
@@ -278,8 +278,8 @@ want "zone create /m/x9" "zone created 3 x9 defined"
 echo "ok   (e) 8 ranuras ocupadas: 46 sin-ranuras; destroy libera la ranura y el mismo manifiesto entra"
 
 typewait "zone list" 30
-win "zone list" | grep -qx "zone list 0 global estado=global mem=0/32768 max=0 cpu=0/20 ticks=[0-9]*/- prog=-" || fail "zone list global: $(win 'zone list' | tr '\n' '|')"
-win "zone list" | grep -q "^zone list 4 lz estado=sin-manifiesto mem=0/4 .* prog=-$" || fail "zone list lz: $(win 'zone list' | tr '\n' '|')"
+win "zone list" | grep -qx "zone list 0 global estado=global mem=0/32768 max=0 cpu=0/20 ticks=[0-9]*/- prog=- ip=10.0.2.15" || fail "zone list global: $(win 'zone list' | tr '\n' '|')"
+win "zone list" | grep -q "^zone list 4 lz estado=sin-manifiesto mem=0/4 .* prog=- ip=-$" || fail "zone list lz: $(win 'zone list' | tr '\n' '|')"
 typewait "echo vivo" 30
 has "vivo" || fail "el shell no respondió"
 echo "ok   zone list: global y zonas sin manifiesto con su estado; shell vivo"

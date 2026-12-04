@@ -1,7 +1,7 @@
 // UDP sobre el e1000 de net.lap (RD-01). Una tabla de 8 sockets, una cola
 // de 64 datagramas por socket y cinco syscalls para anillo 3:
 //
-//   12 bind(puerto)                      fd (0..3), o -22 -24 -98 -100
+//   12 bind(puerto | ip << 16)           fd (0..3), o -22 -24 -98 -99 -100 -101
 //   13 send(fd, buf, largo, dst)         0, o -9 -14 -22 -100 -113 -5
 //   14 recv(fd, buf, max, src, plazo)    largo, o -9 -11 -14 -22 -110
 //   15 close(fd)                         0, o -9
@@ -26,6 +26,16 @@
 // las que pidió con la syscall 8). Una dirección del kernel, negativa o
 // que cruce el final, da -14 y el kernel no la lee ni la escribe.
 //
+// ZONAS-IP: un socket se ata a (IP local, puerto). La IP es la de la zona del
+// proceso (zone_local_ip): la global 10.0.2.15, la `ip=` de una zona con
+// manifiesto, o la de la global para una zona sin manifiesto con `zone net`.
+// bind lleva la IP en los bits 16..47 del argumento: 0 es «la de mi zona»;
+// otra que no sea esa da -99 (NET_E_ADDR). Una zona sin IP recibe -101
+// (NET_E_NOIP) antes de mirar nada más. Un datagrama se entrega al socket de
+// su (IP destino, puerto): el mismo puerto puede estar abierto en dos IP, y el
+// mismo puerto en la misma IP sigue siendo -98. Lo que sale lleva de origen
+// la IP del socket, también en la pseudo-cabecera del checksum.
+//
 // El destino de todo envío es la MAC de la puerta (la aprendió `net up`):
 // la red de usuario no tiene otro vecino. Largo máximo: 512 bytes. Un
 // datagrama a un puerto sin socket recibe ICMP port-unreachable (tipo 3,
@@ -43,6 +53,8 @@ packed struct UdpHdr {
 }
 
 let udp_port: [i64; 8];
+// IP local del socket (ZONAS-IP).
+let udp_lip: [i64; 8];
 let udp_owner: [i64; 8];
 let udp_head: [i64; 8];
 let udp_count: [i64; 8];
@@ -101,6 +113,7 @@ fn udp_reset() -> i64 {
     let i = 0;
     while (i < 8) {
         udp_port[i] = 0;
+        udp_lip[i] = 0;
         udp_owner[i] = 0;
         udp_head[i] = 0;
         udp_count[i] = 0;
@@ -143,27 +156,44 @@ fn udp_fd_sock(owner: i64, fd: i64) -> i64 {
     return m - 1;
 }
 
-fn udp_sock_port(port: i64) -> i64 {
+// Socket libre (puerto 0), o -1.
+fn udp_sock_free() -> i64 {
     let i = 0;
     while (i < 8) {
-        if (udp_port[i] == port) { return i; }
+        if (udp_port[i] == 0) { return i; }
         i = i + 1;
     }
     return 0 - 1;
 }
 
-// Devuelve el fd nuevo.
+// Socket atado a (IP local, puerto), o -1.
+fn udp_sock_at(lip: i64, port: i64) -> i64 {
+    let i = 0;
+    while (i < 8) {
+        if (udp_port[i] == port && port != 0 && udp_lip[i] == lip) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Devuelve el fd nuevo. Atado a la IP de la global (las pruebas sin
+// dispositivo); los procesos pasan por udp_bind_at con la de su zona.
 fn udp_bind(owner: i64, port: i64) -> i64 {
+    return udp_bind_at(owner, port, NET_IP_GLOBAL);
+}
+
+fn udp_bind_at(owner: i64, port: i64, lip: i64) -> i64 {
     if (port < 1 || port > 65535) { return 0 - 22; }
     if (owner < 0 || owner > 3) { return 0 - 22; }
     if (udp_pinit == 0) { udp_reset(); }
-    if (udp_sock_port(port) >= 0) { return 0 - 98; }
+    if (udp_sock_at(lip, port) >= 0) { return 0 - 98; }
     let fd = 0;
     while (fd < 4 && udp_fdmap[owner * 4 + fd] != 0) { fd = fd + 1; }
     if (fd >= 4) { return 0 - 24; }
-    let s = udp_sock_port(0);
+    let s = udp_sock_free();
     if (s < 0) { return 0 - 24; }
     udp_port[s] = port;
+    udp_lip[s] = lip;
     udp_owner[s] = owner;
     udp_head[s] = 0;
     udp_count[s] = 0;
@@ -176,6 +206,7 @@ fn udp_close(owner: i64, fd: i64) -> i64 {
     if (s < 0) { return 0 - 9; }
     udp_drop_queue(s);
     udp_port[s] = 0;
+    udp_lip[s] = 0;
     udp_fdmap[owner * 4 + fd] = 0;
     return 0;
 }
@@ -236,12 +267,11 @@ fn udp_icmp_build(out: *u8, p: *u8, ihl: i64, total: i64) -> i64 {
     ip.id_lo = (udp_ipid & 255) as u8;
     ip.ttl = 64;
     ip.proto = 1;
-    ip.sip[0] = 10;
-    ip.sip[1] = 0;
-    ip.sip[2] = 2;
-    ip.sip[3] = 15;
+    // Sale de la IP local a la que iba el datagrama (net_ip ya vio que es
+    // una de las nuestras y viva).
     i = 0;
     while (i < 4) {
+        ip.sip[i] = s.dip[i];
         ip.dip[i] = s.sip[i];
         i = i + 1;
     }
@@ -302,7 +332,8 @@ fn udp_rx(p: *u8, ihl: i64, total: i64) -> i64 {
     }
     let dport = (((u.dp_hi & 255) as i64) << 8) | (u.dp_lo & 255);
     let sport = (((u.sp_hi & 255) as i64) << 8) | (u.sp_lo & 255);
-    let s = udp_sock_port(dport);
+    let pip: *IpPkt = p as *IpPkt;
+    let s = udp_sock_at(net_ip4(pip.dip[0], pip.dip[1], pip.dip[2], pip.dip[3]), dport);
     if (s < 0 || dport == 0) {
         udp_rx_nosock = udp_rx_nosock + 1;
         udp_unreach(p, ihl, total);
@@ -372,7 +403,7 @@ fn udp_pop(s: i64, max: i64) -> i64 {
 
 // Arma Ethernet + IPv4 + UDP en out con la carga en src[0..len). Devuelve
 // el largo de la trama (sin relleno a 60).
-fn udp_build(out: *u8, sport: i64, dip: i64, dport: i64, src: *u8, len: i64) -> i64 {
+fn udp_build(out: *u8, sip: i64, sport: i64, dip: i64, dport: i64, src: *u8, len: i64) -> i64 {
     let n = sizeof(EthHdr) + 20 + 8 + len;
     let m = n;
     if (m < 60) { m = 60; }
@@ -395,10 +426,10 @@ fn udp_build(out: *u8, sport: i64, dip: i64, dport: i64, src: *u8, len: i64) -> 
     ip.frag_hi = 0x40;
     ip.ttl = 64;
     ip.proto = 17;
-    ip.sip[0] = 10;
-    ip.sip[1] = 0;
-    ip.sip[2] = 2;
-    ip.sip[3] = 15;
+    ip.sip[0] = ((sip >> 24) & 255) as u8;
+    ip.sip[1] = ((sip >> 16) & 255) as u8;
+    ip.sip[2] = ((sip >> 8) & 255) as u8;
+    ip.sip[3] = (sip & 255) as u8;
     ip.dip[0] = ((dip >> 24) & 255) as u8;
     ip.dip[1] = ((dip >> 16) & 255) as u8;
     ip.dip[2] = ((dip >> 8) & 255) as u8;
@@ -428,11 +459,11 @@ fn udp_build(out: *u8, sport: i64, dip: i64, dport: i64, src: *u8, len: i64) -> 
     return n;
 }
 
-fn udp_tx(sport: i64, dip: i64, dport: i64, src: *u8, len: i64) -> i64 {
+fn udp_tx(sip: i64, sport: i64, dip: i64, dport: i64, src: *u8, len: i64) -> i64 {
     if (net_on == 0) { return 0 - 100; }
     if (net_arp_seen == 0) { return 0 - 113; }
     let old = net_cr3_in();
-    let n = udp_build(net_txb(), sport, dip, dport, src, len);
+    let n = udp_build(net_txb(), sip, sport, dip, dport, src, len);
     let rc = net_tx(n);
     net_cr3_out(old);
     if (rc != 0) { return 0 - 5; }
@@ -540,6 +571,11 @@ fn udp_park(me: i64, q: i64) -> i64 {
     fr[5] = udp_a_src;
     fr[7] = udp_a_tmo;
     fr[10] = urbp;
+    // ZONAS-IP: q = -1 con zonas en segundo plano: duerme y vuelve al shell.
+    if (q < 0) {
+        proc_state[me] = 4;
+        bg_shell();
+    }
     switch_to(q);
     proc_state[me] = 4;
     resume_frame();
@@ -599,6 +635,9 @@ fn udp_recv(me: i64, s: i64, fd: i64, buf: i64, max: i64, srcp: i64, tmo: i64) -
         udp_wsock[me] = s;
         let q = udp_ready_other(me);
         if (q >= 0) { udp_park(me, q); }
+        // ZONAS-IP: zonas en segundo plano: el shell espera teclas, se duerme
+        // y le vuelve la CPU (bg_step lo despierta como a los demás).
+        if (bg_on != 0 && shell_ctx.rip != 0) { udp_park(me, 0 - 1); }
         // Nadie más listo: se duerme aquí hasta la próxima interrupción
         // (PIT o e1000) y se vuelve a mirar.
         sti();
@@ -613,8 +652,9 @@ fn udp_syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
     if (sched_on == 0) { return 0 - 1; }
     let me = cur_i;
     if (nr == 12) {
-        if (net_on == 0) { return 0 - 100; }
-        return udp_bind(me, a1);
+        let lip = net_sock_lip(a1);
+        if (lip < 0) { return lip; }
+        return udp_bind_at(me, a1 & 65535, lip);
     }
     if (nr == 15) { return udp_close(me, a1); }
     let s = udp_fd_sock(me, a1);
@@ -631,7 +671,7 @@ fn udp_syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
             udp_tmp[i] = b[0];
             i = i + 1;
         }
-        return udp_tx(udp_port[s], (a4 >> 16) & 0xFFFFFFFF, dport, udp_tmp, len);
+        return udp_tx(udp_lip[s], udp_port[s], (a4 >> 16) & 0xFFFFFFFF, dport, udp_tmp, len);
     }
     if (nr == 14) {
         let max = a3;
@@ -740,7 +780,7 @@ fn udp_selftest() -> i64 {
     // Envío: mismas palabras que la entrada, así que el mismo 0x5C2D.
     udp_tmp[0] = 0x68;
     udp_tmp[1] = 0x69;
-    let n = udp_build(udp_probe, 7777, 0x0A000202, 1234, udp_tmp, 2);
+    let n = udp_build(udp_probe, NET_IP_GLOBAL, 7777, 0x0A000202, 1234, udp_tmp, 2);
     if (n != 44) { return udp_fail(21); }
     if ((udp_probe[40] & 255) != 0x5C || (udp_probe[41] & 255) != 0x2D) { return udp_fail(22); }
     if (net_csum(udp_probe, offsetof(IpPkt, vihl), 20) != 0) { return udp_fail(23); }

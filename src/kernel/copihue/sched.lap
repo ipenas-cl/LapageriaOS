@@ -988,6 +988,148 @@ fn sched_go() -> i64 {
     return 0;
 }
 
+// ---- zonas en segundo plano (ZONAS-IP, docs/zonas.md) ----
+// `zone boot <nombre> bg` arma el proceso y vuelve al prompt. El shell no es
+// un proceso: mientras espera una tecla (kbd_getc, read_line) le presta la CPU
+// a los procesos (bg_step). Cuando llega una tecla, el PIT saca al proceso que
+// corre en anillo 3 (o de la tarea ociosa) y vuelve al shell (bg_preempt); un
+// proceso que tiene que dormir en recv/accept sin otro listo se duerme y
+// vuelve al shell (udp_park/tcp_park con q = -1) en vez de esperar con hlt
+// dentro de la syscall. Así el shell atiende sus comandos con los procesos
+// quietos: `zone halt` los retira sin carreras. Con bg_on en 0 (lo de siempre:
+// `zone boot` sin bg, exec, zone exec...) nada de esto corre.
+let volatile bg_on: i64 = 0;
+// Memoria libre al arrancar la primera zona en segundo plano.
+let bg_before: i64 = 0;
+
+// Lo que escribe una zona en segundo plano empieza en una línea propia, no
+// pegado al prompt o a lo que se está tecleando (kbd_getc lo vuelve a
+// mostrar después: shell_reprompt).
+fn bg_nl() -> i64 {
+    if (bg_on != 0 && con_col != 0) { putc('\n'); }
+    return 0;
+}
+
+// 1 si queda algún proceso vivo (listo, corriendo, dormido o esperando hijo).
+fn bg_alive() -> i64 {
+    let i = 0;
+    while (i < 2) {
+        let st = proc_state[i];
+        if (st == 1 || st == 2 || st == 4 || st == 6) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Proceso listo con marco, empezando por el que sigue al último que corrió.
+fn bg_pick() -> i64 {
+    let k = 1;
+    while (k <= 2) {
+        let i = (cur_i + k) & 1;
+        if (proc_state[i] == 1 && proc_ksp[i] != 0) { return i; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// Vuelve al shell (bg_run, after_bg). El marco del proceso ya quedó guardado
+// en proc_ksp. No vuelve.
+fn bg_shell() -> i64 {
+    sched_on = 0;
+    write_cr3(0x1000);
+    resume_shell();
+    return 0;
+}
+
+// Corre al proceso n hasta que vuelva el shell (una tecla, todos durmiendo o
+// el último exit).
+fn bg_run(n: i64) -> i64 {
+    let iflags: u64 = irq_save();
+    if (proc_state[n] != 1 || proc_ksp[n] == 0) {
+        irq_restore(iflags);
+        return 0;
+    }
+    if (save_context(&shell_ctx) == 0) {
+        shell_ctx.rip = label_addr(after_bg);
+        cur_i = n;
+        proc_state[n] = 2;
+        tss.rsp0 = proc_rsp0[n];
+        set_syscall_stack(proc_sys[n]);
+        write_cr3(proc_pml4[n]);
+        saved_ksp = proc_ksp[n];
+        sched_on = 1;
+        resume_frame();
+    }
+    label after_bg;
+    shell_ctx.rip = 0;
+    sched_on = 0;
+    idle_on = 0;
+    write_cr3(0x1000);
+    tss.rsp0 = 0x86000;
+    set_syscall_stack(0x81000);
+    irq_restore(iflags);
+    return 0;
+}
+
+// Desde el PIT, después de timer_should_switch (sw = 1 si cambió de marco).
+// Con una tecla esperando, guarda al que corre y vuelve al shell: si está en
+// anillo 3 (o es el marco nuevo, que siempre es de anillo 3) o en la tarea
+// ociosa. Dentro de una syscall no se lo toca: sale de ella y el tick
+// siguiente lo saca.
+fn bg_preempt(sw: i64) -> i64 {
+    if (bg_on == 0 || kbd_head == kbd_tail || shell_ctx.rip == 0) { return 0; }
+    if (idle_on != 0) {
+        // proc_ksp[cur_i] y su estado 1 los dejó timer_idle_switch.
+        idle_on = 0;
+        return bg_shell();
+    }
+    if (sw != 0 || (saved_cs & 3) == 3) {
+        proc_ksp[cur_i] = saved_ksp;
+        proc_state[cur_i] = 1;
+        return bg_shell();
+    }
+    return 0;
+}
+
+// Sin procesos vivos se termina el modo: la memoria libre tiene que ser la de
+// antes de la primera zona. 1 si no hay (o ya no hay) modo en segundo plano.
+fn bg_check_end() -> i64 {
+    if (bg_on == 0) { return 1; }
+    if (bg_alive() != 0) { return 0; }
+    bg_nl();
+    bg_on = 0;
+    reap_all();
+    puts("zone bg fin mem=");
+    put_int(pmm_free);
+    puts(" antes=");
+    put_int(bg_before);
+    putc('\n');
+    if (pmm_free != bg_before) { puts("zone leak\n"); }
+    return 1;
+}
+
+// Una vuelta de la espera de una tecla con zonas en segundo plano: corre un
+// proceso listo, o duerme hasta la próxima interrupción (cli; sti; hlt: la
+// interrupción que despierta a un proceso no se pierde entre mirar y dormir).
+fn bg_step() -> i64 {
+    if (net_on != 0 && net_irq_on == 0) { net_poll(); }
+    let n = bg_pick();
+    if (n >= 0) {
+        bg_run(n);
+        bg_check_end();
+        return 0;
+    }
+    if (bg_check_end() != 0) { return 0; }
+    cli();
+    if (bg_pick() < 0 && kbd_head == kbd_tail) {
+        sti();
+        hlt();
+    } else {
+        sti();
+    }
+    return 0;
+}
+
 fn sched_summary() -> i64 {
     puts("switch timer=");
     put_int(nswitch_timer);

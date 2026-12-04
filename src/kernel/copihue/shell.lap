@@ -14,6 +14,26 @@ fn cmd_is(name: *u8) -> i64 {
     return i == line_len || line[i] == ' ';
 }
 
+fn shell_prompt() -> i64 {
+    set_color(0x0A);
+    puts("lapageria> ");
+    set_color(0x0F);
+    return 0;
+}
+
+// ZONAS-IP: una zona en segundo plano escribió mientras se esperaba una
+// tecla: el prompt y la línea a medio teclear, otra vez, en una línea nueva.
+fn shell_reprompt() -> i64 {
+    if (con_col != 0) { putc('\n'); }
+    shell_prompt();
+    let i = 0;
+    while (i < line_len) {
+        putc(line[i]);
+        i++;
+    }
+    return 0;
+}
+
 fn read_line() -> i64 {
     line_len = 0;
     while (1) {
@@ -365,8 +385,39 @@ fn cmd_fs() -> i64 {
     return fs_fail(11);
 }
 
+// ZONAS-IP: con zonas en segundo plano (bg_on) los procesos están quietos
+// mientras corre un comando, pero ocupan las ranuras de proceso, el
+// contexto del shell y la red. Solo pasan los comandos que no arman
+// procesos ni tocan el planificador, el disco entero o la red: help, echo,
+// ticks, irqs; zone list, ls, halt, boot, cpu, create y destroy (boot sin bg
+// da 54); fs cat, ls y stat; net, udp y tcp stat. Lo demás:
+// `shell busy: zonas en segundo plano`.
+fn bg_cmd_ok() -> i64 {
+    if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
+    if (cmd_is("zone")) {
+        if (fs_scan(4, fs_sub) < 0) { return 0; }
+        if (fs_is("list") || fs_is("ls") || fs_is("halt") || fs_is("boot")) { return 1; }
+        if (fs_is("cpu") || fs_is("create") || fs_is("destroy")) { return 1; }
+        return 0;
+    }
+    if (cmd_is("fs")) {
+        if (fs_scan(2, fs_sub) < 0) { return 0; }
+        if (fs_is("cat") || fs_is("ls") || fs_is("stat")) { return 1; }
+        return 0;
+    }
+    if (cmd_is("net") || cmd_is("udp") || cmd_is("tcp")) {
+        if (fs_scan(3, fs_sub) < 0) { return 0; }
+        if (fs_is("stat")) { return 1; }
+    }
+    return 0;
+}
+
 fn run_command() -> i64 {
     if (line_len == 0) { return 0; }
+    if (bg_on != 0 && bg_cmd_ok() == 0) {
+        puts("shell busy: zonas en segundo plano\n");
+        return 0;
+    }
     if (cmd_is("help")) { cmd_help(); return 0; }
     if (cmd_is("echo")) {
         let i = 5;
@@ -510,9 +561,7 @@ fn run_command() -> i64 {
 
 fn shell_run() -> i64 {
     while (1) {
-        set_color(0x0A);
-        puts("lapageria> ");
-        set_color(0x0F);
+        shell_prompt();
         read_line();
         run_command();
     }

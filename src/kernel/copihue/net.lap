@@ -6,10 +6,23 @@
 // contesta ARP who-has de 10.0.2.15, ICMP echo a esa IP y se entregan
 // los datagramas UDP de los puertos que abrió un programa de usuario.
 //
+// ZONAS-IP: IP locales. La global es 10.0.2.15 (NET_IP_GLOBAL); cada zona
+// con manifiesto y `ip=` agrega la suya mientras está running (net_ip_live).
+// ARP contesta por todas ellas, net_ip solo deja pasar lo que va a una, y
+// UDP y TCP entregan por (IP destino, puerto). Ver docs/red.md, «IP locales».
+//
 // La trama sigue siendo el buffer de bytes que entrega el DMA. Encima
 // se lee con structs packed de a un byte: el ethertype y el resto van
 // en orden de red, y un u16 nativo los daría vuelta. net_layout exige
 // los anchos. El descriptor legacy es 16 bytes, little-endian.
+
+const NET_IP_GLOBAL = 0x0A00020F;
+const NET_IP_GW = 0x0A000202;
+// Errores de las syscalls que abren un socket (bind 12, listen 17, connect
+// 19), además de los de udp.lap y tcp.lap: la zona no tiene IP (-101), y
+// la IP local pedida no es la de la zona del proceso (-99).
+const NET_E_NOIP = -101;
+const NET_E_ADDR = -99;
 
 packed struct RxD {
     addr: u64,
@@ -577,6 +590,47 @@ fn net_zero(p: *u8, n: i64) -> i64 {
     return 0;
 }
 
+// Cuatro bytes de una dirección, en orden de red, como entero de 32 bits.
+fn net_ip4(b0: i64, b1: i64, b2: i64, b3: i64) -> i64 {
+    return ((b0 & 255) << 24) | ((b1 & 255) << 16) | ((b2 & 255) << 8) | (b3 & 255);
+}
+
+// ZONAS-IP: 1 si v es una IP local viva: la de la global, siempre, o la de
+// una zona con manifiesto que está running. Una zona defined, exited, halted
+// o cpu-stopped no tiene procesos que atiendan: su IP no contesta ARP y lo
+// que llega a ella se descarta como si fuera de otro.
+fn net_ip_live(v: i64) -> i64 {
+    if (v == NET_IP_GLOBAL) { return 1; }
+    if (v == 0) { return 0; }
+    let z = 1;
+    while (z < 8) {
+        if (zone_live[z] != 0 && zone_st[z] == ZS_RUNNING && zone_ip[z] == v) { return 1; }
+        z = z + 1;
+    }
+    return 0;
+}
+
+// ZONAS-IP: IP local con la que el proceso en curso abre un socket (bind 12,
+// listen 17). a es el argumento de la syscall: el puerto en los bits 0..15 y
+// la IP pedida en los 16..47, 0 = la de mi zona (un programa de antes de
+// ZONAS-IP pasa solo el puerto, y le toca la de su zona). Hasta ZONAS-IP un
+// argumento con bits sobre el 15 daba -22; ahora son la IP. No se usó un
+// argumento aparte porque un programa viejo no pone rsi en 0: el registro
+// trae lo que haya. Devuelve la IP (> 0) o, en este orden: NET_E_NOIP (-101)
+// si la zona no tiene IP, -100 con la red apagada, -22 si a es negativo o
+// pasa de 48 bits, NET_E_ADDR (-99) si pide una IP que no es la de su zona
+// (la de la global, la de otra zona o cualquier otra).
+fn net_sock_lip(a: i64) -> i64 {
+    let zl = zone_local_ip(proc_zone[cur_i]);
+    if (zl == 0) { return NET_E_NOIP; }
+    if (net_on == 0) { return 0 - 100; }
+    if (a < 0) { return 0 - 22; }
+    let ip = a >> 16;
+    if (ip > 0xFFFFFFFF) { return 0 - 22; }
+    if (ip != 0 && ip != zl) { return NET_E_ADDR; }
+    return zl;
+}
+
 fn net_b4(b0: i64, b1: i64, b2: i64, b3: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
     if ((b0 & 255) != a) { return 0; }
     if ((b1 & 255) != b) { return 0; }
@@ -636,10 +690,11 @@ fn net_send_arp_reply(req: *u8) -> i64 {
     a.hlen = 6;
     a.plen = 4;
     a.op_lo = 2;
-    a.spa[0] = 10;
-    a.spa[1] = 0;
-    a.spa[2] = 2;
-    a.spa[3] = 15;
+    // La IP que se preguntó (net_arp ya vio que es local y viva).
+    a.spa[0] = q.tpa[0];
+    a.spa[1] = q.tpa[1];
+    a.spa[2] = q.tpa[2];
+    a.spa[3] = q.tpa[3];
     a.tpa[0] = q.spa[0];
     a.tpa[1] = q.spa[1];
     a.tpa[2] = q.spa[2];
@@ -789,7 +844,8 @@ fn net_arp(p: *u8, hw: i64) -> i64 {
     if (bcast != 0) { for_us = 1; }
     if (mine != 0) { for_us = 1; }
     if (for_us == 0) { return 0; }
-    if (oper == 1 && net_b4(a.tpa[0], a.tpa[1], a.tpa[2], a.tpa[3], 10, 0, 2, 15) != 0) {
+    // who-has de una IP local viva (la global o la de una zona running).
+    if (oper == 1 && net_ip_live(net_ip4(a.tpa[0], a.tpa[1], a.tpa[2], a.tpa[3])) != 0) {
         net_send_arp_reply(p);
         return 0;
     }
@@ -818,7 +874,9 @@ fn net_ip(p: *u8, hw: i64) -> i64 {
     if ((frag & 0x3FFF) != 0) { return 0; }
     if (net_csum(p, offsetof(IpPkt, vihl), ihl) != 0) { return 1; }
     if ((ip.proto & 255) != 1 && (ip.proto & 255) != 17 && (ip.proto & 255) != 6) { return 0; }
-    if (net_b4(ip.dip[0], ip.dip[1], ip.dip[2], ip.dip[3], 10, 0, 2, 15) == 0) { return 0; }
+    // Solo lo que va a una IP local viva; UDP y TCP filtran además por
+    // (IP destino, puerto).
+    if (net_ip_live(net_ip4(ip.dip[0], ip.dip[1], ip.dip[2], ip.dip[3])) == 0) { return 0; }
     let i = 0;
     while (i < 6) {
         if ((ip.dst[i] & 255) != (net_mac[i] & 255)) { return 0; }

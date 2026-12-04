@@ -67,9 +67,14 @@ fn con_newline() -> i64 {
     return 0;
 }
 
+// Caracteres escritos desde el arranque. ZONAS-IP: el shell lo mira para
+// saber si una zona en segundo plano escribió mientras esperaba una tecla.
+let con_nout: i64 = 0;
+
 // Print one character to screen and serial. Handles '\n' and backspace (8).
 fn putc(c: i64) -> i64 {
     let vga: *u16 = 0xB8000;
+    con_nout = con_nout + 1;
     if (c == '\n') {
         serial_putc('\r');
         serial_putc('\n');

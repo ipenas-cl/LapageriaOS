@@ -48,14 +48,17 @@ esos `sizeof` y `offsetof`. El buffer DMA sigue siendo el mismo.
 
 ## Protocolos
 
-IP fija `10.0.2.15`. La puerta de la red de usuario es `10.0.2.2`.
+La IP de la zona global es `10.0.2.15`; desde ZONAS-IP cada zona con
+manifiesto y `ip=` suma la suya (ver «IP locales (ZONAS-IP)»). La puerta de
+la red de usuario es `10.0.2.2`.
 
-- ARP who-has para esa IP se contesta. El comando también pregunta por
-  la puerta.
+- ARP who-has para una IP local viva se contesta, con esa IP de origen. El
+  comando también pregunta por la puerta.
 - IPv4 lleva checksum de cabecera. Se tira el fragmento y el checksum
-  malo.
-- ICMP echo request a nuestra IP se contesta. El comando manda un echo
-  a la puerta (id `0x4242`, seq 1, datos `ATOM`) y espera el reply.
+  malo. Lo que no va a una IP local viva se descarta.
+- ICMP echo request a una IP local viva se contesta (desde esa IP). El
+  comando manda un echo a la puerta (id `0x4242`, seq 1, datos `ATOM`) y
+  espera el reply.
 
 UDP está en «UDP» y TCP en «TCP». Nada de esto escucha en el arranque:
 `net` prende el chip y al salir apaga `RCTL` y `TCTL`; `net up` lo deja
@@ -116,8 +119,10 @@ datagramas de hasta 512 bytes, sacados de un pool compartido de 96 slots
 pasaba de `0x480000` y rompía `stage2_big_test`). No hay fragmentos: se
 tiran. Un proceso
 tiene hasta 4 sockets (fd 0..3, en el orden en que los abre) y se cierran
-solos cuando el proceso muere (`release_proc`). IP fija `10.0.2.15`.
-Hay dos ranuras de proceso (`exec2 a b` los corre a la vez).
+solos cuando el proceso muere (`release_proc`). Cada socket está atado a
+(IP local, puerto): la IP es la de la zona del proceso (`10.0.2.15` en la
+global; ver «IP locales (ZONAS-IP)»). Hay dos ranuras de proceso (`exec2 a
+b` los corre a la vez).
 
 Recepción (`udp_rx`, desde `net_ip` con la cabecera IP validada): el
 largo UDP tiene que ser igual al total IP menos la cabecera; el checksum,
@@ -127,7 +132,8 @@ checksum», que IPv4 permite y slirp usa). Malformado: se descarta
 Cola llena: `full` (el datagrama se descarta y se cuenta).
 
 ICMP port-unreachable (`udp_icmp_build`, `udp_unreach`): tipo 3, código
-3, desde `10.0.2.15` a quien mandó, a su MAC de origen, con la cabecera IP
+3, desde la IP local a la que iba el datagrama (`10.0.2.15` en la global) a
+quien mandó, a su MAC de origen, con la cabecera IP
 original y los primeros 8 bytes del UDP; checksums IP e ICMP calculados.
 No se contesta a un origen `0.0.0.0` ni `255.255.255.255`, ni con el chip
 apagado. Tope de 20 por ventana de 100 ticks; lo que pasa del tope se
@@ -569,6 +575,73 @@ mismo instante. Reglas:
 - La syscall 6 con `@estado`: -12 en la global, -1 en una zona (no se puede
   crear un archivo que la 7 no dejaría leer). Un archivo `@estado` creado
   desde el shell (`fs`) sigue existiendo, pero la 7 no lo lee.
+
+ZONAS-IP: si la raíz de httpd tiene el archivo `sitio` (hasta 32 bytes), la
+página de `/` agrega `<p>sitio: ...</p>` con su texto (letras, cifras,
+espacio, `.`, `-` y `_`; lo demás se salta). Con una zona por IP se ve cuál
+contestó. Sin el archivo no cambia nada (la prueba WEB no lo crea).
+
+## IP locales (ZONAS-IP)
+
+Modelo shared-IP de Solaris: una sola e1000, una MAC y varias IP locales,
+una por zona. Código: `net_ip_live`, `net_sock_lip` (`net.lap`),
+`zone_local_ip` (`zone.lap`), `udp_lip` (`udp.lap`) y `tc_lip` (`tcp.lap`).
+
+| Zona | IP local |
+|---|---|
+| global (0) | `10.0.2.15` (`NET_IP_GLOBAL`), siempre |
+| con manifiesto e `ip=A.B.C.D` | esa IP, viva mientras la zona está `running` |
+| con manifiesto sin `ip=` | ninguna: sin red (`-101` al abrir un socket) |
+| sin manifiesto (`zone create <nombre> <páginas>` + `zone net`) | la de la global, como antes de ZONAS-IP |
+
+La IP de una zona se valida en `zone create` (`docs/zonas.md`, «IP por
+zona»): bien escrita, no reservada (0/8, 127/8, 224/4, 240/4, la puerta
+`10.0.2.2`) y no repetida (ni la de la global ni la de otra zona). El
+kernel no conoce la máscara de la red: `10.0.2.0` o `10.0.2.255` pasan, y
+una IP fuera de `10.0.2.0/24` también, aunque slirp no la va a alcanzar.
+
+**ARP.** `net_arp` contesta un who-has si la IP preguntada es local y viva
+(`net_ip_live`): la global, o la de una zona `running`. La respuesta lleva
+esa IP de origen (`spa`). Una zona `defined`, `exited`, `halted` o
+`cpu-stopped` no contesta: no tiene procesos que atiendan. Lo que slirp ya
+tenía en su caché ARP para esa IP sigue llegando, y `net_ip` lo descarta.
+
+**Entrada.** `net_ip` descarta todo destino que no sea una IP local viva.
+UDP entrega a un socket por (IP destino, puerto) (`udp_sock_at`); TCP busca
+la conexión por (IP destino, puerto destino, IP y puerto del par)
+(`tcp_find`) y el escuchador de un SYN por (IP destino, puerto)
+(`tcp_find_listen`). Una zona no ve ni roba lo que va a otra IP: un
+datagrama a `10.0.2.17:9000` no llega a un socket de `10.0.2.16:9000`. Sin
+socket en esa (IP, puerto): ICMP port-unreachable o RST, desde esa IP.
+
+**Salida.** Todo lo que arma un socket (UDP, segmentos TCP, RST de una
+conexión) lleva de origen la IP local del socket, también en la
+pseudo-cabecera del checksum. El hijo de un escuchador hereda su IP; un
+`connect` sale de la IP de la zona del proceso. El destino Ethernet sigue
+siendo la MAC de la puerta.
+
+**Sockets.** `bind` (12) y `listen` (17) llevan la IP pedida en los bits
+16..47 del argumento, como el `dst` de `send`: `puerto | ip << 16`. 0 es
+«la IP de mi zona» (un programa de antes pasa solo el puerto). Hasta
+ZONAS-IP un argumento con bits sobre el 15 daba -22; no se usó un argumento
+nuevo porque un programa viejo no deja `rsi` en 0 (el compilador solo carga
+los argumentos que se nombran). Resultados, en este orden:
+
+| Código | Cuándo |
+|---|---|
+| -1 | la syscall no está en la máscara de la zona (negación, `zone_gate`) |
+| -101 | la zona no tiene IP (`NET_E_NOIP`); también `connect` (19), antes de mirar los argumentos |
+| -100 | la red está apagada |
+| -22 | argumento negativo, de más de 48 bits, o puerto fuera de 1..65535 |
+| -99 | la IP pedida no es la de la zona (`NET_E_ADDR`): la de la global, la de otra zona o cualquier otra |
+| -98 | ese puerto ya está abierto en esa IP; en otra IP, sí se puede |
+| -24 | sin fd o sin bloque libre |
+
+Cada uno es un hecho distinto: -1 «no te dejo», -101 «tu zona no tiene
+red», -100 «la red está apagada», -99 «esa IP no es tuya».
+
+Dos zonas pueden escuchar el 80 a la vez si tienen IP distinta. La prueba
+es `tests/qemu_zoneip_test.sh` (ver `docs/zonas.md`, «Prueba de ZONAS-IP»).
 
 ## Prueba
 
