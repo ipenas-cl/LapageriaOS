@@ -50,6 +50,7 @@ const ZE_NOMAN = 50;
 const ZE_PROGNOENT = 51;
 const ZE_PROGIO = 52;
 const ZE_PROGFMT = 53;
+// 54: la zona llegó a su tope de procesos (procs=, zone_acquire). SCHED.
 const ZE_NOPROC = 54;
 const ZE_NOMEM = 55;
 const ZE_BASE = 56;
@@ -62,6 +63,14 @@ const ZE_IPFMT = 60;
 const ZE_IPDUP = 61;
 const ZE_IPRSV = 62;
 const ZE_MODE = 63;
+// SCHED. 54 (sin-proceso-libre) queda solo para el tope de procesos de la
+// zona (zone_acquire, `procs=`). La tabla de procesos del kernel llena (las
+// NPROC ranuras ocupadas) es 66, y `zone boot` sin bg con zonas en segundo
+// plano vivas es 67; antes las dos salían como 54. 64 y 65 no se usan: la
+// syscall 32 devuelve los códigos con signo menos, y -64 (retirado) y -65
+// (WAIT_E_ARG) son de wait.
+const ZE_PTFULL = 66;
+const ZE_BGBUSY = 67;
 
 // Código de salida de un proceso retirado por el tope total de CPU de su
 // zona (EXIT_KILLED + vector va de 256 a 287).
@@ -191,7 +200,7 @@ fn zone_init() -> i64 {
     zone_live[0] = 1;
     zone_cap[0] = 32768;
     zone_mask[0] = 0 - 1;
-    zone_maxproc[0] = 8;
+    zone_maxproc[0] = NPROC;
     zone_pages[0] = 0;
     zone_hi[0] = 0;
     zone_nproc[0] = 0;
@@ -529,7 +538,7 @@ fn zone_destroy_z(z: i64) -> i64 {
     if (zone_live[z] == 0) { return 11; }
     if (zone_nproc[z] > 0) { return 16; }
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (proc_state[i] != 0 && proc_zone[i] == z) { return 16; }
         i = i + 1;
     }
@@ -804,7 +813,7 @@ fn zone_net(pos: i64) -> i64 {
 fn proc_find(pid: i64) -> i64 {
     if (pid == 0) { return cur_i; }
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         let st = proc_state[i];
         if (proc_pid[i] == pid && (st == 1 || st == 2 || st == 4 || st == 6)) { return i; }
         i = i + 1;

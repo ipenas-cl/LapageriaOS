@@ -7,11 +7,10 @@
 //                             o (WAIT_E_*, WAIT_NOCODE)
 // y la 5 (exit) ahora guarda rdi & 255 como código de salida.
 //
-// Ranuras: sigue habiendo 2 (sched.lap). Las pilas de anillo 0 de cada ranura
-// son fijas en la RAM baja, con una página de guarda debajo de cada una (VM-01,
-// nx.lap kguard_va): 0x58000..0x90000 está lleno. Más ranuras piden mover esas
-// pilas y sus guardas. Con 2, conviven un padre y un hijo; un segundo fork con
-// el hijo vivo o zombi da FORK_E_NOSLOT.
+// Ranuras (SCHED): NPROC (sched.lap), con sus pilas de anillo 0 en kstk_area
+// (abajo, proc_stacks), cada una con su guarda. fork toma la primera ranura
+// libre; con las NPROC ocupadas (vivos o zombis sin recoger) da
+// FORK_E_NOSLOT: la tabla de procesos está llena.
 //
 // Estados de proc_state: 0 libre, 1 listo, 2 corriendo, 3 saliendo, 4 dormido
 // en recv (UDP/TCP), 5 zombi (salió y su padre no lo recogió), 6 en wait.
@@ -25,7 +24,9 @@ const SYS_E_CTX = -39;
 
 // fork: no hubo marco libre en el PMM (pmm_last_err == PMM_E_NOMEM).
 const FORK_E_NOMEM = -40;
-// fork: la otra ranura está ocupada (proceso vivo o zombi sin recoger).
+// fork: la tabla de procesos está llena: las NPROC ranuras ocupadas (vivos o
+// zombis sin recoger). Con 2 ranuras se decía «la otra ranura está ocupada»:
+// es el mismo hecho. No es el tope de la zona (FORK_E_NPROC).
 const FORK_E_NOSLOT = -41;
 // fork: la zona del padre llegó a su tope de páginas (PMM_E_QUOTA).
 const FORK_E_QUOTA = -42;
@@ -88,10 +89,11 @@ fn wait_err(e: i64) -> WaitRes {
 // exit normal guarda solo los 8 bits bajos, así que no se confunden.
 const EXIT_KILLED = 256;
 
-let proc_ppid: [i64; 2];
-let proc_xcode: [i64; 2];
-// Pids de fork: 3, 4, ... (1 y 2 son los de las ranuras armadas por el shell).
-let next_pid: i64 = 3;
+let proc_ppid: [i64; NPROC];
+let proc_xcode: [i64; NPROC];
+// Pids de fork: NPROC + 1, NPROC + 2, ... (1..NPROC son los de las ranuras
+// que arma el shell, pid = ranura + 1; con 2 ranuras fork empezaba en 3).
+let next_pid: i64 = NPROC + 1;
 let fork_buf: [u8; 4096];
 let fork_root: i64 = 0;
 // exec desde anillo 3: las páginas de la imagen vieja mientras se arma la nueva.
@@ -111,16 +113,48 @@ fn user_page_ok(va: i64, write: i64) -> i64 {
 
 // ---- ranuras, padres e hijos ----
 
+// SCHED: pilas de anillo 0 de las NPROC ranuras, en la .bss de la imagen (la
+// mitad alta que comparten todas las tablas: 0xFFFFFFFF80400000..). Cada
+// ranura tiene KSTK_SLOT bytes: la pila de TSS.rsp0 (interrupciones desde
+// anillo 3) y encima la de syscall, cada una de KSTK bytes con su página más
+// baja como guarda sin hoja (nx_split, kguard_proc_va): un desborde es #PF en
+// la guarda, que no se puede apilar, y termina en #DF por IST1 (gdt.lap). Antes
+// eran fijas en la RAM baja (0x60000/0x68000 y 0x70000/0x78000), que con
+// guardas llegaba a 0x90000 y no daba para más de 2.
+//   ranura i:  base = kstk_area + i * KSTK_SLOT
+//              base            guarda de rsp0
+//              base + KSTK     tope de rsp0 = guarda de la de syscall
+//              base + 2*KSTK   tope de la de syscall
+const KSTK = 32768;
+const KSTK_SLOT = 2 * KSTK;
+align(4096) let kstk_area: [u8; NPROC * KSTK_SLOT];
+
+fn kstk_base(pi: i64) -> i64 {
+    return (&kstk_area as i64) + pi * KSTK_SLOT;
+}
+
 // Pilas de anillo 0 y de syscall de la ranura (las mismas de proc_begin).
 fn proc_stacks(pi: i64) -> i64 {
-    if (pi == 0) {
-        proc_rsp0[0] = 0x60000;
-        proc_sys[0] = 0x70000;
-    } else {
-        proc_rsp0[1] = 0x68000;
-        proc_sys[1] = 0x78000;
-    }
+    if (pi < 0 || pi >= NPROC) { return 0; }
+    proc_rsp0[pi] = kstk_base(pi) + KSTK;
+    proc_sys[pi] = kstk_base(pi) + KSTK_SLOT;
     return 0;
+}
+
+// Guardas de las pilas de las ranuras: 2 por ranura (rsp0 y syscall).
+fn kguard_proc_n() -> i64 { return 2 * NPROC; }
+fn kguard_proc_va(g: i64) -> i64 {
+    return kstk_base(g >> 1) + (g & 1) * KSTK;
+}
+
+// Primera ranura libre (estado 0), o -1 con la tabla llena.
+fn free_slot() -> i64 {
+    let i = 0;
+    while (i < NPROC) {
+        if (proc_state[i] == 0) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
 }
 
 // Ranura del proceso vivo (1, 2, 4, 6) que es padre de pi, o -1.
@@ -128,7 +162,7 @@ fn parent_slot(pi: i64) -> i64 {
     let pp = proc_ppid[pi];
     if (pp == 0) { return 0 - 1; }
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         let st = proc_state[i];
         if (i != pi && proc_pid[i] == pp && (st == 1 || st == 2 || st == 4 || st == 6)) { return i; }
         i = i + 1;
@@ -139,7 +173,7 @@ fn parent_slot(pi: i64) -> i64 {
 // Ranura con ese pid, viva o zombi, o -1.
 fn pid_slot(pid: i64) -> i64 {
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (proc_state[i] != 0 && proc_pid[i] == pid) { return i; }
         i = i + 1;
     }
@@ -150,7 +184,7 @@ fn pid_slot(pid: i64) -> i64 {
 fn child_slot(me: i64, zombie: i64) -> i64 {
     let mine = proc_pid[me];
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         let st = proc_state[i];
         if (i != me && st != 0 && proc_ppid[i] == mine) {
             if (zombie == 0 || st == 5) { return i; }
@@ -165,7 +199,7 @@ fn child_slot(me: i64, zombie: i64) -> i64 {
 fn orphan_children(pi: i64) -> i64 {
     let mine = proc_pid[pi];
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (i != pi && proc_state[i] != 0 && proc_ppid[i] == mine) {
             if (proc_state[i] == 5) { proc_state[i] = 0; }
             proc_ppid[i] = 0;
@@ -178,7 +212,7 @@ fn orphan_children(pi: i64) -> i64 {
 // De vuelta al shell no queda nadie que recoja: los zombis se liberan.
 fn reap_all() -> i64 {
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (proc_state[i] == 5) {
             proc_state[i] = 0;
             proc_ppid[i] = 0;
@@ -297,8 +331,8 @@ fn fork_space(pp: i64, ci: i64) -> i64 {
 fn sys_fork() -> i64 {
     if (sched_on == 0) { return SYS_E_CTX; }
     let pp = cur_i;
-    let ci = 1 - pp;
-    if (proc_state[ci] != 0) { return FORK_E_NOSLOT; }
+    let ci = free_slot();
+    if (ci < 0) { return FORK_E_NOSLOT; }
     let z = proc_zone[pp];
     if (zone_acquire(z) != 0) { return FORK_E_NPROC; }
     proc_held[ci] = 1;
@@ -308,6 +342,7 @@ fn sys_fork() -> i64 {
     proc_ppid[ci] = proc_pid[pp];
     proc_xcode[ci] = 0;
     proc_stacks(ci);
+    proc_ticks[ci] = 0;
     proc_npages[ci] = 0;
     proc_ksp[ci] = 0;
     proc_rec0[ci] = 0;

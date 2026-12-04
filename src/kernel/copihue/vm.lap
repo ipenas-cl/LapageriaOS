@@ -356,9 +356,11 @@ fn vm_null_test() -> i64 {
 }
 
 // `vm kguard`: las guardas de las pilas de anillo 0 (kguard_va, nx.lap) no
-// tienen hoja en la tabla baja, la del shell tampoco en la alta, #DF tiene su
-// pila (TSS.ist1, puerta 8 con ist=1) y leer la guarda bajo proc_rsp0[1] desde
-// anillo 0 es #PF no presente con cr2 en la guarda.
+// tienen hoja en la tabla baja, la del shell tampoco en la alta, las 2 * NPROC
+// de las pilas de las ranuras (kguard_proc_va, SCHED) tampoco en la tabla de la
+// imagen, #DF tiene su pila (TSS.ist1, puerta 8 con ist=1) y leer la guarda
+// bajo proc_rsp0[1] desde anillo 0 es #PF no presente con cr2 en la guarda.
+// guards= cuenta las 8 de la RAM baja y la vista alta más las 2 * NPROC.
 fn vm_kguard_test() -> i64 {
     if (kern_low_pt == 0 || kern_hh_pt == 0) {
         puts("vm fail kguard init\n");
@@ -388,19 +390,40 @@ fn vm_kguard_test() -> i64 {
         puts("vm fail kguard shell\n");
         return 0;
     }
+    // SCHED: las 2 * NPROC guardas de las pilas de las ranuras (kstk_area):
+    // sin hoja, y la página de arriba (el fondo de la pila) presente.
+    g = 0;
+    while (g < kguard_proc_n()) {
+        let pva = kguard_proc_va(g);
+        if ((nx_leaf(cr3_root(), pva) & 1) != 0) {
+            puts("vm fail kguard mapped ");
+            put_hex64(pva);
+            puts("\n");
+            return 0;
+        }
+        if ((nx_leaf(cr3_root(), pva + 4096) & 1) == 0) {
+            puts("vm fail kguard stack ");
+            put_hex64(pva + 4096);
+            puts("\n");
+            return 0;
+        }
+        g = g + 1;
+    }
     let df: *IdtEntry = &idt[8];
     let top = kdf_top();
     if (df->ist != 1 || tss.ist1 != top || top <= (&kdf_stack as i64)) {
         puts("vm fail kguard ist\n");
         return 0;
     }
-    if (vm_read_probe(0x60000) == 0) {
+    // La lectura de verdad: la guarda bajo TSS.rsp0 de la ranura 1.
+    let probe = kguard_proc_va(2);
+    if (vm_read_probe(probe) == 0) {
         puts("vm fail kguard read=");
         put_hex(vm_err);
         puts("\n");
         return 0;
     }
-    if (vm_err != 0 || vm_cr2 != 0x60000) {
+    if (vm_err != 0 || vm_cr2 != probe) {
         puts("vm fail kguard err=");
         put_hex(vm_err);
         puts("\n");
@@ -413,7 +436,7 @@ fn vm_kguard_test() -> i64 {
     puts(" cr2=");
     put_hex64(vm_cr2);
     puts(" guards=");
-    put_int(kguard_n() + 1);
+    put_int(kguard_n() + 1 + kguard_proc_n());
     puts(" ist1=");
     put_hex64(top);
     puts("\n");

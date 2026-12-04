@@ -12,8 +12,10 @@
 
 extern __syscall_rsp;
 
-// Ranuras de proceso (SCHED). Cada tabla por ranura es [i64; NPROC].
-const NPROC = 2;
+// Ranuras de proceso (SCHED). Cada tabla por ranura es [i64; NPROC] (o
+// NPROC * k: proc_pages, proc_img, uline, tcp_fdmap). Las pilas de anillo 0
+// de cada ranura están en kstk_area (fork.lap, proc_stacks), con guarda.
+const NPROC = 8;
 
 let volatile sched_on: i64 = 0;
 let volatile cur_i: i64 = 0;
@@ -31,32 +33,32 @@ let alias_b0: i64 = 0;
 let alias_b1: i64 = 0;
 let alias_b7: i64 = 0;
 
-let proc_pid: [i64; 2];
-let proc_state: [i64; 2];
-let proc_pml4: [i64; 2];
-let proc_rsp0: [i64; 2];
-let proc_ksp: [i64; 2];
-let proc_sys: [i64; 2];
-let proc_npages: [i64; 2];
-let proc_freed: [i64; 2];
-let proc_pages: [i64; 64];
+let proc_pid: [i64; NPROC];
+let proc_state: [i64; NPROC];
+let proc_pml4: [i64; NPROC];
+let proc_rsp0: [i64; NPROC];
+let proc_ksp: [i64; NPROC];
+let proc_sys: [i64; NPROC];
+let proc_npages: [i64; NPROC];
+let proc_freed: [i64; NPROC];
+let proc_pages: [i64; NPROC * 32];
 let user_kills: i64 = 0;
 // Cambios de contexto entre procesos (switch_to y la salida de un proceso
 // con el otro vivo) y cuántos cambiaron la zona activa. `zone pair` los
 // pone en cero antes de correr.
 let volatile zsw_n: i64 = 0;
 let volatile zsw_chg: i64 = 0;
-let proc_rec0: [i64; 2];
-let proc_rec1: [i64; 2];
-let proc_faults: [i64; 2];
-let proc_zone: [i64; 2];
-let proc_held: [i64; 2];
-let proc_uva: [i64; 2];
+let proc_rec0: [i64; NPROC];
+let proc_rec1: [i64; NPROC];
+let proc_faults: [i64; NPROC];
+let proc_zone: [i64; NPROC];
+let proc_held: [i64; NPROC];
+let proc_uva: [i64; NPROC];
 // 1: la salida del proceso (syscall 1) sale por líneas enteras (usermode.lap).
 // Solo los programas del disco; las demos de `sched`, `nx` y `hh` se quedan
 // con salida carácter a carácter porque la prueba usa la mezcla de sus letras
 // como prueba de que el PIT los alterna.
-let proc_lbuf: [i64; 2];
+let proc_lbuf: [i64; NPROC];
 let shared_pdpt: i64 = 0;
 let shared_pd: i64 = 0;
 let sched_base: i64 = 0;
@@ -128,11 +130,16 @@ fn attach_half(pml4pa: i64) -> i64 {
     return p[256];
 }
 
+// SCHED: con NPROC ranuras las búsquedas son en ronda: empiezan en la ranura
+// que sigue a me y dan la vuelta, así el PIT no le da siempre la CPU a la
+// ranura más baja (round-robin). me puede estar fuera de 0..NPROC-1 (-1:
+// desde la ranura 0).
 fn other_runnable(me: i64) -> i64 {
-    let i = 0;
-    while (i < 2) {
+    let k = 1;
+    while (k <= NPROC) {
+        let i = (me + k + NPROC) % NPROC;
         if (i != me && (proc_state[i] == 1 || proc_state[i] == 2)) { return i; }
-        i = i + 1;
+        k = k + 1;
     }
     return -1;
 }
@@ -141,10 +148,11 @@ fn other_runnable(me: i64) -> i64 {
 // (estado 4): sigue vivo y tiene marco forjado. exit_current lo usa para
 // no dejar a un dormido sin CPU cuando el otro termina.
 fn other_alive(me: i64) -> i64 {
-    let i = 0;
-    while (i < 2) {
+    let k = 1;
+    while (k <= NPROC) {
+        let i = (me + k + NPROC) % NPROC;
         if (i != me && (proc_state[i] == 1 || proc_state[i] == 2 || proc_state[i] == 4)) { return i; }
-        i = i + 1;
+        k = k + 1;
     }
     return -1;
 }
@@ -298,11 +306,13 @@ fn zcpu_tick() -> i64 {
 
 // Proceso que puede correr ahora: listo (1) o corriendo (2), con marco
 // forjado y con la cuota de su zona sin agotar. -1 si no hay ninguno.
+// En ronda desde la ranura que sigue a cur_i (cur_i es la última que se mira).
 fn eligible_proc() -> i64 {
-    let i = 0;
-    while (i < 2) {
+    let k = 1;
+    while (k <= NPROC) {
+        let i = (cur_i + k) % NPROC;
         if ((proc_state[i] == 1 || proc_state[i] == 2) && proc_ksp[i] != 0 && zcpu_throttled(proc_zone[i]) == 0) { return i; }
-        i = i + 1;
+        k = k + 1;
     }
     return -1;
 }
@@ -706,14 +716,14 @@ fn copy_user(pi: i64, src: i64, n: i64, code: i64) -> i64 {
 //   proc_io[pi]   base de la página de E/S (+0x800 nombre, +0xC00 datos)
 //   proc_ihi[pi]  fin de la imagen, exclusivo
 //   proc_wlo[pi]  desde dónde la imagen se puede escribir
-let proc_io: [i64; 2];
-let proc_ihi: [i64; 2];
-let proc_wlo: [i64; 2];
+let proc_io: [i64; NPROC];
+let proc_ihi: [i64; NPROC];
+let proc_wlo: [i64; NPROC];
 // Base de la pila de un AXE1 con guarda (0x40F000), o 0 (AXE2 y build_proc sin guarda).
-let proc_stk: [i64; 2];
+let proc_stk: [i64; NPROC];
 // exec_build lo pone en 1 antes de build_proc: pide la pila con guarda.
 let build_guard: i64 = 0;
-let proc_img: [i64; 32];
+let proc_img: [i64; NPROC * 16];
 
 // EX-05: build_proc con la pila con guarda, para las demos `hh`, `nx` y `sched`
 // (las de exec ya la pedían con build_guard). La E/S queda en 0x401000, 0x40E000
@@ -751,7 +761,7 @@ fn guard_proc_ok(pi: i64) -> i64 {
 // (zone_read_name) y los datos (zone_read_data) de las syscalls 6, 7 y 27.
 fn uio_base() -> i64 {
     let pi = cur_i;
-    if (pi >= 0 && pi < 2 && proc_io[pi] != 0) { return proc_io[pi]; }
+    if (pi >= 0 && pi < NPROC && proc_io[pi] != 0) { return proc_io[pi]; }
     return 0x401000;
 }
 
@@ -761,6 +771,7 @@ fn uio_base() -> i64 {
 fn proc_begin(pi: i64) -> i64 {
     proc_pid[pi] = pi + 1;
     proc_stacks(pi);
+    proc_ticks[pi] = 0;
     // Etapa 4: un proceso que arma el shell no tiene padre.
     proc_ppid[pi] = 0;
     proc_xcode[pi] = 0;

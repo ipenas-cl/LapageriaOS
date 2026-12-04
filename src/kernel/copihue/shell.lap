@@ -387,12 +387,13 @@ fn cmd_fs() -> i64 {
     return fs_fail(11);
 }
 
-// ZONAS-IP: con zonas en segundo plano (bg_on) los procesos están quietos
-// mientras corre un comando, pero ocupan las ranuras de proceso, el
-// contexto del shell y la red. Solo pasan los comandos que no arman
+// ZONAS-IP: con zonas en segundo plano (bg_on) los procesos ocupan las
+// ranuras de proceso, el planificador y la red. Mientras corre un comando
+// están quietos (SCHED: el shell solo cede la CPU en sus ventanas, la espera
+// de una tecla y `spin`). Solo pasan los comandos que no arman
 // procesos ni tocan el planificador, el disco entero o la red: help, echo,
-// ticks, irqs; zone list, ls, halt, boot, cpu, create y destroy (boot sin bg
-// da 54); fs cat, ls y stat; net, udp y tcp stat. Lo demás:
+// ticks, irqs, spin, ps; zone list, ls, halt, boot, cpu, create y destroy (boot sin bg
+// da 67); fs cat, ls y stat; net, udp y tcp stat. Lo demás:
 // `shell busy: zonas en segundo plano`.
 fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }

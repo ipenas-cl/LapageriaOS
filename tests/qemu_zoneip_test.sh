@@ -21,8 +21,8 @@
 #       el mismo puerto 80 en dos IP: curl a cada una ve su `sitio`; la IP sin
 #       zona no contesta; /estado en una zona da 503.
 #   (e) zone halt desde el shell con la zona en marcha (en accept): halted,
-#       pag=0, la otra sigue contestando, segundo halt 45, 54 desde el shell
-#       con las ranuras ocupadas, shell busy para un comando que arma procesos,
+#       pag=0, la otra sigue contestando, segundo halt 45, 67 desde el shell
+#       con zonas en segundo plano (SCHED; antes 54), shell busy para un comando que arma procesos,
 #       63 modo-desconocido; al final zone bg fin sin zone leak.
 #   (f) el pcap: respuestas ARP del invitado por 10.0.2.16 y 10.0.2.17 (y no
 #       por 10.0.2.18), y el TCP de cada zona sale con su IP de origen.
@@ -316,8 +316,9 @@ settle
 okif "(d) wa (10.0.2.16) y wb (10.0.2.17) con httpd en el 80 a la vez: 200 con sitio: zona-wa y sitio: zona-wb; 10.0.2.18 no contesta; /estado en wa 503"
 
 # ---- (e) el shell con las zonas en marcha, y zone halt ----
-want "zone boot zr" "zone fail 54 sin-proceso-libre"
-want "zone boot zr bg" "zone fail 54 sin-proceso-libre"
+# SCHED: sin bg, con zonas en segundo plano vivas: 67 (antes 54). Con bg ya no
+# falla (hay 8 ranuras); la tabla llena (66) la prueba tests/qemu_sched_test.sh.
+want "zone boot zr" "zone fail 67 zonas-en-segundo-plano"
 want "exec zred" "shell busy: zonas en segundo plano"
 want "zone halt wa" "zone halted wa pag=0"
 win "zone halt wa" | grep -qx "zone bg end wa estado=halted pag=0" || bad "zone halt wa sin 'zone bg end wa estado=halted pag=0': $(win 'zone halt wa' | tr '\n' '|')"
@@ -328,7 +329,7 @@ grep -q "<p>sitio: zona-wb</p>" "$TMP/bb2" || bad "wb tras el halt de wa: $(tr '
 if get "$PA" "$TMP/ha2" "$TMP/ba2"; then bad "wa contestó después del halt: $(status_of "$TMP/ha2")"; fi
 settle
 want "zone halt wa" "zone fail 45 zona-no-corre"
-okif "(e) zone halt wa desde el shell con httpd en accept: halted, pag=0; wb sigue contestando y wa no; segundo halt 45; con las dos ranuras ocupadas zone boot da 54 (con y sin bg); exec: shell busy"
+okif "(e) zone halt wa desde el shell con httpd en accept: halted, pag=0; wb sigue contestando y wa no; segundo halt 45; zone boot sin bg con zonas en segundo plano da 67; exec: shell busy"
 want "zone boot wa bg" "zone boot bg wa pid=1"
 waitcount "httpd listen 80" 3 100 || bad "wa otra vez: no hay el tercer 'httpd listen 80'"
 settle

@@ -14,6 +14,8 @@
 //   base=<directorio>                    la raíz nace como clon de ese directorio
 //   ip=<A.B.C.D>                         IP local de la zona (ZONAS-IP); sin
 //                                        ella la zona no tiene red
+//   procs=<procesos, 1..NPROC>           2 si falta (SCHED): tope de procesos
+//                                        vivos o zombis de la zona
 //
 // Estados (zone_st): defined (creada, nunca arrancada), running (con
 // procesos), exited (el programa terminó solo, o murió por un fallo), halted
@@ -37,6 +39,8 @@ let zm_base: [u8; 64];
 let zm_mem: i64 = 0;
 let zm_cpu: i64 = 0;
 let zm_cputot: i64 = 0;
+// SCHED: tope de procesos de la clave `procs` (2 si falta).
+let zm_procs: i64 = 2;
 let zm_mask: i64 = 0;
 // IP de la clave `ip` (0 si el manifiesto no la trae).
 let zm_ipv: i64 = 0;
@@ -77,6 +81,8 @@ fn zm_slug(c: i64) -> *u8 {
     if (c == ZE_IPDUP) { return "ip-duplicada"; }
     if (c == ZE_IPRSV) { return "ip-reservada"; }
     if (c == ZE_MODE) { return "modo-desconocido"; }
+    if (c == ZE_PTFULL) { return "tabla-llena"; }
+    if (c == ZE_BGBUSY) { return "zonas-en-segundo-plano"; }
     return "?";
 }
 
@@ -163,6 +169,7 @@ fn zm_key_bit() -> i64 {
     if (zm_key_is("syscalls")) { return 32; }
     if (zm_key_is("ip")) { return 64; }
     if (zm_key_is("base")) { return 128; }
+    if (zm_key_is("procs")) { return 256; }
     return 0;
 }
 
@@ -321,6 +328,13 @@ fn zm_value(bit: i64) -> i64 {
     }
     if (bit == 32) { return zm_syscalls(); }
     if (bit == 64) { return zm_ip(); }
+    // SCHED: procs=<1..NPROC>, el tope de procesos de la zona.
+    if (bit == 256) {
+        let v = zm_num(NPROC);
+        if (v < 0) { return 0 - v; }
+        zm_procs = v;
+        return 0;
+    }
     // base: una ruta de 1 a 63 bytes; que sea un directorio lo ve zm_mkroot.
     if (zm_vlen < 1 || zm_vlen > 63) { return ZE_BASE; }
     fs_zero(zm_base, 64);
@@ -356,6 +370,7 @@ fn zm_parse(path: *u8) -> i64 {
     zm_mem = 16;
     zm_cpu = 0;
     zm_cputot = 0;
+    zm_procs = 2;
     zm_mask = zone_user_mask();
     zm_ipv = 0;
     fs_zero(zm_name, 16);
@@ -429,7 +444,7 @@ fn zm_create(pos: i64) -> i64 {
     zone_hi[slot] = 0;
     zone_mask[slot] = zm_mask;
     zone_nproc[slot] = 0;
-    zone_maxproc[slot] = 2;
+    zone_maxproc[slot] = zm_procs;
     zone_niega[slot] = 0;
     zone_fuga[slot] = 0;
     zcpu_reset(slot);
@@ -499,17 +514,17 @@ fn zm_start(z: i64) -> i64 {
 }
 
 // zone boot <nombre> bg (ZONAS-IP): arma el proceso en la ranura libre y
-// vuelve al prompt; la zona corre mientras el shell espera teclas (bg_step,
-// sched.lap). Imprime `zone boot bg <nombre> pid=<pid>`. Dos zonas a la vez,
-// una por ranura de proceso; sin ranura libre, 54.
+// vuelve al prompt; el PIT reparte la CPU entre el shell y las zonas (bg_tick,
+// sched.lap). Imprime `zone boot bg <nombre> pid=<pid>`. Una ranura de proceso
+// por zona arrancada; con la tabla llena, 66 tabla-llena (SCHED; antes 54).
 fn zm_boot_bg(z: i64) -> i64 {
     let s = 0 - 1;
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (s < 0 && proc_state[i] == 0) { s = i; }
         i = i + 1;
     }
-    if (s < 0) { return zm_fail(ZE_NOPROC); }
+    if (s < 0) { return zm_fail(ZE_PTFULL); }
     let c = zm_load_prog(z);
     if (c != 0) { return zm_fail(c); }
     let iflags0: u64 = irq_save();
@@ -545,9 +560,9 @@ fn zm_boot_bg(z: i64) -> i64 {
 }
 
 // zone boot <nombre> [bg]: arranca el programa del manifiesto en la zona. Sin
-// bg el shell espera a que salgan los procesos de la corrida (y necesita las
-// dos ranuras libres: con una zona en segundo plano da 54). Otra palabra en
-// lugar de bg: 63 modo-desconocido.
+// bg el shell espera a que salgan los procesos de la corrida (y con zonas en
+// segundo plano vivas da 67). Otra palabra en lugar de bg: 63
+// modo-desconocido.
 fn zm_boot_cmd(pos: i64) -> i64 {
     let p = fs_scan(pos, fs_name);
     if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
@@ -563,7 +578,11 @@ fn zm_boot_cmd(pos: i64) -> i64 {
     let c = zm_boot_check(z);
     if (c != 0) { return zm_fail(c); }
     if (bg != 0) { return zm_boot_bg(z); }
-    if (proc_state[0] != 0 || proc_state[1] != 0) { return zm_fail(ZE_NOPROC); }
+    // SCHED: sin bg el shell corre la zona con sched_go, que no convive con
+    // el planificador de las zonas en segundo plano: con alguna viva, 67 (antes
+    // 54, el mismo código que el tope de la zona). Si ya no queda ninguna, el
+    // modo termina aquí (bg_check_end) y el arranque sigue.
+    if (bg_check_end() == 0) { return zm_fail(ZE_BGBUSY); }
     c = zm_load_prog(z);
     if (c != 0) { return zm_fail(c); }
     // shared_init toma 2 páginas la primera vez: antes de medir `before`.
@@ -607,7 +626,7 @@ fn zm_halt(z: i64) -> i64 {
     if (zone_st[z] != ZS_RUNNING) { return ZE_NOTRUN; }
     zone_st[z] = ZS_HALTED;
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (proc_state[i] != 0 && proc_zone[i] == z) { release_proc(i); }
         i = i + 1;
     }
@@ -702,7 +721,8 @@ fn zm_list() -> i64 {
 // Solo la zona global (ninguna máscara de zona la lleva: zm_sys_allowed). El
 // nombre de la zona va en la página de E/S + 0x800, como en la 27.
 //   op 1 boot: arranca el programa del manifiesto en la ranura de proceso
-//        libre. 0, o -30, -50, -44 (ya running), -54 (sin ranura de proceso),
+//        libre. 0, o -30, -50, -44 (ya running), -66 (la tabla de procesos
+//        llena; SCHED, antes -54), -54 (la zona en su tope de procesos),
 //        -51/-52/-53 (programa) o -55 (no cabe en el tope de la zona).
 //   op 2 halt: 0, o -30, -50, -45 (no está running).
 //   op 3 estado: zone_st (0 sin manifiesto, 1 defined, 2 running, 3 exited,
@@ -713,11 +733,11 @@ fn zm_sys_boot(z: i64) -> i64 {
     if (c != 0) { return 0 - c; }
     let s = 0 - 1;
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (s < 0 && proc_state[i] == 0) { s = i; }
         i = i + 1;
     }
-    if (s < 0) { return 0 - ZE_NOPROC; }
+    if (s < 0) { return 0 - ZE_PTFULL; }
     c = zm_load_prog(z);
     if (c != 0) { return 0 - c; }
     zone_errno = 0;
