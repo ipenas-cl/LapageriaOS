@@ -314,3 +314,101 @@ es el único programa del árbol compilado con `--checked` (`--flat 0x400000
 (de un global) y muere con `exception: vector 6 #UD invalid opcode rip=...` y
 `user killed pid=1 vec=6 ... addr=...`, con el RIP en ese `ud2`. Si la
 escritura pasara, imprimiría `chk survived`.
+
+## Procesos: fork, exec y wait (etapa 4)
+
+Código en `src/kernel/copihue/fork.lap` (más `sched.lap`: `proc_tables`,
+`image_fill`, `legacy_fill`, `exit_current(code)`; y `exec.lap`: `exec_take`).
+Syscalls nuevas; las viejas no cambian de número:
+
+| Syscall | Qué hace | Resultado |
+|---|---|---|
+| 5 `exit(code)` | como antes; además guarda `code & 255` | no vuelve |
+| 29 `fork()` | hijo con una **copia** de cada página de usuario del padre (no COW) | hijo: 0; padre: pid del hijo; o `FORK_E_*` |
+| 30 `exec(nombre)` | reemplaza la imagen por un AXE1/AXE2 del disco | no vuelve; o `EXEC_E_*` |
+| 31 `wait(pid, ptr, flags)` | recoge un hijo zombi; `pid` -1 es cualquiera; `ptr` (si no es 0) recibe el código; `flags & 1` no bloquea | pid del hijo; o `WAIT_E_*` |
+
+Cada resultado tiene su propio código y nombre (`const` en `fork.lap`). Ninguno
+se pisa con `-1` (la máscara de una zona lo niega), `-2` (escape) ni los de
+`zone.lap`:
+
+| Código | Nombre | Cuándo |
+|---|---|---|
+| -39 | `SYS_E_CTX` | 29/30/31 fuera del planificador (la demo `user`) |
+| -40 | `FORK_E_NOMEM` | el PMM no tiene marcos |
+| -41 | `FORK_E_NOSLOT` | la otra ranura está ocupada (proceso vivo o zombi sin recoger) |
+| -42 | `FORK_E_QUOTA` | la zona llegó a su tope de páginas |
+| -43 | `FORK_E_NPROC` | la zona llegó a su tope de procesos |
+| -44 | `FORK_E_MAP` | el mapa del hijo falló por otra cosa (no debería pasar) |
+| -50 | `EXEC_E_NOENT` | el archivo no está |
+| -51 | `EXEC_E_FORMAT` | cabecera inválida (magic, entrada, tamaños que no cierran) |
+| -52 | `EXEC_E_TOOBIG` | la cabecera pide más de lo que cabe (AXE1 > 4080 B; AXE2 > 64 KiB) |
+| -53 | `EXEC_E_CORRUPT` | CRC de un bloque |
+| -54 | `EXEC_E_NOMEM` | sin marcos para la imagen nueva |
+| -55 | `EXEC_E_FAULT` | el nombre no es memoria legible del proceso |
+| -56 | `EXEC_E_IO` | otro error del sistema de archivos |
+| -57 | `EXEC_E_QUOTA` | la zona llegó a su tope de páginas |
+| -58 | `EXEC_E_NAME` | nombre vacío o sin 0 en 16 bytes |
+| -60 | `WAIT_E_NOCHILD` | no hay hijos |
+| -61 | `WAIT_E_ALIVE` | el hijo vive (con `flags & 1`, o sin otro proceso a quien ceder) |
+| -62 | `WAIT_E_NOENT` | ningún proceso, vivo o zombi, tiene ese pid |
+| -63 | `WAIT_E_NOTCHILD` | el pid existe pero no es hijo |
+| -64 | `WAIT_E_FAULT` | `ptr` no es memoria escribible del proceso |
+| -65 | `WAIT_E_ARG` | pid 0 o menor que -1 |
+
+**Espacio de direcciones.** Ya existía desde la etapa de `sched`: cada proceso
+tiene su PML4; PML4[256..511] apuntan a una PDPT compartida sin bit de usuario
+(`shared_init`, `attach_half`); `switch_to` y la salida cambian CR3. Todas las
+tablas de un proceso (PML4, PDPT, PD y cada PT que crea `map_in`) quedan
+registradas en `proc_pages` con sus páginas, y `release_proc` las devuelve
+(`pml4 free` en la demo `sched`). La prueba de fork lo comprueba con el pool del
+PMM antes y después (`fork free`). Las dos tablas de la mitad compartida se toman
+una sola vez en el primer exec y se quedan.
+
+**Ranuras: siguen siendo 2.** Cada ranura tiene pilas fijas de anillo 0 y de
+syscall en la RAM baja (0x60000/0x68000 y 0x70000/0x78000), con una página de
+guarda sin mapa debajo de cada una (VM-01, `kguard_va`): de 0x58000 a 0x90000
+no queda lugar. Más ranuras piden mover esas pilas (y sus guardas, y la prueba
+`vm kguard`) y pasar a N los arreglos `[i64; 2]` de `sched.lap`, `udp.lap`,
+`tcp.lap` y `usermode.lap`. Con 2 conviven un padre y un hijo; el segundo fork
+con el hijo vivo o zombi da `FORK_E_NOSLOT`.
+
+**fork.** `sys_fork` toma la otra ranura, un pid nuevo (3, 4, ...; 1 y 2 son los
+de las ranuras que arma el shell), la zona del padre (cuenta en su tope de
+procesos), tablas nuevas, y recorre la mitad baja del padre (`fork_space`): cada
+hoja con bit de usuario va a un marco nuevo, se copia por `fork_buf` (leída con
+el CR3 del padre, escrita con el del hijo) y toma los permisos de la hoja del
+padre (texto de solo lectura y ejecutable, datos con NX). Cada marco y cada PT
+queda en `proc_pages` del hijo. El hijo arranca en la instrucción que sigue al
+`syscall`, con la misma pila y `rbp`, `rax` = 0 y los demás registros en 0 (lo
+mismo que un `yield`). No hereda sockets. Si algo falla, `release_proc` del hijo
+devuelve lo que se tomó y el padre recibe el código.
+
+**exit, zombis y wait.** `exit_current(code)` guarda el código. Si el padre
+sigue vivo, el hijo devuelve todas sus páginas igual, pero su ranura queda zombi
+(estado 5) con su pid y su código hasta que el padre lo recoja; si el padre
+estaba en `wait` (estado 6), se despierta. Sin padre la ranura queda libre. Un
+proceso muerto por una excepción guarda `256 + vector`, que no se confunde con
+un `exit` (8 bits). Si el padre sale antes, sus hijos quedan huérfanos y un
+zombi suyo se libera (`orphan_children`). `wait` bloqueante deja al padre en el
+estado 6 y le arma un marco que vuelve a ejecutar el `syscall` (como `recv` de
+UDP); si no hay otro proceso que pueda correr (el hijo duerme en `recv`),
+devuelve `WAIT_E_ALIVE` en vez de dormir. `ptr` se valida antes de escribir
+(regiones del proceso con `uptr_range_ok` y la hoja con P, U y W).
+
+**exec.** El nombre se lee byte a byte, validando cada dirección; en una zona se
+resuelve en su raíz. La imagen nueva se arma en tablas nuevas mientras la vieja
+sigue entera; si falla, se devuelven las páginas nuevas y el proceso sigue con
+la suya. Si sale bien: CR3 nuevo, las páginas de la imagen vieja (y sus tablas,
+su pila, su E/S y las de la syscall 8) vuelven al PMM, mismo pid, misma zona,
+pila nueva en cero, y el proceso arranca en la entrada del archivo. El kernel
+imprime `uexec pid=N old=K freed=K`. Mientras se arma, la imagen vieja y la nueva
+cuentan a la vez en la cuota de la zona.
+
+**Qué no hay.** COW (fork copia todo). Más de 2 ranuras. Herencia de sockets en
+fork. Un `wait` que duerma sin otro proceso listo.
+
+**Pruebas.** `tests/qemu_fork_test.sh` (`make qemu-fork-test`, también en
+`make qemu-test`), con `fork plant` (escribe `fork`, `fwait`, `fexec` y `fhijo`,
+de `src/user/`), `fork nomem` (corre `fork` con el pool vacío: `pmm_edge_drain`)
+y `fork free` (imprime el pool).
