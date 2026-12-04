@@ -1,0 +1,126 @@
+// exec desde anillo 3 (etapa 4). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o fexec.axe fexec.lap
+//
+// exec es la syscall 30: exec(nombre). El nombre es un puntero de usuario a
+// una cadena de hasta 15 bytes terminada en 0 (el kernel la valida byte a
+// byte). Si exec sale bien no vuelve: la imagen es otra. Si falla, el proceso
+// sigue con la suya y recibe un código (sched.lap, EXEC_E_*):
+//
+//   fexec noent=N   "nada", que no está en el disco          EXEC_E_NOENT
+//   fexec format=N  "malo" (exec plant, magic en cero)       EXEC_E_FORMAT
+//   fexec toobig=N  "gordo" (exec plant, tamaño 65535)       EXEC_E_TOOBIG
+//   fexec fault=N   nombre en la mitad del kernel            EXEC_E_FAULT
+//   fexec alive     la imagen vieja sigue corriendo
+//
+// Antes del exec bueno deja 0x5A en el fondo de su pila (0x412000) y luego
+// hace exec de "fhijo". fhijo comprueba que su pila está limpia. Lo que sigue
+// al exec (`fexec after exec`) no tiene que salir nunca. Sin cadenas.
+
+let nm_nada: [u8; 16] = [0x6e, 0x61, 0x64, 0x61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+let nm_malo: [u8; 16] = [0x6d, 0x61, 0x6c, 0x6f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+let nm_gordo: [u8; 16] = [0x67, 0x6f, 0x72, 0x64, 0x6f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+let nm_fhijo: [u8; 16] = [0x66, 0x68, 0x69, 0x6a, 0x6f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn w_fexec() {
+    emit('f');
+    emit('e');
+    emit('x');
+    emit('e');
+    emit('c');
+    emit(' ');
+}
+
+// `fexec <tag>=N`: hasta 8 letras en un entero (la primera en el byte bajo).
+fn line(tag: i64, n: i64) {
+    w_fexec();
+    let t: i64 = tag;
+    while (t != 0) {
+        emit(t & 255);
+        t = t >> 8;
+    }
+    emit('=');
+    put_num(n);
+    emit(10);
+}
+
+fn word(tag: i64) {
+    w_fexec();
+    let t: i64 = tag;
+    while (t != 0) {
+        emit(t & 255);
+        t = t >> 8;
+    }
+    emit(10);
+}
+
+fn fexec_main() {
+    // "start"
+    word(0x7472617473);
+    let me: i64 = syscall(3);
+    // "pid"
+    line(0x646970, me);
+    // "noent", "format", "toobig", "fault"
+    line(0x746e656f6e, syscall(30, nm_nada as i64));
+    line(0x74616d726f66, syscall(30, nm_malo as i64));
+    line(0x6769626f6f74, syscall(30, nm_gordo as i64));
+    // 0 - 0x7FC00000 es 0xFFFFFFFF80400000, el inicio del kernel.
+    line(0x746c756166, syscall(30, 0 - 0x7FC00000));
+    // "alive"
+    word(0x6576696c61);
+    let p: *u8 = 0x412000 as *u8;
+    p[0] = 0x5A;
+    let r: i64 = syscall(30, nm_fhijo as i64);
+    // "after exec": no tiene que salir.
+    w_fexec();
+    emit('a');
+    emit('f');
+    emit('t');
+    emit('e');
+    emit('r');
+    emit(' ');
+    emit('e');
+    emit('x');
+    emit('e');
+    emit('c');
+    emit(' ');
+    put_num(r);
+    emit(10);
+}
+
+naked fn _start() {
+    fexec_main();
+    rax = 5;
+    rdi = 9;
+    syscall();
+    hlt();
+}

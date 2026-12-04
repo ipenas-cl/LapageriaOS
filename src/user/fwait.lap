@@ -1,0 +1,131 @@
+// wait y sus bordes (etapa 4). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o fwait.axe fwait.lap
+//
+// wait es la syscall 31: wait(pid, ptr, flags). pid -1 es cualquier hijo;
+// ptr, si no es 0, recibe el código de salida (8 bytes, validados); flags 1 es
+// "no bloquear". Cada resultado tiene su código (sched.lap, WAIT_E_*):
+//
+//   fwait nochild=N   sin hijos, wait(-1)                       WAIT_E_NOCHILD
+//   fwait noent=N     pid 99, que no existe                     WAIT_E_NOENT
+//   fwait notchild=N  el propio pid: existe y no es hijo        WAIT_E_NOTCHILD
+//   fwait arg=N       pid -5                                    WAIT_E_ARG
+//   fwait alive=N     el hijo recién creado, sin bloquear       WAIT_E_ALIVE
+//   fwait fault=N     ptr en la mitad del kernel                WAIT_E_FAULT
+//   fwait got=N code=N  wait(-1) bloqueante: el pid del hijo y su código, 7
+//   fwait child=N     el pid que devolvió fork, para compararlo con got
+//   fwait after=N     otra vez wait(-1): ya no quedan hijos      WAIT_E_NOCHILD
+//
+// El hijo cede la CPU unas veces, gasta un poco y sale con 7. Sin cadenas.
+
+let wcode: i64 = 0;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn w_fwait() {
+    emit('f');
+    emit('w');
+    emit('a');
+    emit('i');
+    emit('t');
+    emit(' ');
+}
+
+// `fwait <a><b>...=N`: hasta 8 letras en un entero (la primera en el byte bajo).
+fn line(tag: i64, n: i64) {
+    w_fwait();
+    let t: i64 = tag;
+    while (t != 0) {
+        emit(t & 255);
+        t = t >> 8;
+    }
+    emit('=');
+    put_num(n);
+    emit(10);
+}
+
+fn child_part() {
+    let i: i64 = 0;
+    while (i < 4) {
+        syscall(4);
+        let k: i64 = 0;
+        while (k < 2000000) { k = k + 1; }
+        i = i + 1;
+    }
+    syscall(5, 7);
+}
+
+fn fwait_main() {
+    // "nochild", "noent", "notchild" (8 letras), "arg"
+    line(0x646c6968636f6e, syscall(31, 0 - 1, 0, 0));
+    line(0x746e656f6e, syscall(31, 99, 0, 0));
+    line(0x646c696863746f6e, syscall(31, 1, 0, 0));
+    line(0x677261, syscall(31, 0 - 5, 0, 0));
+    let c: i64 = syscall(29);
+    if (c == 0) {
+        child_part();
+        return;
+    }
+    if (c < 0) {
+        // "forkfail"
+        line(0x6c6961666b726f66, c);
+        return;
+    }
+    // "alive", "fault"
+    line(0x6576696c61, syscall(31, c, &wcode as i64, 1));
+    // 0 - 0x7FC00000 es 0xFFFFFFFF80400000, el inicio del kernel.
+    line(0x746c756166, syscall(31, c, 0 - 0x7FC00000, 0));
+    let g: i64 = syscall(31, 0 - 1, &wcode as i64, 0);
+    w_fwait();
+    emit('g');
+    emit('o');
+    emit('t');
+    emit('=');
+    put_num(g);
+    emit(' ');
+    emit('c');
+    emit('o');
+    emit('d');
+    emit('e');
+    emit('=');
+    put_num(wcode);
+    emit(10);
+    // "child", "after"
+    line(0x646c696863, c);
+    line(0x7265746661, syscall(31, 0 - 1, 0, 0));
+}
+
+naked fn _start() {
+    fwait_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
