@@ -20,6 +20,7 @@
 #   qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh).
 #   qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh).
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
+#   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
 #   qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona
 #              (tests/qemu_fs2_test.sh).
 #   qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh;
@@ -699,6 +700,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -736,6 +738,11 @@ qemu-ahci-test: $(OS_IMAGE)
 # HR-03: disk y fs sobre el disco SATA por blk (tests/qemu_ahci_fs_test.sh).
 qemu-ahci-fs-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
+
+# ZONAS-IP: una IP por zona y zonas en segundo plano (tests/qemu_zoneip_test.sh).
+.PHONY: qemu-zoneip-test
+qemu-zoneip-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 
 # Etapa 4: fork, wait y exec desde anillo 3 (tests/qemu_fork_test.sh).
 .PHONY: qemu-fork-test
@@ -870,6 +877,7 @@ help:
 	@echo "  make qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh)."
 	@echo "  make qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh)."
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
+	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."
