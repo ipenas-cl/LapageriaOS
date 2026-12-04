@@ -177,6 +177,30 @@ head -c 3000 "$TMP/c1.axe" > "$TMP/c9.axe"
 "$MK" -a "$TMP/no-existe.axe" "$TMP/c11.lap" 2> /dev/null > /dev/null && fail "-a: archivo inexistente debía fallar"
 ok "-a: entrada fuera del texto, reservado, memoria corta, texto largo, magic AXE1, más de 16 páginas, archivo corto, -b y archivo ausente: rechazados"
 
+# PIN28: fwait es un AXE2 del compilador sin .data ni .bss. Desde Copihue
+# v0.45.28 la imagen viene rellenada con ceros hasta la página de texto
+# (imagen = texto = 4096); con v0.45.27 la imagen medía 1652 y -a la rechazaba
+# ("texto de 4096 con imagen de 1652").
+f=$(dirname "$0")/../build/fwait.axe
+if [ -f "$f" ]; then
+    "$MK" -a "$f" "$TMP/fwait.lap" fwait_fill > /dev/null || fail "-a: build/fwait.axe (AXE2 sin .data ni .bss)"
+    [ "$(magic "$f")" = "AXE2" ] || fail "fwait: magic $(magic "$f")"
+    [ "$(u32 "$f" 4)" = 4096 ] || fail "fwait: imagen $(u32 "$f" 4), esperaba 4096"
+    [ "$(u32 "$f" 16)" = 4096 ] || fail "fwait: texto $(u32 "$f" 16), esperaba 4096"
+    [ "$(wc -c < "$f" | tr -d ' ')" = 4128 ] || fail "fwait: largo $(wc -c < "$f")"
+    # El relleno (del fin del código, text= de --sizes, al fin de la página) está en cero.
+    tx=$(sed -n "s/^text=//p" "$(dirname "$0")/../build/fwait.sizes")
+    pad=$(dd if="$f" bs=1 skip=$((32 + tx)) count=$((4096 - tx)) 2>/dev/null | od -An -tu1 -v | tr -d ' \n0')
+    [ -z "$pad" ] || fail "fwait: relleno con bytes distintos de cero"
+    ok "-a: build/fwait.axe, AXE2 sin .data ni .bss, imagen = texto = 4096 (relleno en cero), validada"
+    # La misma cabecera con la imagen sin rellenar (como la escribía v0.45.27):
+    # texto 4096 > imagen 1652, rechazada.
+    { head -c 4 "$f"; le32 1652; dd if="$f" bs=1 skip=8 count=24 2>/dev/null; dd if="$f" bs=1 skip=32 count=1652 2>/dev/null; } > "$TMP/fw27.axe"
+    "$MK" -a "$TMP/fw27.axe" "$TMP/fw27.lap" 2> "$TMP/err" > /dev/null && fail "-a: AXE2 sin relleno (texto 4096, imagen 1652) debía fallar"
+    grep -q "texto de 4096 con imagen de 1652" "$TMP/err" || fail "-a sin relleno: mensaje $(cat "$TMP/err")"
+    ok "-a: el mismo AXE2 con la imagen sin rellenar (1652) sigue rechazado: texto de 4096 con imagen de 1652"
+fi
+
 # 11. Si ya hay salida del compilador (make all), la de pag2 y atk2 pasa -a.
 for p in pag2 atk2; do
     f=$(dirname "$0")/../build/$p.axe

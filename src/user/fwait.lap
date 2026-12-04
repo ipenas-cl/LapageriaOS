@@ -22,11 +22,10 @@
 // lo niega) con rdx=-1, getpid -1 con rdx=0, y fork falla: `fwait forkfail=-1`.
 //
 // El hijo cede la CPU unas veces, gasta un poco y sale con 7. Sin cadenas.
-
-// El pid del hijo. Va en un global con valor (página de datos, 0x401000): un
-// `--axe2` sin .data ni .bss sale con texto 4096 > imagen y el kernel no lo
-// carga (pedido a Copihue en RESUMEN.md, PIN24).
-let child: i64 = 0;
+//
+// Sin datos ni bss (PIN28): desde Copihue v0.45.28 la imagen --axe2 se rellena
+// con ceros hasta la página de texto. Con v0.45.27 salía texto 4096 > imagen
+// 1652 y no se podía empacar; el global de rodeo se quitó.
 
 naked fn emit(c: i64) {
     rax = 1;
@@ -132,15 +131,14 @@ fn fwait_main() {
         line(0x6c6961666b726f66, c);
         return;
     }
-    child = c;
     // "alive"
-    let (r5, d5) = syscall2(31, child, 1);
+    let (r5, d5) = syscall2(31, c, 1);
     line2(0x6576696c61, r5, d5);
     // "got": wait(-1) bloqueante; el código llega por rdx.
     let (g, code) = syscall2(31, 0 - 1, 0);
     line2(0x746f67, g, code);
     // "child", "after"
-    line(0x646c696863, child);
+    line(0x646c696863, c);
     let (r6, d6) = syscall2(31, 0 - 1, 0);
     line2(0x7265746661, r6, d6);
 }

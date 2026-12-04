@@ -146,7 +146,7 @@ QEMU_CPU = -cpu qemu64
 # existir antes de esas reglas: si no, la etapa 1 y la etapa 2 no esperan
 # al compilador (el CI de la etapa 2 falló así la primera vez).
 COPIHUE_REPO   ?= https://github.com/ipenas-cl/copihue.git
-COPIHUE_COMMIT ?= v0.45.27
+COPIHUE_COMMIT ?= v0.45.28
 COPIHUE_DIR     = $(BUILD_DIR)/copihue
 COPIHUE       ?= $(COPIHUE_DIR)/copihue
 
@@ -398,7 +398,7 @@ $(FORK_IMG): src/user/fork.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 
 $(FWAIT_IMG): src/user/fwait.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FWAIT_AXE) src/user/fwait.lap > $(BUILD_DIR)/fwait.sizes
-	scripts/chksizes.sh $(BUILD_DIR)/fwait.sizes entry=0x400000 data_at=0x401000 data=8
+	scripts/chksizes.sh $(BUILD_DIR)/fwait.sizes entry=0x400000 data=0 bss=0 text_bytes=4096 image=4096 memsize=4096
 	scripts/mkaxe.sh -a $(FWAIT_AXE) $@ fwait_fill
 
 $(FEXEC_IMG): src/user/fexec.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)

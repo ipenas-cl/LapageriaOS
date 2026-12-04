@@ -2,8 +2,9 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.27, commit
-`f79e56796008cd045e4b61e0cc2c5bac208f06e5` (PIN27). `git -C build/copihue
+Compilador fijado en el Makefile: v0.45.28, commit
+`0979d384be46e1f5e8b991bf7bd313d5e5ef4176` (PIN28). Hasta PIN27 el pin era
+v0.45.27 (`f79e56796008cd045e4b61e0cc2c5bac208f06e5`). `git -C build/copihue
 rev-parse HEAD` después del `make` devolvió ese commit. Hasta PIN25 el pin era
 v0.45.26 (`6dec2a9aa6d54ea7f6042b7315b4ee7af55de033`; antes, en ese mismo PR,
 v0.45.25 (`d18750515ebfe87b8832cd8395c38ee05e6d136c`)). Hasta PIN24 el pin era
@@ -34,6 +35,20 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## PIN28 (pin v0.45.28)
+
+Pin de Copihue v0.45.27 → v0.45.28 (`0979d384be46e1f5e8b991bf7bd313d5e5ef4176`),
+desde `97379fc`. Sin errores de compilación nuevos. **Cerrado en v0.45.28:** el
+pedido de PIN24, *`--axe2` sin `.data` ni `.bss` escribe una cabecera con el
+texto más largo que la imagen* (más abajo). v0.45.28 rellena la imagen con
+ceros hasta completar las páginas de texto. Ejemplo mínimo: `text=14 data=0
+bss=0 text_bytes=4096 image=4096 memsize=4096` (con v0.45.27, `image=14`),
+archivo de 4128 bytes. `src/user/fwait.lap` ya no lleva el global de rodeo.
+`image=` de `--sizes` ahora cuenta ese relleno; para el largo del código está
+`text=`. Ningún `chksizes.sh` del árbol compara `image=` de un programa sin
+datos salvo el de `fwait`, que ahora exige `image=4096`. No hay pedido nuevo a
+Copihue.
 
 ## PIN27 (pin v0.45.27)
 
@@ -101,7 +116,7 @@ leen `let (pid, code) = syscall2(31, pid, flags);`. El epílogo de `sys_user`
 sigue siendo `leave` / `pop r11` / `pop rcx` / `pop rsp` / `sysret`, con `rdx`
 puesto antes.
 
-Pedido nuevo (no es de v0.45.24; v0.45.19 hace lo mismo):
+Pedido nuevo (no es de v0.45.24; v0.45.19 hace lo mismo). *CERRADO en v0.45.28 (PIN28): la imagen se rellena con ceros hasta la página de texto; el rodeo de `fwait` se quitó.*:
 
 - **`--axe2` sin `.data` ni `.bss` escribe una cabecera con el texto más largo
   que la imagen.** Ejemplo mínimo:

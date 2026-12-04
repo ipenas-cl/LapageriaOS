@@ -8,6 +8,32 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+PIN28, pin de Copihue v0.45.27 → v0.45.28 (`0979d38`), desde `97379fc`.
+v0.45.28 arregla el bug AXE2: con `--axe2`, un programa sin `.data` ni `.bss`
+rellena la imagen con ceros hasta completar sus páginas de texto, así que la
+cabecera dice imagen = texto (antes texto 4096 con imagen 1652 en `fwait`, 14
+en el ejemplo mínimo) y `mkaxe.sh -a` y el kernel (`exec_hdr`) la rechazaban.
+Se quitó el rodeo de `src/user/fwait.lap` (el global con valor
+`let child: i64 = 0;`, que ponía una página de datos): el pid del hijo vuelve
+a ser la variable local `c` de `fwait_main`. `fwait.axe` pasa de 4136 a 4128
+bytes (AXE2 sin datos: cabecera 32 + 4096). El Makefile comprueba
+`data=0 bss=0 text_bytes=4096 image=4096 memsize=4096` para `fwait`.
+`tests/mkaxe_test.sh` valida `build/fwait.axe` (imagen = texto = 4096, relleno
+en cero) y comprueba que el mismo AXE2 con la imagen sin rellenar (1652) sigue
+rechazado. Falla antes y pasa después: con v0.45.27, `fwait` sin el rodeo no
+se empaca (`mkaxe: build/fwait.axe: texto de 4096 con imagen de 1652`); con
+una copia embebida sin validar, en QEMU `exec fwait` da `exec bad size`. Con
+v0.45.28 carga y corre.
+Con el pin solo (antes de quitar el rodeo) `kernel.bin`, `stage2.bin`,
+`boot.bin` y los 26 `.axe` son idénticos byte a byte a los de v0.45.27.
+
+Rebasada sobre `4a9a663` (main, PR 78 / ZONAS-IP). `make qemu-test` completo
+sobre la rama rebasada: **300 `ok`** (298 de la base + 2 de `mkaxe_test.sh`
+sobre `fwait`), ningún `FAIL`, UEFI incluido. `kernel.bin` 715405 B, `.bss`
+468648 B, fin de imagen `0x521135`, `stage2.bin` 2521 B: iguales a `4a9a663`
+(el kernel no es idéntico byte a byte: el `fwait` embebido pierde los 8 bytes
+de datos del rodeo).
+
 ZONAS-IP, una IP por zona (modelo shared-IP de Solaris) y `zone halt` desde
 el shell con la zona en marcha. `ip=A.B.C.D` en el manifiesto: cuatro
 octetos de 0 a 255 sin ceros a la izquierda, de 7 a 15 bytes. Códigos nuevos
