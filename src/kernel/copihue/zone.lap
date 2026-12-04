@@ -3,7 +3,14 @@
 // archivos solo desde su raíz (/zonas/<nombre>, que `zone create` crea) y
 // no pasa de su tope de páginas ni de procesos. El kernel antepone la
 // raíz: el programa manda un nombre relativo. Un ".." o una ruta
-// absoluta se niegan con -1 y suben `niega`. docs/zonas.md.
+// absoluta se niegan con ZONE_E_ESCAPE (-13) y suben `niega`. docs/zonas.md.
+//
+// ZONAS-01: cada resultado de un programa de zona tiene su código. -1 es una
+// syscall fuera de la máscara, -13 una ruta que sale de la raíz, -7 un archivo
+// que no existe dentro de la raíz y -42 una página pedida sobre el tope de la
+// zona (el mismo valor que FORK_E_QUOTA: es el mismo hecho).
+const ZONE_E_ESCAPE = -13;
+const ZONE_E_QUOTA = -42;
 //
 // El nombre es de 16 bytes por zona. ZoneStr lo mide; zone_layout lo
 // chequea. El programa deja el nombre en la página de E/S + 0x800 y los
@@ -268,14 +275,15 @@ fn zone_rel_ok() -> i64 {
 }
 
 // Una negación de ruta cuenta en `niega`, deja la sonda 19 con b = 3 y
-// devuelve -1, igual que una syscall fuera de la máscara.
+// devuelve ZONE_E_ESCAPE (-13). Antes de ZONAS-01 devolvía -1, lo mismo que
+// una syscall fuera de la máscara: dos hechos con un solo código.
 fn zone_path_denied(z: i64) -> i64 {
     if (z > 0 && z < 8) { zone_niega[z] = zone_niega[z] + 1; }
     if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], 3, 0); }
-    return 0 - 1;
+    return ZONE_E_ESCAPE;
 }
 
-// Deja en zone_path la ruta del archivo que pide la zona z. 0, o -1 si se
+// Deja en zone_path la ruta del archivo que pide la zona z. 0, o -13 si se
 // niega. La zona 0 pasa el nombre tal cual.
 fn zone_resolve(z: i64) -> i64 {
     let i = 0;
@@ -328,9 +336,9 @@ fn zone_write_data(n: i64) -> i64 {
 // archivo: la 7 copia en los datos de E/S dos u64, `ticks` (PIT a 100 Hz desde
 // el arranque) y `pmm_free` (marcos de 4 KiB libres en el PMM), leídos en ese
 // momento (la syscall entra con IF en 0: los dos son del mismo instante), y
-// devuelve 16. Solo la zona global; una zona recibe la negación de ruta (-1,
+// devuelve 16. Solo la zona global; una zona recibe la negación de ruta (-13,
 // cuenta en `niega`): la memoria libre de todo el sistema no es de la zona.
-// Con max < 16, -9. La 6 con ese nombre: -12 en la global, -1 en una zona.
+// Con max < 16, -9. La 6 con ese nombre: -12 en la global, -13 en una zona.
 fn zone_is_estado() -> i64 {
     let s: *u8 = "@estado";
     let i = 0;
@@ -393,7 +401,7 @@ fn zone_sys_alloc() -> i64 {
     if (sched_on == 0) { return 0 - 1; }
     let z = proc_zone[cur_i];
     if (z <= 0) { return 0 - 1; }
-    if (zone_pages[z] >= zone_cap[z]) { return 0 - 1; }
+    if (zone_pages[z] >= zone_cap[z]) { return ZONE_E_QUOTA; }
     let pi = cur_i;
     let va = proc_uva[pi];
     if (va == 0) { va = 0x402000; }
@@ -404,8 +412,8 @@ fn zone_sys_alloc() -> i64 {
     let pa = alloc_high_page();
     if (pa == 0) {
         charge_zone = 0;
-        // Cuota de la zona: -1 (como arriba). Sin memoria en el sistema: -3.
-        if (pmm_last_err == PMM_E_QUOTA) { return 0 - 1; }
+        // Cuota de la zona: -42 (como arriba). Sin memoria en el sistema: -3.
+        if (pmm_last_err == PMM_E_QUOTA) { return ZONE_E_QUOTA; }
         return 0 - 3;
     }
     if (track(pi, pa) == 0) {

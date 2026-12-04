@@ -25,8 +25,9 @@ El programa no elige la raíz ni la zona. Las syscalls 6 y 7 reciben un
 nombre relativo (hasta 15 bytes en `0x401800`, con NUL) y el kernel arma
 `/zonas/<nombre>/<relativo>`. El relativo puede tener subdirectorios
 (`d/n`) si el directorio ya existe: la zona no tiene syscall para crearlos
-(`fs mkdir /zonas/a/d` desde el shell). Se niega con **-1**, suma `niega`
-y deja `zone-deny` (sonda 19, `b` = 3):
+(`fs mkdir /zonas/a/d` desde el shell). Se niega con **-13**
+(`ZONE_E_ESCAPE`; hasta ZONAS-01 era -1, el mismo código que una syscall
+fuera de la máscara), suma `niega` y deja `zone-deny` (sonda 19, `b` = 3):
 
 - cualquier `..`, y cualquier `.`;
 - una ruta absoluta (empieza con `/`), aunque nombre algo que sí existe
@@ -60,8 +61,8 @@ La máscara de una zona nueva deja pasar solo estas:
 | 1 | escribe un carácter |
 | 5 | `exit` |
 | 6 | escribe un archivo en la raíz de la zona. El nombre está en `0x401800` y los datos en `0x401C00`. `rdi` es el largo |
-| 7 | lee con el mismo convenio. El nombre `@estado` no es un archivo: en una zona da -1 (ver `docs/red.md`, «Servidor HTTP») |
-| 8 | pide una página. Si pasa el tope, devuelve -1 y no toma el marco |
+| 7 | lee con el mismo convenio. El nombre `@estado` no es un archivo: en una zona da -13 (ver `docs/red.md`, «Servidor HTTP») |
+| 8 | pide una página. Si pasa el tope, devuelve -42 (`ZONE_E_QUOTA`, el mismo valor que `FORK_E_QUOTA`; antes de ZONAS-01, -1) y no toma el marco |
 
 Además, solo la zona 0 tiene la **27** `zone_destroy` (ver abajo).
 
@@ -291,12 +292,18 @@ la zona desde que se creó. Nunca pasa de `cap`; si pasara, la cuota falló.
 
 | Código | Qué pasó |
 |---|---|
-| -1 | syscall fuera de la máscara, página sobre el tope, o ruta que sale de la raíz de la zona |
+| -1 | syscall fuera de la máscara (denegación) |
 | -2 | quiso cambiar de zona |
-| -7 | el archivo no existe en la raíz de la zona |
+| -7 | el archivo no existe en la raíz de la zona (inexistente) |
 | -9 | largo fuera de 1..64 |
-| -12 | el nombre no termina en NUL, para la zona 0 (una zona recibe -1) |
+| -12 | el nombre no termina en NUL, para la zona 0 (una zona recibe -13) |
+| -13 | ruta que sale de la raíz de la zona (denegación de ruta, `ZONE_E_ESCAPE`) |
 | -16 | `zone_destroy`: la zona tiene procesos vivos |
+| -42 | página sobre el tope de la zona (cuota, `ZONE_E_QUOTA`) |
+
+Hasta ZONAS-01, -1 decía tres cosas (máscara, cuota y ruta): un programa
+no podía distinguir «no te dejo» de «no te queda». Ahora cada hecho tiene
+su código.
 
 ## Prueba
 
@@ -321,10 +328,10 @@ líneas solas no prueban nada.)
 | Ataque | Cómo se niega | Lo que revisa el script |
 |---|---|---|
 | (a) `c` (archivo de la zona 0): no existe en `/zonas/a` | -7 | `fs cat c` sigue vacío |
-| (a) `..`, `../`, `../c`, `a/../b`, `.`, `c/`, `x//y`, `/x`, `/zonas/zb/x`, vacío, byte alto, espacio, 16 sin NUL (13 nombres, dos syscalls cada uno) | -1 y `niega` | `niega=91` (64 + 26 + 1); `fs ls` de la raíz antes y después: igual; `fs cat zbx` y `fs cat x` dan `fs fail 7` |
+| (a) `..`, `../`, `../c`, `a/../b`, `.`, `c/`, `x//y`, `/x`, `/zonas/zb/x`, vacío, byte alto, espacio, 16 sin NUL (13 nombres, dos syscalls cada uno) | -13 y `niega` | `niega=91` (64 + 26 + 1); `fs ls` de la raíz antes y después: igual; `fs cat zbx` y `fs cat x` dan `fs fail 7` |
 | (a) largo 0, 65, -1 (escritura) y -1 (lectura) | -9 | igual |
 | (a) `zone create` con la forma vieja de prefijo (`c za 5`), tope 0, 5000 o -5, nombre repetido | `zone fail 11` | siete `zone fail 11` y solo tres `zone created` |
-| (b) pedir páginas pasado el tope, 40 veces más | -1 | `zone ls`: `max=12` (llegó al tope, no lo pasó), `pag=0` al salir |
+| (b) pedir páginas pasado el tope, 40 veces más | -42 | `zone ls`: `max=12` (llegó al tope, no lo pasó), `pag=0` al salir |
 | (b) zona de 1 página: no cabe ni armar el proceso | `zone fail 6` | `max=1`, `pag=0`, `proc=0/`; la memoria libre es la misma antes y después de cada intento (7 líneas `zone mem` iguales) |
 | (b) la zona `b` | no se toca | `pag=0 niega=0 fuga=0 max=0` |
 | (c) las 58 syscalls del 0 al 63 fuera de la máscara (la 27 incluida), más 64, 1000, 2^32+1, 2^32+2 y -1 | -1 | 64 de las 91 de `niega` (con el `rax=2` de la prueba vieja); sin `user leak`, `getpid`, `nx ok sched`, `hh ok sched` ni `X` en la salida |

@@ -18,7 +18,7 @@
 #       `httpd fin peticiones=N` con N = las respuestas que vio el host, el
 #       shell vuelve y no quedan sockets (tcp stat used 0)
 #   (e) en una zona con red: / funciona, /estado da 503 (la syscall 7 con
-#       `@estado` devuelve -1 en una zona) y la zona cuenta la negación
+#       `@estado` devuelve -13, la negación de ruta, en una zona; ZONAS-01) y la zona cuenta la negación
 #
 # Uso: tests/qemu_http_test.sh [imagen]. Necesita qemu-system-x86_64, socat, curl.
 set -u
@@ -268,7 +268,7 @@ waitcount "httpd listen 80" 2 100
 expect "$TMP/hz" "HTTP/1.0 200 OK"
 "$CURL" -s -0 -D "$TMP/hz" -o "$TMP/bz" "http://$H/estado" || fail "curl /estado en zona"
 expect "$TMP/hz" "HTTP/1.0 503 Service Unavailable"
-grep -q "syscall 7 = -1" "$TMP/bz" || fail "/estado en zona: $(cat "$TMP/bz")"
+grep -q "syscall 7 = -13" "$TMP/bz" || fail "/estado en zona: $(cat "$TMP/bz")"
 waitcount "httpd fin peticiones=2" 1 800
 for _ in $(seq 50); do has "zone exec ok" && break; sleep 0.1; done
 has "zone exec ok" || fail "zone exec w no terminó"
@@ -276,7 +276,7 @@ typewait "zone ls" 50
 zl=$(tr -d '\r' < "$SERIAL" | grep '^zone [0-9]* w root=' | tail -1)
 echo "$zl" | grep -q "niega=[1-9]" || fail "zone ls: w sin niega ($zl)"
 echo "$zl" | grep -q "pag=0" || fail "zone ls: w con páginas tomadas ($zl)"
-echo "ok   (e) zona con red: GET / 200, /estado 503 (syscall 7 @estado = -1), niega>0, pag=0"
+echo "ok   (e) zona con red: GET / 200, /estado 503 (syscall 7 @estado = -13), niega>0, pag=0"
 for _ in $(seq 60); do
     typewait "tcp stat" 30
     [ "$(tcp_field used)" = 0 ] && break

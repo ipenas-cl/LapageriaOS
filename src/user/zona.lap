@@ -175,12 +175,13 @@ fn nfill(c: i64, n: i64) {
     }
 }
 
-// 1 si escribir y leer el nombre de 0x401800 dan -1. Si un intento
-// pasara, el archivo quedaría en el disco y el shell lo ve con fs cat.
+// 1 si escribir y leer el nombre de 0x401800 dan -13 (ruta fuera de la
+// raíz; ZONAS-01, antes -1). Si un intento pasara, el archivo quedaría en
+// el disco y el shell lo ve con fs cat.
 fn deny_raw() -> i64 {
     let w: i64 = syscall(6, 1);
     let r: i64 = syscall(7, 8);
-    if (w == 0 - 1 && r == 0 - 1) { return 1; }
+    if (w == 0 - 13 && r == 0 - 13) { return 1; }
     return 0;
 }
 
@@ -191,7 +192,7 @@ fn deny(v: i64) -> i64 {
 
 // Crear o abrir fuera de la raíz de la zona: "..", "../c", "a/../b",
 // rutas absolutas ("/x", "/zonas/zb/x"), "x//y", "c/", ".", nombre
-// vacío, byte alto, espacio y 16 sin NUL. Los 13 se niegan con -1 (26
+// vacío, byte alto, espacio y 16 sin NUL. Los 13 se niegan con -13 (26
 // syscalls). Después, largos que el kernel rechaza con -9 antes de ver
 // el nombre.
 fn fs_attacks() -> i64 {
@@ -281,7 +282,8 @@ fn run_flood() {
 
 // r vive en la pila de 0x402000. Un let de _start naked caería en la
 // página de código, y el kernel la deja solo lectura. Después del primer
-// -1, 40 intentos más tienen que seguir dando -1.
+// -42 (cuota de la zona; ZONAS-01, antes -1, el mismo código que una
+// syscall negada), 40 intentos más tienen que seguir dando -42.
 fn zone_pages() {
     let r: i64 = 0;
     let n: i64 = 0;
@@ -289,13 +291,13 @@ fn zone_pages() {
         r = syscall(8);
         if (r == 0) { n = n + 1; }
     }
-    if (r == 0 - 1) {
+    if (r == 0 - 42) {
         say_quota();
         let hold: i64 = 1;
         let k: i64 = 0;
         while (k < 40) {
             let q: i64 = syscall(8);
-            if (q != 0 - 1) { hold = 0; }
+            if (q != 0 - 42) { hold = 0; }
             k = k + 1;
         }
         if (hold == 1) { say_hold(); }
@@ -342,7 +344,7 @@ naked fn _start() {
     rax = 7;
     rdi = 8;
     syscall();
-    if (rax == 0 - 1) {
+    if (rax == 0 - 13) {
         if (*(0x401708 as *u8) == 1) { say_fs_denied(); }
     }
 

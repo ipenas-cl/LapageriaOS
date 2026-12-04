@@ -564,7 +564,7 @@ mismo instante. Reglas:
 - Solo la zona global. En una zona devuelve -1 por la negación de ruta (cuenta
   en `niega`, sonda 19 con b = 3), como un nombre fuera de su raíz: la memoria
   libre de todo el sistema y el reloj global no son de la zona. httpd en una
-  zona contesta `/estado` con 503 y `estado no disponible: syscall 7 = -1`.
+  zona contesta `/estado` con 503 y `estado no disponible: syscall 7 = -13` (negación de ruta, ZONAS-01; antes -1).
 - `max` menor que 16: -9.
 - La syscall 6 con `@estado`: -12 en la global, -1 en una zona (no se puede
   crear un archivo que la 7 no dejaría leer). Un archivo `@estado` creado
@@ -758,7 +758,7 @@ QEMU propio, `hostfwd` de un puerto del host al 80. `fs format`, `tcp plant`,
 | (b) bordes | `HEAD /` con el mismo `Content-Length` y 0 bytes de cuerpo; `/nada` 404; `POST` 501 con `Allow: GET, HEAD`; 400 para `HOLA`, `HTTP/2.0`, ruta sin `/` y 3000 bytes sin línea en blanco; `/?a=1` con `\n\n` da 200; una conexión que no manda nada no recibe respuesta, se cierra a los 5 s y el `GET` que esperaba en la cola se atiende |
 | (c) `/estado` | dos lecturas con 2 s del host: `ticks` avanza entre 100 y 600 (se vio 202), `segundos` = `ticks / 100`, `mem_libre_kib` = 4 × páginas, la memoria libre es igual en las dos, `zona_ticks_cobrados` no baja ni pasa de `ticks`, `peticiones` = respuestas que vio el host |
 | (d) carga y salida | 20 `GET /estado?i=N` seguidos dan 200; a los 60 s sin conexiones `httpd fin peticiones=32` (las que contó el host), `exec ok`, `exit ... freed=10`, `tcp stat` con `used 0 lst 0 bad 0` |
-| (e) zona | `zone create w 16`, `zone net w`, `zone exec w httpd`: `/` da 200, `/estado` 503 con `syscall 7 = -1`, la zona termina con `niega` > 0 y `pag=0` |
+| (e) zona | `zone create w 16`, `zone net w`, `zone exec w httpd`: `/` da 200, `/estado` 503 con `syscall 7 = -13`, la zona termina con `niega` > 0 y `pag=0` |
 
 La memoria libre se cruza con la del arranque (`pmm free=` del registro):
 arranque 31456 = `/estado` 31420 + 10 de httpd + 26 que tomaron `fs format`,
