@@ -472,7 +472,7 @@ clave de hasta 15 bytes.
 | `cputot` | tope total de ticks desde el arranque, 1..100000 | sin tope |
 | `syscalls` | lista `n,n,...` de syscalls permitidas | `1,5,6,7,8` |
 | `base` | directorio del que la raíz nace como clon | raíz vacía |
-| `ip` | se reconoce y se rechaza (`zone fail 48`, ver «Lo que queda fuera») | — |
+| `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona») | sin IP: la zona no tiene red |
 
 `syscalls` admite 1, 3..8, 12..26 y 28..31. No admite las que son de la
 global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 27
@@ -506,9 +506,11 @@ Del shell de la zona 0, como los demás `zone`.
 ```
 zone create <manifiesto>   lee y valida; la zona queda defined
 zone boot <nombre>         corre el programa del manifiesto; running
+zone boot <nombre> bg      lo mismo, y el prompt vuelve en el acto (ZONAS-IP)
 zone halt <nombre>         retira sus procesos; halted
-zone list                  estado, memoria y ticks de cada zona viva
+zone list                  estado, memoria, ticks e IP de cada zona viva
 zone ctl                   escribe el programa de prueba zctl
+zone red                   escribe el programa de prueba zred (ZONAS-IP)
 ```
 
 `zone create` con un solo argumento es la forma de manifiesto; con dos
@@ -532,16 +534,21 @@ vuelven a 0: el tope total cuenta desde cada arranque.
 `zone list` da una línea por zona viva:
 
 ```
-zone list <id> <nombre> estado=<e> mem=<usadas>/<tope> max=<marca> cpu=<cuota>/20 ticks=<cobrados>/<tope total o -> prog=<programa o ->
+zone list <id> <nombre> estado=<e> mem=<usadas>/<tope> max=<marca> cpu=<cuota>/20 ticks=<cobrados>/<tope total o -> prog=<programa o -> ip=<IP o ->
 ```
 
-**El shell no es un proceso.** Mientras una zona corre, el shell está
-dentro de `zone boot` esperando, así que `zone halt` desde el shell solo
-alcanza zonas que no corren (y responde `zone fail 45`). Para detener una
-zona en marcha, o ver el error de arrancar una zona activa, está la
-**syscall 32 `zone_ctl(op)`**, que solo tiene la zona global (ningún
-manifiesto la puede pedir). El nombre va en la página de E/S + 0x800, como
-en la 27:
+`ip=` (ZONAS-IP) es la IP local: `10.0.2.15` en la global, la `ip=` del
+manifiesto, `-` en una zona con manifiesto sin IP y en una zona sin
+manifiesto sin `zone net`; una sin manifiesto con `zone net` muestra la de
+la global, que es la que usa.
+
+**El shell no es un proceso.** Con `zone boot <nombre>` (sin `bg`) el shell
+espera dentro del comando hasta que se van los procesos, así que desde ahí
+`zone halt` solo alcanza zonas que no corren (`zone fail 45`). Para detener
+una zona en marcha desde el shell está `zone boot <nombre> bg` (ZONAS-IP,
+ver «Zonas en segundo plano»). Y, desde un programa de la zona global, la
+**syscall 32 `zone_ctl(op)`**, que ningún manifiesto puede pedir. El nombre
+va en la página de E/S + 0x800, como en la 27:
 
 | op | Qué hace | Devuelve |
 |---|---|---|
@@ -558,7 +565,7 @@ usa.
 | Estado | Cómo se llega | Qué se puede hacer |
 |---|---|---|
 | `defined` | `zone create <manifiesto>`; sigue así si un `boot` no llegó a armar el proceso | `boot`, `destroy` |
-| `running` | `boot` | `halt` (syscall 32); `destroy` da `zone busy` |
+| `running` | `boot` | `halt` (syscall 32, o el shell con la zona en segundo plano); `destroy` da `zone busy` |
 | `exited` | el último proceso salió solo, o murió por un fallo de CPU | `boot`, `destroy` |
 | `halted` | `halt` | `boot`, `destroy` |
 | `cpu-stopped` | el kernel la detuvo por pasar `cputot` | `boot` (contador en 0), `destroy` |
@@ -619,7 +626,7 @@ global, como en `zone exec`.
 ### Códigos
 
 `zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
-signo menos. Son 30..59 y no se cruzan con los `zone fail` viejos (4, 6, 11,
+signo menos. Son 30..63 y no se cruzan con los `zone fail` viejos (4, 6, 11,
 16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
 compañía. Son el canal del shell y de la 32: no se confunden con los
 códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42), que son otro
@@ -645,20 +652,25 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 45 | `zona-no-corre` | halt de una zona que no está running |
 | 46 | `sin-ranuras` | las 8 ranuras están ocupadas |
 | 47 | `programa-invalido` | `program` vacío, de más de 15 bytes, con `/` o bytes fuera de 33..126 |
-| 48 | `ip-no-soportada` | la clave `ip` |
+| 48 | — | **retirado** en ZONAS-IP: era `ip-no-soportada` (la clave `ip` se rechazaba). Ya no sale nunca y no se reutiliza |
 | 49 | `syscall-no-permitida` | `syscalls` con un número que un manifiesto no puede pedir |
 | 50 | `zona-sin-manifiesto` | boot/halt de la global o de una zona sin manifiesto |
 | 51 | `programa-inexistente` | el AXE de `program` no está en el disco |
 | 52 | `programa-ilegible` | el fs no lo pudo leer |
 | 53 | `programa-mal-formado` | la cabecera AXE no es válida |
-| 54 | `sin-proceso-libre` | no hay ranura de proceso, o el tope de procesos de la zona |
+| 54 | `sin-proceso-libre` | no hay ranura de proceso, o el tope de procesos de la zona; `zone boot` sin `bg` con una zona en segundo plano |
 | 55 | `sin-memoria` | el proceso no cabe en `mem` (o en la memoria del sistema) |
 | 56 | `base-invalida` | `base` vacía, de más de 63 bytes, `/`, o algo que no es un directorio |
 | 57 | `raiz-existe` | con `base`, `/zonas/<nombre>` ya existe |
 | 58 | `raiz-error-fs` | el fs falló al crear la raíz |
 | 59 | `zona-con-manifiesto` | `zone exec/net/sched/fork/trace/pair` sobre una zona con manifiesto |
+| 60 | `ip-mal-formada` | `ip` que no es `A.B.C.D` (ver «IP por zona») |
+| 61 | `ip-duplicada` | `ip` de la global (`10.0.2.15`) o de otra zona viva |
+| 62 | `ip-reservada` | `ip` bien escrita que no sirve de IP local: 0/8, 127/8, 224/4, 240/4, `10.0.2.2` |
+| 63 | `modo-desconocido` | `zone boot <nombre> <algo>` con algo que no es `bg` |
 
-Sin prueba propia: 52, 53, 54 (desde el shell), 57 y 58.
+Hasta ZONAS-IP no tenían prueba propia 52, 53, 54 (desde el shell), 57 y
+58; ahora las tiene `tests/qemu_zoneip_test.sh` (ver «Prueba de ZONAS-IP»).
 
 ### Prueba
 
@@ -671,24 +683,145 @@ reanudado con `zone boot`, `zctl` (syscall 32: boot, -44, halt, -45, -30,
 arriba (nombre de 8 y 9, mem 0 / 4096 / 4097 / 20 cifras, cpu 0 y 21,
 cputot 0 y 100001, ranuras llenas).
 
+### IP por zona (ZONAS-IP)
+
+Modelo shared-IP de las zonas de Solaris: una sola interfaz (la e1000), una
+IP local por zona, y la zona solo ve lo suyo. La red está en `docs/red.md`,
+«IP locales (ZONAS-IP)»; aquí, lo de la zona.
+
+**La clave `ip`.** `ip=A.B.C.D`: cuatro octetos decimales separados por un
+punto, cada uno de 1 a 3 cifras y de 0 a 255, **sin ceros a la izquierda**
+(`010.0.2.16` se rechaza: hay quien lo lee en octal; `0` solo sí vale), de 7
+a 15 bytes, solo cifras y puntos (`zm_ip`, `zman.lap`). Se valida en este
+orden:
+
+| Código | Cuándo | Ejemplos (los de la prueba) |
+|---|---|---|
+| 60 `ip-mal-formada` | vacía, menos de 7 o más de 15 bytes, 3 o 5 octetos, octeto vacío, de 4 cifras o de 256 o más, cero a la izquierda, algo que no es cifra ni punto | `10.0.2.256`, `10.0.2`, `10.0.2.16.1`, `010.0.2.16`, `10.0.2.1600000000000`, `ip=`, `10.0.2.a`, `10..2.16` |
+| 62 `ip-reservada` | bien escrita pero no sirve de IP local: 0/8 («esta red», con `0.0.0.0`), 127/8 (loopback), 224/4 (multicast), 240/4 (reservada, con `255.255.255.255`) y `10.0.2.2` (la puerta, el único vecino de la pila) | `0.0.0.0`, `255.255.255.255`, `127.0.0.1`, `224.0.0.1`, `10.0.2.2` |
+| 61 `ip-duplicada` | la de la global (`10.0.2.15`) o la de otra zona viva (de cualquier estado: la IP es de la zona mientras exista) | `10.0.2.15`; `10.0.2.16` dos veces |
+
+Las reservadas van con código propio (62) y no dentro de mal formada: están
+bien escritas, y el error es otro hecho. El kernel no conoce la máscara de
+la red: `10.0.2.0`, `10.0.2.255` o una IP fuera de `10.0.2.0/24` pasan (slirp
+no alcanza las de afuera).
+
+**Aislamiento.** Un socket de un proceso de la zona queda atado a la IP de
+su zona (`zone_local_ip`): `bind` (12), `listen` (17) y `connect` (19) la
+usan de origen, y la entrega filtra por (IP destino, puerto). Una zona no ve
+ni roba tráfico de otra ni de la global; dos zonas pueden escuchar el mismo
+puerto si tienen IP distinta (la misma IP y puerto sigue siendo -98).
+`bind`/`listen` admiten pedir la IP en los bits 16..47 del argumento (0 =
+la de mi zona); pedir otra da **-99**.
+
+**Zona sin IP = sin red.** Un proceso de una zona con manifiesto sin `ip=`
+que pide un socket recibe **-101** (`NET_E_NOIP`), aunque su manifiesto
+tenga las syscalls de red y la red esté prendida. Es distinto de **-1** (la
+syscall no está en su manifiesto: negación) y de **-100** (la red está
+apagada). Una zona **sin manifiesto** (`zone create <nombre> <páginas>` y
+`zone net`) sigue usando la IP de la global, como antes: así siguen las
+pruebas de UDP, TCP y HTTP en zonas viejas. Es una concesión de
+compatibilidad: esas zonas no tienen aislamiento de red entre sí ni con la
+global (ver «Lo que queda fuera»).
+
+**ARP.** El kernel contesta ARP por la IP de una zona solo mientras está
+`running`. Una zona `defined`, `exited`, `halted` o `cpu-stopped` no tiene
+procesos que atiendan: no contesta ARP y lo que llega a su IP se descarta.
+La respuesta ARP y todo lo que sale de un socket de la zona llevan su IP.
+
+**`zone list`** muestra la IP (`ip=10.0.2.16`, `ip=-` sin IP).
+
+### Zonas en segundo plano (ZONAS-IP)
+
+`zone boot <nombre> bg` arma el programa del manifiesto en la ranura de
+proceso libre, imprime `zone boot <nombre> running` y
+`zone boot bg <nombre> pid=<pid>`, y vuelve al prompt en el acto. La zona
+corre mientras el shell espera teclas. Se pueden tener dos zonas así a la
+vez, una por ranura de proceso (cada una con su httpd, por ejemplo); una
+tercera da `zone fail 54`, y `zone boot <nombre>` sin `bg` también, porque
+necesita las dos ranuras libres. Otra palabra en lugar de `bg` da
+`zone fail 63 modo-desconocido`. `zone boot <nombre>` sin `bg` no cambió:
+bloquea hasta el fin y termina con `zone boot end`.
+
+Cómo funciona (`sched.lap`, «zonas en segundo plano»). El shell sigue sin
+ser un proceso. Mientras espera una tecla (`kbd_getc`, desde `read_line`)
+le presta la CPU a los procesos (`bg_step`, `bg_run`: guarda su contexto en
+`shell_ctx`, como `sched_go`, y reanuda el marco del proceso). Vuelve al
+shell:
+
+- cuando llega una tecla: en el tick siguiente del PIT, si el proceso que
+  corre está en anillo 3 o en la tarea ociosa de la cuota de CPU, su marco
+  se guarda y el shell sigue (`bg_preempt`). Dentro de una syscall no se lo
+  toca: sale de ella y el tick siguiente lo saca;
+- cuando todos duermen: un proceso que en `recv` o `accept` tendría que
+  esperar sin otro listo ya no hace `hlt` dentro de la syscall; deja su
+  marco para volver a ejecutarla (como siempre) y vuelve al shell
+  (`udp_park`/`tcp_park` con `q = -1`). El shell duerme con `hlt` hasta la
+  próxima interrupción; la de red o el plazo (`udp_tick`, que ahora también
+  corre con el shell) lo despiertan;
+- cuando sale el último proceso (`exit_current`, como siempre).
+
+Así un comando del shell corre con los procesos quietos, nunca a mitad de
+una syscall. `zone halt <nombre>` retira sus procesos con IF en 0 (la IRQ de
+red toca los mismos sockets que `release_proc` cierra), libera páginas,
+tablas y cupo, y la zona queda `halted`:
+
+```
+zone bg end <nombre> estado=halted pag=0
+zone halted <nombre> pag=0
+```
+
+`zone bg end <nombre> estado=<e> pag=<n>` sale cada vez que se va el último
+proceso de una zona en segundo plano (`exited` si salió solo, `halted`,
+`cpu-stopped`). Cuando no queda ninguna, el modo termina con
+`zone bg fin mem=<libre> antes=<libre al arrancar la primera>` y, si no
+cuadran, `zone leak`. Lo que escribe una zona sale en su propia línea, y el
+prompt con lo que se estaba tecleando vuelve a salir debajo.
+
+Con zonas en segundo plano solo pasan los comandos que no arman procesos ni
+tocan el planificador o el disco entero: `help`, `echo`, `ticks`, `irqs`;
+`zone list`, `ls`, `halt`, `boot`, `cpu`, `create` y `destroy`; `fs cat`,
+`ls` y `stat`; `net stat`, `udp stat` y `tcp stat`. Los demás responden
+`shell busy: zonas en segundo plano` y no hacen nada.
+
+Los códigos de `zone halt` no cambian: inexistente 30, sin manifiesto 50,
+no corre 45 (también el segundo `halt` seguido).
+
+### Prueba de ZONAS-IP
+
+`tests/qemu_zoneip_test.sh` (en `make qemu-test`; solo ella con
+`make qemu-zoneip-test`). QEMU propio con slirp y tres `hostfwd` al 80 de
+`10.0.2.16`, `10.0.2.17` y `10.0.2.18`, y `filter-dump` para la captura.
+Una comprobación que falla deja `FAIL` y la prueba sigue (así, contra el
+código viejo, se ven todas); termina en 1 si hubo alguna.
+
+| Sección | Qué exige |
+|---|---|
+| (a) códigos sin prueba | 58 (`/zonas/r58` es un archivo), 52 (`program` es un directorio), 53 (un archivo que no es AXE), 57 (`base=` con `/zonas/<nombre>` ya creado) |
+| (b) `ip=` | los bordes de la tabla de arriba con su código (60, 61, 62); `10.0.2.16` y `10.0.2.17` aceptadas; la misma IP en otra zona 61; `zone list` con `ip=` |
+| (c) sockets (`zred`) | zona con IP: bind 0, mismo puerto -98, `10.0.2.15` y `10.0.2.17` -99, su IP explícita 1, listen 80 0 y -98, `10.0.2.16:80` -99, connect al puerto 0 -22; zona sin IP: -101 en todo; zona con IP sin las syscalls de red: -1; red apagada: -100 |
+| (d) dos httpd | `zone boot wa bg` y `zone boot wb bg`; `curl` a cada puerto: 200 con `sitio: zona-wa` y `sitio: zona-wb`; `10.0.2.18` no contesta; `/estado` en una zona 503 |
+| (e) halt | con las dos en marcha: `zone boot zr` y `zone boot zr bg` 54, `exec zred` shell busy, `zone boot wa xx` 63; `zone halt wa` (httpd en `accept`): halted, `pag=0`, wb sigue contestando y wa no; segundo halt 45; wa vuelve a arrancar y contesta; halt de wb y de wa seguidos: `zone bg fin mem=N antes=N` sin `zone leak`; después `zone boot` sin bg anda |
+| (f) captura | `tcpdump`: ARP reply del invitado por `10.0.2.16` y `10.0.2.17` y no por `10.0.2.18`; TCP del 80 desde `10.0.2.16` y `10.0.2.17`, nada de `10.0.2.18` ni de `10.0.2.15:80` |
+
 ### Lo que queda fuera
 
-- **IP por zona.** La pila tiene la IP 10.0.2.15 escrita a mano: `net_ip`
-  descarta todo destino que no sea esa, ARP contesta solo por ella, y cada
-  trama que arman `udp.lap` y `tcp.lap` pone esa IP de origen y la usa en la
-  pseudo-cabecera del checksum. Para que una zona conteste solo en su IP
-  haría falta: una tabla de IP locales (la global y una por zona) que miren
-  `net_arp` y `net_ip`; que cada socket UDP/TCP guarde la IP local a la que
-  se ató y la zona dueña, y que la entrega filtre por (IP destino, puerto) y
-  no solo por puerto; que el armado de tramas tome la IP de origen del
-  socket; y en QEMU, un `hostfwd` hacia esa IP de invitado (slirp lo
-  permite). Es tocar cada camino de envío de la pila, así que `ip=` se
-  rechaza con 48 en vez de aceptarse y no cumplirse.
+- **IP exclusiva** (exclusive-IP de Solaris: una interfaz por zona, con su
+  propia MAC y su propia pila). Hay una sola e1000 y una sola pila.
+- **Aislamiento de red en zonas sin manifiesto.** `zone create <nombre>
+  <páginas>` + `zone net` sigue compartiendo la IP de la global, por
+  compatibilidad con las pruebas de UDP, TCP y HTTP. Solo las zonas con
+  manifiesto tienen IP propia.
+- **Persistencia.** Las zonas, su IP y su estado viven en memoria; tras un
+  reinicio hay que volver a crearlas (la raíz sí queda en el disco).
+- **Más de 2 procesos.** Hay dos ranuras de proceso: dos zonas en segundo
+  plano a la vez, o una con dos procesos. Mientras hay zonas en segundo
+  plano el shell no arma otros procesos (`shell busy`).
+- **Concurrencia real del shell.** Los procesos avanzan solo mientras el
+  shell espera teclas; un comando largo del shell los deja quietos.
+- **Máscara de red, rutas, más vecinos.** Todo sale hacia la MAC de la
+  puerta; el kernel no sabe qué IP están en la red local.
 - Un solo programa por manifiesto, que se lee de la raíz global (no de la
-  raíz de la zona); hasta 2 procesos por zona, como siempre.
-- `halt` desde el shell solo ve zonas paradas (el shell espera dentro de
-  `zone boot`); detener una zona en marcha es de la syscall 32.
+  raíz de la zona).
 - El manifiesto se lee una vez en `zone create`; cambiar el archivo después
   no cambia la zona (hay que `destroy` y `create`).
-- El estado no sobrevive a un reinicio: las zonas viven en memoria; la raíz
-  sí queda en el disco.

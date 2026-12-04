@@ -8,6 +8,35 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+ZONAS-IP, una IP por zona (modelo shared-IP de Solaris) y `zone halt` desde
+el shell con la zona en marcha. `ip=A.B.C.D` en el manifiesto: cuatro
+octetos de 0 a 255 sin ceros a la izquierda, de 7 a 15 bytes. Códigos nuevos
+60 `ip-mal-formada`, 61 `ip-duplicada` (la global `10.0.2.15` u otra zona) y
+62 `ip-reservada` (0/8, 127/8, 224/4, 240/4, la puerta `10.0.2.2`), y 63
+`modo-desconocido` (`zone boot <z> <algo>`). **El 48 `ip-no-soportada` queda
+retirado**: ya no sale y no se reutiliza. `zone list` agrega `ip=`. Red: IP
+locales vivas (`net_ip_live`: la global y la de cada zona `running`), ARP
+por cada una con su IP de origen (una zona detenida no contesta), `net_ip`
+descarta lo que no va a una, UDP y TCP entregan por (IP destino, puerto) y
+lo que sale (también ICMP unreachable y RST) lleva la IP del socket en el
+origen y en la pseudo-cabecera. `bind` (12) y `listen` (17) aceptan la IP
+pedida en los bits 16..47 del argumento (0 = la de mi zona; antes esos bits
+daban -22): otra da **-99**. Una zona con manifiesto sin `ip=` no tiene red:
+**-101** en bind, listen y connect, distinto de -1 (negación) y -100 (red
+apagada). Las zonas sin manifiesto con `zone net` siguen con la IP de la
+global. `zone boot <nombre> bg` vuelve al prompt y la zona corre mientras el
+shell espera teclas (el PIT devuelve el shell al llegar una tecla; un proceso
+que duerme en recv/accept sin otro listo vuelve al shell en vez de hacer
+`hlt` en la syscall); `zone halt` la detiene desde el shell; dos zonas a la
+vez; `zone bg end` por zona y `zone bg fin mem=... antes=...` al final; con
+zonas en segundo plano el shell solo deja pasar comandos que no arman
+procesos (`shell busy`). httpd muestra el archivo `sitio` de su raíz.
+Programa nuevo `zred` (`zone red`). Prueba nueva `tests/qemu_zoneip_test.sh`
+(en `make qemu-test`), que cubre además 52, 53, 54 desde el shell, 57 y 58;
+contra `7299fbb` da 105 líneas FAIL (92 comprobaciones). `qemu_zones_test.sh`
+sigue la línea de `zone list` con `ip=` y pasa el borde de `ip` de 48 a 60.
+Detalle en `docs/zonas.md`, `docs/red.md` y `RESUMEN.md`.
+
 PIN27, pin de Copihue v0.45.26 → v0.45.27 (`f79e567`), desde `7299fbb`. El
 árbol compila sin cambios de código. Las reglas nuevas de v0.45.27 sobre el
 marco no alcanzan a este árbol:

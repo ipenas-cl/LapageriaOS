@@ -100,6 +100,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - Procesos (etapa 4, `make qemu-fork-test`, `tests/qemu_fork_test.sh`; también en `make qemu-test`): fork con copia de las páginas de usuario (syscall 29, sin COW), exec desde anillo 3 (30), wait (31) y exit con código, con zombis. `fork plant` escribe `fork`, `fwait`, `fexec` y `fhijo`; la prueba exige que el hijo vea 0 y una copia, que el padre vea el pid del hijo y su página sin cambios, el código 7 por `wait` (en `rdx`: `let (pid, code) = syscall2(31, pid, flags)`, desde PIN24; en todo error `rdx` = -1), cada error con su código (`FORK_E_*`, `EXEC_E_*`, `WAIT_E_*`), fork con el pool vacío (`fork nomem`) y con la cuota de zona llena, y el pool del PMM igual antes y después. Dos ranuras de proceso. Ver [docs/exec.md](docs/exec.md);
 - `zone`: después de soltar `malo`, `gordo` y `hola`, planta `ztest` y crea las zonas `a` (prefijo `za`, 12 páginas) y `b` (prefijo `zb`). `zone exec a ztest` imprime `zone fs ok`, `zone fs denied`, `zone fs denied create`, `zone syscall denied`, `zone syscall flood denied`, `zone quota ok`, `zone quota hold` y `zone escape denied`. El archivo queda como `zan`. Las dos líneas `zone mem` coinciden. `niega=64`, `fuga=5` y `max=12`. Además `zone create` inválidos y una zona de 1 página (`zone fail 6`) sin filtrar memoria (SG-01 parte 1). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-01 (`tests/qemu_zones_test.sh`, en `make qemu-test`): manifiesto, `zone create`/`boot`/`halt`/`list`, tope total de CPU (`cputot`), syscall 32 (`zctl`), códigos 30–59, -13 (ruta fuera de la raíz) y -42 (cuota), y `fs append`. 13 `ok` más (285 en total sobre PIN24). Ver [docs/zonas.md](docs/zonas.md);
+- ZONAS-IP (`tests/qemu_zoneip_test.sh`, en `make qemu-test`): una IP por zona, dos zonas con httpd en el 80 a la vez (curl a cada IP por `hostfwd`), -99/-101/-1/-100 distintos, bordes de `ip=` (60, 61, 62), códigos 52, 53, 54, 57 y 58, `zone boot <nombre> bg` y `zone halt` desde el shell con la zona en marcha, ARP y origen de cada zona en el pcap. Ver [docs/zonas.md](docs/zonas.md);
 - `net`: con `-nic none -netdev user,id=n0 -device e1000,netdev=n0`, el kernel pide ARP a `10.0.2.2` (`net arp ok`), manda ICMP echo a esa puerta (`net ping ok`) y descarta una trama cuyo largo IP no cabe en el buffer (`net drop ok`). Si QEMU no tiene esa red, el script falla al tiro y no espera el ping. Ver [docs/red.md](docs/red.md);
 - `trace`: los contadores de `#PF` y de `switch` coinciden con lo que imprimió `sched` (`trace counters ok`); `exec hola` con `sys-enter` y `sys-exit` deja las syscalls de «desde disco» en orden y con pid 1 (`trace syscall ok`); apagadas, otro `exec hola` no graba (`trace off ok`); `pit` llena el anillo, cuenta perdidos y el shell sigue (`trace overflow ok`). Ver [docs/trace.md](docs/trace.md).
 
@@ -293,8 +294,18 @@ ZONAS-01: un manifiesto de texto crea, arranca, detiene y lista zonas
 tope total de CPU (`cputot`). La syscall 32 (`zone_ctl`) hace boot, halt y
 consulta de estado desde la zona global (`zctl`). Ruta fuera de la raíz es
 -13 y cuota -42, no el -1 genérico. `fs append` y `fs_clone_dir` (clon de
-directorio sin copiar datos). Prueba: `tests/qemu_zones_test.sh`. Falta IP
-por zona. Detalle en `docs/zonas.md`.
+directorio sin copiar datos). Prueba: `tests/qemu_zones_test.sh`. Detalle en
+`docs/zonas.md`.
+
+ZONAS-IP: una IP por zona (modelo shared-IP de Solaris: una e1000, varias IP
+locales). `ip=A.B.C.D` en el manifiesto (60 mal formada, 61 duplicada, 62
+reservada; el 48 quedó retirado). ARP contesta por la IP de cada zona en
+marcha; UDP y TCP entregan por (IP destino, puerto) y lo que sale lleva la
+IP de la zona. Una zona sin IP no tiene red (-101), una IP ajena da -99.
+`zone boot <nombre> bg` vuelve al prompt con la zona corriendo, y
+`zone halt` la detiene desde el shell; dos zonas a la vez, cada una con su
+httpd en el 80. Prueba: `tests/qemu_zoneip_test.sh`. Detalle en
+`docs/zonas.md` y `docs/red.md`.
 
 Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en la imagen):
 
