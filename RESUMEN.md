@@ -1,3 +1,82 @@
+# WEB: servidor HTTP/1.0 mínimo en LapageriaOS
+
+Rama `web-http`, base `main` `2b0d276` (PR 71, EX-15). Pin de Copihue sin
+cambios: v0.45.9 (`d934bc4`). Sin push ni PR. No se agregaron syscalls.
+
+## Línea base (`2b0d276`, antes de tocar nada)
+
+`make all`: `kernel.bin` 558118 B, `.bss` 463156 B, fin de imagen `0x4f955a`
+(tope `0x800000`), `stage2.bin` 2518 B. `make qemu-test`: exit 0, **257
+`ok`**, ningún `FAIL` (las 4 líneas con «FAIL» son `ok` que citan el texto de
+error esperado); UEFI corrió.
+
+## Dónde vive
+
+Programa de usuario `src/user/httpd.lap`, hecho como `tcpeco`, con dos
+diferencias: es un AXE2 del compilador (`--axe2`: cadenas en datos, búferes en
+bss; un AXE1 no tiene página escribible para eso) y se compila con
+`--checked` (lee bytes de la red). `tcp plant` lo graba como `httpd` (rama
+aparte en `tcp_plant`: `tcp_plant_one` solo acepta AXE1 de hasta 4096 bytes).
+Regla en el `Makefile`, `httpd_img.lap` en `.gitignore` y en `clean`.
+
+Shell: `exec` → `sched_go` no vuelve hasta que salen los procesos, y no hay en
+el árbol forma de tener el shell vivo a la vez (el shell no es un proceso).
+Por eso httpd sale solo tras 60 s sin conexiones (el plazo máximo de la
+syscall 18). Documentado en `docs/red.md`.
+
+## `/estado`: qué muestra y por qué así
+
+Elegí un servicio del kernel sin número nuevo: la syscall 7 con el nombre
+reservado `@estado` no lee un archivo; `zone_sys_read` copia `ticks` y
+`pmm_free` (dos u64, leídos con IF en 0, mismo instante) en los datos de E/S y
+devuelve 16. La página de datos escrita al grabar es posible en AXE2, pero
+daría una foto del momento de `tcp plant`: los ticks no avanzarían. Eso sería
+inventar el valor.
+
+- `ticks`, `segundos` (= ticks/100), `hz 100`: PIT desde el arranque, en vivo.
+- `mem_libre_paginas` / `mem_libre_kib`: `pmm_free` en vivo (marcos de 4 KiB
+  del pool del PMM), ya sin las páginas de httpd.
+- `zona_ticks_cobrados`: syscall 28. **No es CPU usada**: con un proceso solo,
+  la espera en `accept`/`recv` es un `hlt` dentro de la syscall en estado 2 y
+  se cobra igual (la prueba vio 202 en 2 s esperando). En `exec` es la zona
+  global, acumulada desde el arranque y de todos sus procesos. Primero lo
+  llamé `cpu_zona_ticks`; lo renombré al ver ese número.
+- `peticiones`: respuestas de este httpd, contando la actual.
+
+Restricción: solo la zona global. En una zona `@estado` da -1 (negación de
+ruta, cuenta en `niega`) y httpd contesta 503. La syscall 6 rechaza ese
+nombre (-12 / -1). Un archivo `@estado` hecho desde el shell queda ilegible
+por la 7.
+
+## Prueba
+
+`tests/qemu_http_test.sh` (`make qemu-http-test`, agregado a `make
+qemu-test`): GET/HEAD, 404, 501, cuatro 400, consulta, conexión muda, dos
+lecturas de `/estado` (ticks +202 en 2 s; memoria libre igual; cuadra con la
+del arranque: 31456 = 31420 + 10 de httpd + 26 de fs/plant/net, el 26 igual en
+dos corridas), 20 peticiones seguidas, salida a los 60 s con
+`peticiones=32` = lo que contó el host, `tcp stat used 0`, y la corrida en una
+zona con red (`/` 200, `/estado` 503, `niega` > 0, `pag=0`). ~2 min 15 s.
+
+## Números
+
+`kernel.bin` 558118 → 607284 B (+49166: `httpd_fill`, 1936 escrituras para
+8997 B de AXE2); `.bss` 463156 sin cambios; fin de imagen `0x505568` (tope
+`0x800000`); `stage2.bin` 2518 sin cambios. `make qemu-test`: exit 0, **264
+`ok`** (257 + 7 de la prueba nueva), ningún `FAIL` ni `SKIP`; el resto de las
+pruebas da lo mismo que en la base (también `qemu_tcp_test.sh`, con el
+`tcp plant` que ahora escribe un archivo más).
+
+## Avisos
+
+- `nasm` dice `implicit DEFAULT ABS is deprecated` al armar httpd; sale igual
+  con `cal` y `pag2` (es del compilador con `--axe2`), no es nuevo.
+- El cambio de kernel es solo `zone.lap` (dos funciones y dos `if`) y la rama
+  de `tcp_plant`. Si la etapa 4 toca `zone_sys_read`, ese es el punto de
+  conflicto.
+
+---
+
 # Etapa 4: pin de Copihue v0.45.19, y fork / espacios de direcciones / exec / wait
 
 Rama `etapa4-fork-exec`, base `main` `2b0d276` (PR 71, EX-15, Copihue

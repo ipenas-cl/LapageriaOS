@@ -60,7 +60,7 @@ La máscara de una zona nueva deja pasar solo estas:
 | 1 | escribe un carácter |
 | 5 | `exit` |
 | 6 | escribe un archivo en la raíz de la zona. El nombre está en `0x401800` y los datos en `0x401C00`. `rdi` es el largo |
-| 7 | lee con el mismo convenio |
+| 7 | lee con el mismo convenio. El nombre `@estado` no es un archivo: en una zona da -1 (ver `docs/red.md`, «Servidor HTTP») |
 | 8 | pide una página. Si pasa el tope, devuelve -1 y no toma el marco |
 
 Además, solo la zona 0 tiene la **27** `zone_destroy` (ver abajo).

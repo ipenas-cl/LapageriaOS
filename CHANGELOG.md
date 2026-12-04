@@ -8,6 +8,27 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+WEB, servidor HTTP/1.0 de anillo 3. `src/user/httpd.lap` es un AXE2 del
+compilador (`--flat 0x400000 --axe2 --checked`) sobre las syscalls TCP 17, 18,
+20, 21 y 22; `tcp plant` lo escribe como `httpd` y `exec httpd` lo corre.
+Escucha en el 80, una conexión a la vez, lee hasta la línea en blanco (2048
+bytes, 5 s), contesta y cierra: `/` (HTML), `/estado` (texto), 404, 501 con
+`Allow`, 400; `HEAD` sin cuerpo. Sale solo tras 60 s sin conexiones (`httpd
+fin peticiones=N`), porque `exec` no devuelve el shell mientras corre.
+`/estado` muestra `ticks` y `pmm_free` **en vivo**: no se agregan syscalls (la
+etapa 4 usa del 29 en adelante); la syscall 7 con el nombre reservado
+`@estado` no lee un archivo, el kernel copia los dos u64 en los datos de E/S
+(`zone_sys_read`, `zone.lap`). Solo la zona global; en una zona da -1 y cuenta
+en `niega`. La 6 con ese nombre da -12 (-1 en una zona). Además
+`zona_ticks_cobrados` (syscall 28: ticks cobrados a la zona, que con un
+proceso solo incluyen los que espera en `hlt` dentro de `accept`/`recv`; no es
+CPU usada) y `peticiones`. Ver `docs/red.md`, «Servidor HTTP». Prueba nueva
+`tests/qemu_http_test.sh` (`make qemu-http-test`, y parte de `make
+qemu-test`). `kernel.bin` 558118 → 607284 bytes (`httpd_fill`, 1936
+escrituras); `.bss` 463156 sin cambios; fin de imagen 0x4f955a → 0x505568
+(tope 0x800000); `stage2.bin` 2518 sin cambios. `make qemu-test` da 264 `ok`
+(257 antes).
+
 Etapa 4, procesos: fork con copia (syscall 29, sin COW), exec desde anillo 3
 (30), wait (31) y exit con código (5 guarda `rdi & 255`; muerto por excepción,
 `256 + vector`), con zombis y huérfanos (`fork.lap`, `sched.lap`). Cada

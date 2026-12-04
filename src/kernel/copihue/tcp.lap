@@ -2532,6 +2532,11 @@ fn tcp_plant() -> i64 {
     if (tcp_plant_one("tcpmulti", tcpmulti_fill(exec_buf)) != 0) { return 0; }
     if (tcp_plant_one("tcphog", tcphog_fill(exec_buf)) != 0) { return 0; }
     if (tcp_plant_one("tcpsnd", tcpsnd_fill(exec_buf)) != 0) { return 0; }
+    // httpd (WEB) es un AXE2 del compilador: hasta 32 + 65536 bytes.
+    let n = httpd_fill(exec_buf);
+    if (n < 33 || n > 65568) { exec_fail(9); return 0; }
+    let r = fs_write("httpd", exec_buf, n);
+    if (r != 0) { exec_fail(r); return 0; }
     puts("tcp plant ok\n");
     return 0;
 }

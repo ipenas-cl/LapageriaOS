@@ -16,6 +16,7 @@
 #   qemu-stab-test  6 corridas de las dos baterías de ataques, de la retransmisión rápida y de la pérdida en ráfaga,
 #              con -icount shift=7 y sin icount.
 #   qemu-tcp-test  Solo la prueba de TCP (tests/qemu_tcp_test.sh).
+#   qemu-http-test  Solo el servidor HTTP/1.0 de anillo 3 (tests/qemu_http_test.sh).
 #   qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh).
 #   qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh).
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
@@ -190,6 +191,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/tcpmulti_img.lap \
                      $(KERNEL_SRC)/copihue/tcphog_img.lap \
                      $(KERNEL_SRC)/copihue/tcpsnd_img.lap \
+                     $(KERNEL_SRC)/copihue/httpd_img.lap \
                      $(KERNEL_SRC)/copihue/traza_img.lap \
                      $(KERNEL_SRC)/copihue/udp.lap \
                      $(KERNEL_SRC)/copihue/tcp.lap \
@@ -199,7 +201,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-trace-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -524,6 +526,18 @@ $(TCPSND_IMG): src/user/tcpsnd.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TCPSND_BIN) src/user/tcpsnd.lap
 	scripts/mkaxe.sh $(TCPSND_BIN) $(TCPSND_AXE) $@ tcpsnd_fill
 
+# Servidor HTTP/1.0 de anillo 3 (WEB): un AXE2 del compilador, con --checked
+# (lee peticiones de la red). `tcp plant` lo escribe como httpd; `exec httpd`.
+# Ver docs/red.md, «Servidor HTTP».
+HTTPD_AXE = $(BUILD_DIR)/httpd.axe
+HTTPD_SIZES = $(BUILD_DIR)/httpd.sizes
+HTTPD_IMG = $(KERNEL_SRC)/copihue/httpd_img.lap
+
+$(HTTPD_IMG): src/user/httpd.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --checked --sizes -o $(HTTPD_AXE) src/user/httpd.lap > $(HTTPD_SIZES)
+	scripts/chksizes.sh $(HTTPD_SIZES) entry=0x400000
+	scripts/mkaxe.sh -a $(HTTPD_AXE) $@ httpd_fill
+
 # Programa de trazas de anillo 3 (OB-01). `trace plant` lo escribe como
 # traza y `traza ...` lo corre. Ver docs/trace.md.
 TRAZA_BIN = $(BUILD_DIR)/traza.bin
@@ -635,6 +649,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_axe2_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_atk1_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_tcp_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_http_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fast_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_burst_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_trace_test.sh $(OS_IMAGE)
@@ -734,6 +749,10 @@ qemu-big-test: $(OS_IMAGE)
 qemu-tcp-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_tcp_test.sh $(OS_IMAGE)
 
+# Solo el servidor HTTP/1.0 de anillo 3 (WEB). Disco de datos propio.
+qemu-http-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_http_test.sh $(OS_IMAGE)
+
 # EX-04: retransmisión rápida con pérdida real. Usa copias nuevas de imagen y
 # disco; QEMU_EXTRA="-icount shift=7" suma opciones a QEMU.
 qemu-fast-test: $(OS_IMAGE)
@@ -784,7 +803,7 @@ debug: $(OS_IMAGE) $(DATA_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap
+	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap
 
 help:
 	@echo "LapageriaOS $(VERSION) — kernel y arranque en Copihue $(COPIHUE_COMMIT)"
@@ -809,6 +828,7 @@ help:
 	@echo "  make qemu-shell-test  Solo el arranque, las demos (con guarda) y el shell (tests/qemu_shell_test.sh)."
 	@echo "  make qemu-stab-test  6 corridas de las baterías AXE2 y AXE1, de la retransmisión rápida y de la pérdida en ráfaga, con y sin -icount shift=7."
 	@echo "  make qemu-tcp-test  Solo la prueba de TCP (tests/qemu_tcp_test.sh)."
+	@echo "  make qemu-http-test  Solo el servidor HTTP/1.0 de anillo 3 (tests/qemu_http_test.sh)."
 	@echo "  make qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh)."
 	@echo "  make qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh)."
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."

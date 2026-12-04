@@ -1,0 +1,392 @@
+// Servidor HTTP/1.0 mínimo de anillo 3 (WEB). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --checked --sizes -o httpd.axe httpd.lap
+//
+// y `tcp plant` lo escribe en la raíz como httpd; `exec httpd` lo corre. Es un
+// AXE2: el texto (con las cadenas) es de solo lectura y los búferes son bss.
+// --checked: un índice fuera de un arreglo global es un ud2 (#UD) y el kernel
+// mata solo a este proceso, en vez de escribir fuera del búfer.
+//
+// Escucha en el 80 (syscall 17) y atiende una conexión a la vez: lee la
+// petición hasta la línea en blanco (2048 bytes como máximo, 5 s de plazo),
+// contesta y cierra él (HTTP/1.0: una petición por conexión, sin keep-alive).
+//
+//   GET o HEAD /         200, una página HTML
+//   GET o HEAD /estado   200, texto: ticks del PIT y memoria libre en vivo
+//                        (ver estado() y docs/red.md, «Servidor HTTP»)
+//   otra ruta            404
+//   otro método          501
+//   petición mal formada o más larga que el búfer   400
+//
+// La consulta (`?...`) no cuenta para la ruta. Si el par cierra o el plazo
+// vence antes de la línea en blanco, cierra sin contestar. Por cada respuesta
+// imprime `httpd <código> <método> <ruta>` (la ruta, a lo más 48 caracteres
+// imprimibles). Si pasan 60 s sin conexiones (el plazo máximo de accept),
+// cierra el escuchador, imprime `httpd fin peticiones=N` y sale: mientras
+// corre, `exec` no devuelve el shell.
+
+const PORT = 80;
+// Plazos en ticks del PIT (100 Hz).
+const IDLE = 6000;
+const RTMO = 500;
+const RMAX = 2048;
+const HMAX = 512;
+const BMAX = 1024;
+const NMAX = 24;
+// Página de E/S de un AXE2: nombre de la syscall 7 en +0x800, datos en +0xC00.
+const IO_NAME = 0x410800;
+const IO_DATA = 0x410C00;
+
+let req: [u8; RMAX];
+let hdr: [u8; HMAX];
+let body: [u8; BMAX];
+let nb: [u8; NMAX];
+let hlen: i64;
+let blen: i64;
+// Respuestas enviadas desde que arrancó.
+let served: i64;
+// Petición: método (1 GET, 2 HEAD, 0 otro), ruta [p0, p1), fin de la primera línea.
+let meth: i64;
+let p0: i64;
+let p1: i64;
+let m1: i64;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+// Escribe v en decimal en nb, al revés; devuelve cuántas cifras.
+fn fmt(v: i64) -> i64 {
+    let x: i64 = v;
+    let neg: i64 = 0;
+    if (x < 0) {
+        neg = 1;
+        x = 0 - x;
+    }
+    let n: i64 = 0;
+    nb[n] = (48 + x % 10) as u8;
+    n = n + 1;
+    x = x / 10;
+    while (x > 0) {
+        nb[n] = (48 + x % 10) as u8;
+        n = n + 1;
+        x = x / 10;
+    }
+    if (neg == 1) {
+        nb[n] = 45;
+        n = n + 1;
+    }
+    return n;
+}
+
+fn say_num(v: i64) {
+    let n: i64 = fmt(v);
+    while (n > 0) {
+        n = n - 1;
+        emit(nb[n] & 255);
+    }
+}
+
+fn h_s(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0 && hlen < HMAX) {
+        hdr[hlen] = s[i];
+        hlen = hlen + 1;
+        i = i + 1;
+    }
+}
+
+fn h_num(v: i64) {
+    let n: i64 = fmt(v);
+    while (n > 0 && hlen < HMAX) {
+        n = n - 1;
+        hdr[hlen] = nb[n];
+        hlen = hlen + 1;
+    }
+}
+
+fn b_s(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0 && blen < BMAX) {
+        body[blen] = s[i];
+        blen = blen + 1;
+        i = i + 1;
+    }
+}
+
+fn b_num(v: i64) {
+    let n: i64 = fmt(v);
+    while (n > 0 && blen < BMAX) {
+        n = n - 1;
+        body[blen] = nb[n];
+        blen = blen + 1;
+    }
+}
+
+// Línea `clave valor\n` del cuerpo de /estado.
+fn b_kv(k: *u8, v: i64) {
+    b_s(k);
+    b_s(" ");
+    b_num(v);
+    b_s("\n");
+}
+
+// 1 si req[a..b) es exactamente la cadena s.
+fn req_is(a: i64, b: i64, s: *u8) -> i64 {
+    let i: i64 = 0;
+    while (a + i < b) {
+        let c: i64 = s[i] & 255;
+        if (c == 0 || (req[a + i] & 255) != c) { return 0; }
+        i = i + 1;
+    }
+    if ((s[i] & 255) != 0) { return 0; }
+    return 1;
+}
+
+// Envía todo [p, p + n) por el fd c; 0 o el error de la syscall 20.
+fn send_all(c: i64, p: i64, n: i64) -> i64 {
+    let off: i64 = 0;
+    while (off < n) {
+        let k: i64 = n - off;
+        if (k > 4096) { k = 4096; }
+        let s: i64 = syscall(20, c, p + off, k, RTMO);
+        if (s <= 0) {
+            if (s == 0) { return 0 - 1; }
+            return s;
+        }
+        off = off + s;
+    }
+    return 0;
+}
+
+// Lee la petición hasta la línea en blanco (\r\n\r\n o \n\n). Devuelve los
+// bytes leídos; -1000 si no cabe en el búfer; -1001 si el par cerró antes; o
+// el error de la syscall 21 (-110 si venció el plazo).
+fn read_req(c: i64) -> i64 {
+    let n: i64 = 0;
+    while (n < RMAX) {
+        let r: i64 = syscall(21, c, (req as i64) + n, RMAX - n, RTMO);
+        if (r < 0) { return r; }
+        if (r == 0) { return 0 - 1001; }
+        let i: i64 = n;
+        n = n + r;
+        // Basta mirar desde 3 bytes antes de lo nuevo.
+        if (i >= 3) { i = i - 3; } else { i = 0; }
+        while (i < n) {
+            if ((req[i] & 255) == 10) {
+                if (i >= 1 && (req[i - 1] & 255) == 10) { return n; }
+                if (i >= 2 && (req[i - 1] & 255) == 13 && (req[i - 2] & 255) == 10) { return n; }
+            }
+            i = i + 1;
+        }
+    }
+    return 0 - 1000;
+}
+
+// Primera línea: MÉTODO SP RUTA SP HTTP/1.x. Deja meth, p0, p1 y m1.
+// Devuelve 0 si la línea está bien formada, o 400.
+fn parse(n: i64) -> i64 {
+    let e: i64 = 0;
+    while (e < n && (req[e] & 255) != 10) { e = e + 1; }
+    if (e >= n) { return 400; }
+    let le: i64 = e;
+    if (le > 0 && (req[le - 1] & 255) == 13) { le = le - 1; }
+    let s1: i64 = 0;
+    while (s1 < le && (req[s1] & 255) != 32) { s1 = s1 + 1; }
+    if (s1 == 0 || s1 >= le) { return 400; }
+    m1 = s1;
+    meth = 0;
+    if (req_is(0, s1, "GET") == 1) { meth = 1; }
+    if (req_is(0, s1, "HEAD") == 1) { meth = 2; }
+    let s2: i64 = s1 + 1;
+    while (s2 < le && (req[s2] & 255) != 32) { s2 = s2 + 1; }
+    if (s2 == s1 + 1 || s2 >= le) { return 400; }
+    p0 = s1 + 1;
+    p1 = s2;
+    if ((req[p0] & 255) != 47) { return 400; }
+    if (req_is(s2 + 1, le, "HTTP/1.0") == 0 && req_is(s2 + 1, le, "HTTP/1.1") == 0) { return 400; }
+    // La consulta no es parte de la ruta.
+    let q: i64 = p0;
+    while (q < p1 && (req[q] & 255) != 63) { q = q + 1; }
+    p1 = q;
+    return 0;
+}
+
+fn page_index() {
+    b_s("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>LapageriaOS</title></head>\n");
+    b_s("<body><h1>LapageriaOS</h1>\n");
+    b_s("<p>Servidor HTTP/1.0 de anillo 3 (httpd) sobre la pila TCP del kernel.</p>\n");
+    b_s("<p><a href=\"/estado\">/estado</a>: ticks del PIT y memoria libre.</p>\n");
+    b_s("</body></html>\n");
+}
+
+// /estado. La syscall 7 con el nombre `@estado` no lee un archivo: el kernel
+// copia en los datos de E/S `ticks` (PIT, 100 Hz, desde que arrancó) y
+// `pmm_free` (marcos de 4 KiB libres en el PMM), los dos leídos en el momento
+// de esta petición (zone_sys_read, zone.lap). La 28 da los ticks cobrados a la
+// zona de httpd (la global con `exec`): ticks del PIT que encontraron a un
+// proceso de la zona como el actual en estado 2. No es CPU usada: un proceso
+// solo que espera en accept o recv hace `hlt` dentro de la syscall sin dejar
+// el estado 2, y esos ticks también se cobran. Devuelve el código de respuesta.
+fn estado() -> i64 {
+    let nm: *u8 = IO_NAME as *u8;
+    let i: i64 = 0;
+    while (i < 16) {
+        nm[i] = 0;
+        i = i + 1;
+    }
+    let w: *u8 = "@estado";
+    i = 0;
+    while ((w[i] & 255) != 0) {
+        nm[i] = w[i];
+        i = i + 1;
+    }
+    let r: i64 = syscall(7, 64);
+    if (r != 16) {
+        b_s("estado no disponible: syscall 7 = ");
+        b_num(r);
+        b_s("\n");
+        return 503;
+    }
+    let d: *i64 = IO_DATA as *i64;
+    let t: i64 = d[0];
+    let f: i64 = d[1];
+    b_kv("ticks", t);
+    b_kv("hz", 100);
+    b_kv("segundos", t / 100);
+    b_kv("mem_libre_paginas", f);
+    b_kv("mem_libre_kib", f * 4);
+    let z: i64 = syscall(28);
+    if (z >= 0) { b_kv("zona_ticks_cobrados", z); }
+    b_kv("peticiones", served + 1);
+    return 200;
+}
+
+fn reason(code: i64) -> *u8 {
+    if (code == 200) { return "OK"; }
+    if (code == 400) { return "Bad Request"; }
+    if (code == 404) { return "Not Found"; }
+    if (code == 501) { return "Not Implemented"; }
+    return "Service Unavailable";
+}
+
+fn say_req(code: i64) {
+    say("httpd ");
+    say_num(code);
+    say(" ");
+    let i: i64 = 0;
+    if (code != 400) {
+        while (i < m1 && i < 16) {
+            let c: i64 = req[i] & 255;
+            if (c < 33 || c > 126) { c = 63; }
+            emit(c);
+            i = i + 1;
+        }
+        say(" ");
+        i = p0;
+        while (i < p1 && i < p0 + 48) {
+            let c: i64 = req[i] & 255;
+            if (c < 33 || c > 126) { c = 63; }
+            emit(c);
+            i = i + 1;
+        }
+    } else {
+        say("-");
+    }
+    say("\n");
+}
+
+fn serve(c: i64) {
+    meth = 0;
+    m1 = 0;
+    p0 = 0;
+    p1 = 0;
+    let n: i64 = read_req(c);
+    if (n < 0 && n != 0 - 1000) { return; }
+    blen = 0;
+    hlen = 0;
+    let code: i64 = 400;
+    let html: i64 = 0;
+    if (n >= 0) { code = parse(n); }
+    if (code == 0) {
+        if (meth == 0) {
+            code = 501;
+        } else if (req_is(p0, p1, "/") == 1) {
+            page_index();
+            html = 1;
+            code = 200;
+        } else if (req_is(p0, p1, "/estado") == 1) {
+            code = estado();
+        } else {
+            code = 404;
+        }
+    }
+    if (code != 200) {
+        b_num(code);
+        b_s(" ");
+        b_s(reason(code));
+        b_s("\n");
+    }
+    h_s("HTTP/1.0 ");
+    h_num(code);
+    h_s(" ");
+    h_s(reason(code));
+    h_s("\r\nServer: LapageriaOS httpd\r\nContent-Type: ");
+    if (html == 1) { h_s("text/html; charset=utf-8"); } else { h_s("text/plain; charset=utf-8"); }
+    h_s("\r\nContent-Length: ");
+    h_num(blen);
+    if (code == 501) { h_s("\r\nAllow: GET, HEAD"); }
+    h_s("\r\nConnection: close\r\n\r\n");
+    let e: i64 = send_all(c, hdr as i64, hlen);
+    if (e == 0 && meth != 2) { e = send_all(c, body as i64, blen); }
+    served = served + 1;
+    say_req(code);
+}
+
+fn httpd_main() {
+    let fd: i64 = syscall(17, PORT);
+    if (fd < 0) {
+        say("httpd listen fail ");
+        say_num(fd);
+        say("\n");
+        return;
+    }
+    say("httpd listen ");
+    say_num(PORT);
+    say("\n");
+    let go: i64 = 1;
+    while (go == 1) {
+        let c: i64 = syscall(18, fd, IDLE);
+        if (c < 0) {
+            if (c != 0 - 110) {
+                say("httpd accept fail ");
+                say_num(c);
+                say("\n");
+            }
+            go = 0;
+        } else {
+            serve(c);
+            syscall(22, c);
+        }
+    }
+    syscall(22, fd);
+    say("httpd fin peticiones=");
+    say_num(served);
+    say("\n");
+}
+
+naked fn _start() {
+    httpd_main();
+    rax = 5;
+    syscall();
+    hlt();
+}

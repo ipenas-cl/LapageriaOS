@@ -308,7 +308,8 @@ y dos `align(4096) let`: `tab` (con valor) en `0x401000` y `zbuf` (bss) en
 las lee por nombre y por dirección. Imprime `cal ok` y devuelve 9 páginas.
 
 `src/user/chk.lap` (EX-15; `exec axe2plant` lo escribe como `chk`; `exec chk`)
-es el único programa del árbol compilado con `--checked` (`--flat 0x400000
+es el programa de prueba de `--checked` (también se compila así `httpd`, que
+lee peticiones de la red; ver `docs/red.md`) (`--flat 0x400000
 --axe2 --checked`). Con Copihue v0.45.9 el trap de límites de un `--flat` es un
 `ud2`: `chk` imprime `chk go`, escribe en un arreglo local de 4 con el índice 7
 (de un global) y muere con `exception: vector 6 #UD invalid opcode rip=...` y
