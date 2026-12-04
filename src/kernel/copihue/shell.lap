@@ -80,6 +80,8 @@ fn cmd_help() -> i64 {
     puts("  version         kernel and compiler version\n");
     puts("  ticks           PIT tick count\n");
     puts("  irqs            keyboard IRQ count\n");
+    puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
+    puts("  ps              tabla de procesos y cambios de contexto\n");
     puts("  cr3             CR3 and the bootloader page table\n");
     puts("  pf              read unmapped 0x200000\n");
     puts("  nx              bit NX, W^X y #PF de fetch\n");
@@ -394,6 +396,8 @@ fn cmd_fs() -> i64 {
 // `shell busy: zonas en segundo plano`.
 fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
+    // SCHED: `spin` (el shell gasta ticks con los procesos corriendo) y `ps`.
+    if (cmd_is("spin") || cmd_is("ps")) { return 1; }
     if (cmd_is("zone")) {
         if (fs_scan(4, fs_sub) < 0) { return 0; }
         if (fs_is("list") || fs_is("ls") || fs_is("halt") || fs_is("boot")) { return 1; }
@@ -451,6 +455,13 @@ fn run_command() -> i64 {
         putc('\n');
         return 0;
     }
+    // SCHED (sched.lap): `spin <ticks>` y `ps`.
+    if (cmd_is("spin")) {
+        parse_pos = 4;
+        cmd_spin(parse_int());
+        return 0;
+    }
+    if (cmd_is("ps")) { cmd_ps(); return 0; }
     if (cmd_is("cr3")) {
         let cr3 = read_cr3();
         puts("cr3=");

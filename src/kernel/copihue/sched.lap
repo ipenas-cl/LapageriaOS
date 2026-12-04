@@ -12,6 +12,9 @@
 
 extern __syscall_rsp;
 
+// Ranuras de proceso (SCHED). Cada tabla por ranura es [i64; NPROC].
+const NPROC = 2;
+
 let volatile sched_on: i64 = 0;
 let volatile cur_i: i64 = 0;
 let volatile saved_cs: i64 = 0;
@@ -181,13 +184,16 @@ fn switch_to(n: i64) -> i64 {
     let from = proc_pid[cur_i];
     let to = proc_pid[n];
     let fz = proc_zone[cur_i];
-    proc_state[cur_i] = 1;
+    // Solo el que corría pasa a listo: uno que se duerme (4, 6) lo marca
+    // quien lo duerme, y uno que espera en la tarea ociosa no se despierta.
+    if (proc_state[cur_i] == 2) { proc_state[cur_i] = 1; }
     proc_state[n] = 2;
     cur_i = n;
     tss.rsp0 = proc_rsp0[n];
     set_syscall_stack(proc_sys[n]);
     write_cr3(proc_pml4[n]);
     saved_ksp = proc_ksp[n];
+    q_used = 0;
     // switch: el proceso es el que deja la CPU; argumentos, origen y destino.
     if (tr_en[2] != 0) { trace_hit_z(2, from, fz, from, to); }
     zone_note_switch(from, fz, proc_zone[n]);
@@ -259,6 +265,7 @@ fn zcpu_window_start() -> i64 {
 // y renueva la ventana cada 20 ticks.
 fn zcpu_tick() -> i64 {
     if (proc_state[cur_i] == 2) {
+        proc_ticks[cur_i] = proc_ticks[cur_i] + 1;
         let z = proc_zone[cur_i];
         if (z >= 0 && z < 8) {
             zcpu_use[z] = zcpu_use[z] + 1;
@@ -480,6 +487,15 @@ fn exit_current(code: i64) -> i64 {
     proc_xcode[me] = code;
     if (par >= 0 && proc_state[par] == 6) { proc_state[par] = 1; }
     let n = other_alive(me);
+    // SCHED: con zonas en segundo plano el shell está en la ronda: sigue el
+    // próximo proceso listo, y si no hay, el shell (un dormido no se despierta
+    // para nada; su recv lo despierta el plazo o la red).
+    let bg = 0;
+    if (bg_on != 0 && shell_ksp != 0) {
+        bg = 1;
+        n = bg_next(me);
+        if (n == BG_SHELL) { n = 0 - 1; }
+    }
     if (n >= 0 && proc_ksp[n] != 0) {
         // Salir con el otro vivo también cambia la zona activa; no hay
         // `switch` (la sonda 2 es de switch_to), solo zone-switch.
@@ -490,10 +506,18 @@ fn exit_current(code: i64) -> i64 {
         set_syscall_stack(proc_sys[n]);
         write_cr3(proc_pml4[n]);
         saved_ksp = proc_ksp[n];
+        q_used = 0;
         release_proc(me);
         if (par >= 0) { proc_state[me] = 5; }
         exit_log(me);
         resume_frame();
+    } else if (bg != 0) {
+        // Al shell. Los zombis se quedan: su padre puede estar dormido.
+        write_cr3(0x1000);
+        release_proc(me);
+        if (par >= 0) { proc_state[me] = 5; }
+        exit_log(me);
+        bg_shell();
     } else {
         write_cr3(0x1000);
         release_proc(me);
@@ -988,19 +1012,57 @@ fn sched_go() -> i64 {
     return 0;
 }
 
-// ---- zonas en segundo plano (ZONAS-IP, docs/zonas.md) ----
-// `zone boot <nombre> bg` arma el proceso y vuelve al prompt. El shell no es
-// un proceso: mientras espera una tecla (kbd_getc, read_line) le presta la CPU
-// a los procesos (bg_step). Cuando llega una tecla, el PIT saca al proceso que
-// corre en anillo 3 (o de la tarea ociosa) y vuelve al shell (bg_preempt); un
-// proceso que tiene que dormir en recv/accept sin otro listo se duerme y
-// vuelve al shell (udp_park/tcp_park con q = -1) en vez de esperar con hlt
-// dentro de la syscall. Así el shell atiende sus comandos con los procesos
-// quietos: `zone halt` los retira sin carreras. Con bg_on en 0 (lo de siempre:
-// `zone boot` sin bg, exec, zone exec...) nada de esto corre.
+// ---- zonas en segundo plano (ZONAS-IP; SCHED: apropiativo, docs/zonas.md) ----
+// `zone boot <nombre> bg` arma el proceso y vuelve al prompt. Con bg_on el PIT
+// reparte la CPU entre el shell y los procesos por ronda (round-robin), con un
+// quantum fijo de SCHED_Q ticks (bg_tick, desde irq_timer). La ronda es
+// [ranura 0, 1, ..., NPROC-1, shell]. El shell no es un proceso: es código de
+// anillo 0 y su marco de interrupción (15 GPR y el marco de la CPU, con su
+// rsp y su rflags) queda en su propia pila, que nadie más usa mientras otro
+// corre; shell_ksp lo apunta. Un proceso guarda lo mismo en su pila de
+// TSS.rsp0 (proc_ksp), y al entrar se cargan su CR3, TSS.rsp0 y su pila de
+// syscall.
+//
+// Dónde se cambia de contexto:
+//  - un proceso, solo en anillo 3 (las syscalls corren con IF = 0: SFMASK
+//    0x200; las que esperan, recv/accept/wait, dejan un marco para volver a
+//    ejecutar la syscall y ceden la CPU, nunca a mitad de ella);
+//  - el shell, solo dentro de una ventana (shell_pre = 1): la espera de una
+//    tecla (bg_wait, desde kbd_getc) y el comando de diagnóstico `spin`. Fuera
+//    de esas ventanas el shell puede estar en el fs, el disco, la consola, el
+//    PMM, la red o las tablas de procesos, que no son reentrantes: ahí no se
+//    lo interrumpe y los procesos esperan. Es un candado grande del kernel
+//    que tiene el shell salvo en sus ventanas; como dentro de una ventana el
+//    shell no tiene nada a medias, un proceso puede hacer cualquier syscall
+//    (imprimir, leer el fs, la red) sin pisarlo.
+// Con bg_on en 0 (lo de siempre: `zone boot` sin bg, exec, zone exec...) nada
+// de esto corre y el PIT hace lo de antes (timer_should_switch).
 let volatile bg_on: i64 = 0;
 // Memoria libre al arrancar la primera zona en segundo plano.
 let bg_before: i64 = 0;
+// Ticks del PIT que dura una vuelta de un proceso o del shell que trabaja
+// (`spin`). El shell que espera una tecla cede en el primer tick, y una tecla
+// que llega le devuelve la CPU en el tick siguiente.
+const SCHED_Q = 2;
+// La ronda devuelve el shell con este valor (las ranuras son 0..NPROC-1).
+const BG_SHELL = -2;
+// Marco del shell guardado por el PIT (0 si el shell corre).
+let volatile shell_ksp: i64 = 0;
+let volatile shell_cr3: i64 = 0;
+// 1 mientras el shell está en una ventana donde se lo puede sacar.
+let volatile shell_pre: i64 = 0;
+// 1 si, además, solo espera una tecla: cede la CPU sin esperar el quantum.
+let volatile shell_idle: i64 = 0;
+// Ticks de la vuelta en curso (del proceso o del shell).
+let volatile q_used: i64 = 0;
+// Cambios shell <-> proceso hechos por el PIT o por una syscall que cede.
+let volatile nswitch_shell: i64 = 0;
+// Ticks con bg_on en que corría el shell y en que corría un proceso.
+let volatile bg_tk_shell: i64 = 0;
+let volatile bg_tk_proc: i64 = 0;
+// Ticks que el PIT le encontró a cada proceso corriendo (en anillo 3 o en
+// una syscall). `ps` los muestra.
+let proc_ticks: [i64; NPROC];
 
 // Lo que escribe una zona en segundo plano empieza en una línea propia, no
 // pegado al prompt o a lo que se está tecleando (kbd_getc lo vuelve a
@@ -1013,7 +1075,7 @@ fn bg_nl() -> i64 {
 // 1 si queda algún proceso vivo (listo, corriendo, dormido o esperando hijo).
 fn bg_alive() -> i64 {
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         let st = proc_state[i];
         if (st == 1 || st == 2 || st == 4 || st == 6) { return 1; }
         i = i + 1;
@@ -1021,73 +1083,163 @@ fn bg_alive() -> i64 {
     return 0;
 }
 
-// Proceso listo con marco, empezando por el que sigue al último que corrió.
-fn bg_pick() -> i64 {
+// Un proceso que puede tomar la CPU: listo o corriendo, con marco, y con la
+// cuota por ventana de su zona sin agotar.
+fn bg_eligible(i: i64) -> i64 {
+    if (proc_state[i] != 1 && proc_state[i] != 2) { return 0; }
+    if (proc_ksp[i] == 0) { return 0; }
+    if (zcpu_throttled(proc_zone[i]) != 0) { return 0; }
+    return 1;
+}
+
+// Desde el shell: el primer proceso elegible después del último que corrió
+// (cur_i), dando la vuelta; cur_i es el último que se mira. -1 si no hay.
+fn bg_pick_from(c: i64) -> i64 {
     let k = 1;
-    while (k <= 2) {
-        let i = (cur_i + k) & 1;
-        if (proc_state[i] == 1 && proc_ksp[i] != 0) { return i; }
+    while (k <= NPROC) {
+        let i = (c + k) % NPROC;
+        if (bg_eligible(i) != 0) { return i; }
         k = k + 1;
     }
     return 0 - 1;
 }
 
-// Vuelve al shell (bg_run, after_bg). El marco del proceso ya quedó guardado
-// en proc_ksp. No vuelve.
-fn bg_shell() -> i64 {
-    sched_on = 0;
-    write_cr3(0x1000);
-    resume_shell();
+// El shell quiere la CPU: trabaja en su ventana (`spin`) o le llegó la tecla
+// que esperaba.
+fn bg_shell_wants() -> i64 {
+    if (shell_idle == 0) { return 1; }
+    if (kbd_head != kbd_tail) { return 1; }
     return 0;
 }
 
-// Corre al proceso n hasta que vuelva el shell (una tecla, todos durmiendo o
-// el último exit).
-fn bg_run(n: i64) -> i64 {
-    let iflags: u64 = irq_save();
-    if (proc_state[n] != 1 || proc_ksp[n] == 0) {
-        irq_restore(iflags);
-        return 0;
+// Desde el proceso c: lo que sigue en la ronda [0..NPROC-1, shell]. Un
+// proceso elegible, BG_SHELL, o -1 si nadie más quiere la CPU.
+fn bg_next(c: i64) -> i64 {
+    let i = c + 1;
+    while (i < NPROC) {
+        if (bg_eligible(i) != 0) { return i; }
+        i = i + 1;
     }
-    if (save_context(&shell_ctx) == 0) {
-        shell_ctx.rip = label_addr(after_bg);
-        cur_i = n;
-        proc_state[n] = 2;
-        tss.rsp0 = proc_rsp0[n];
-        set_syscall_stack(proc_sys[n]);
-        write_cr3(proc_pml4[n]);
-        saved_ksp = proc_ksp[n];
-        sched_on = 1;
-        resume_frame();
+    if (shell_ksp != 0 && bg_shell_wants() != 0) { return BG_SHELL; }
+    i = 0;
+    while (i < c) {
+        if (bg_eligible(i) != 0) { return i; }
+        i = i + 1;
     }
-    label after_bg;
-    shell_ctx.rip = 0;
+    return 0 - 1;
+}
+
+// Proceso -> shell. El marco del proceso ya está en proc_ksp. Carga lo del
+// shell (CR3, TSS.rsp0, pila de syscall) y devuelve su marco (saved_ksp).
+fn bg_leave() -> i64 {
+    if (proc_state[cur_i] == 2) { proc_state[cur_i] = 1; }
     sched_on = 0;
-    idle_on = 0;
-    write_cr3(0x1000);
+    write_cr3(shell_cr3);
     tss.rsp0 = 0x86000;
     set_syscall_stack(0x81000);
-    irq_restore(iflags);
+    q_used = 0;
+    nswitch_shell = nswitch_shell + 1;
+    saved_ksp = shell_ksp;
+    shell_ksp = 0;
+    return saved_ksp;
+}
+
+// Shell -> proceso n. El marco del shell ya está en shell_ksp.
+fn bg_enter(n: i64) -> i64 {
+    cur_i = n;
+    proc_state[n] = 2;
+    tss.rsp0 = proc_rsp0[n];
+    set_syscall_stack(proc_sys[n]);
+    write_cr3(proc_pml4[n]);
+    sched_on = 1;
+    q_used = 0;
+    nswitch_shell = nswitch_shell + 1;
+    saved_ksp = proc_ksp[n];
+    return saved_ksp;
+}
+
+// Vuelve al shell desde una syscall que duerme (recv, accept, wait) o desde
+// el último exit. El marco del proceso ya quedó guardado. No vuelve.
+fn bg_shell() -> i64 {
+    bg_leave();
+    resume_frame();
     return 0;
 }
 
-// Desde el PIT, después de timer_should_switch (sw = 1 si cambió de marco).
-// Con una tecla esperando, guarda al que corre y vuelve al shell: si está en
-// anillo 3 (o es el marco nuevo, que siempre es de anillo 3) o en la tarea
-// ociosa. Dentro de una syscall no se lo toca: sale de ella y el tick
-// siguiente lo saca.
-fn bg_preempt(sw: i64) -> i64 {
-    if (bg_on == 0 || kbd_head == kbd_tail || shell_ctx.rip == 0) { return 0; }
-    if (idle_on != 0) {
-        // proc_ksp[cur_i] y su estado 1 los dejó timer_idle_switch.
-        idle_on = 0;
-        return bg_shell();
+// Tick del PIT con bg_on (irq_timer). ksp es el marco del que corría (15 GPR
+// y el marco de la CPU) y cs su CS. Devuelve el marco a reanudar, o 0 para
+// seguir con el mismo. Puede no volver: zm_cpu_reap retira al proceso en
+// curso con exit_current.
+fn bg_tick(ksp: i64, cs: i64) -> i64 {
+    // Los plazos de recv siguen y la ventana de cuota avanza con el tiempo,
+    // corra quien corra (zcpu_tick solo cobra a un proceso en estado 2).
+    udp_tick();
+    zcpu_tick();
+    if (sched_on == 0) {
+        bg_tk_shell = bg_tk_shell + 1;
+        if (shell_pre == 0) { return 0; }
+        // El shell está en una ventana: se puede imprimir y retirar.
+        zm_cpu_reap();
+        q_used = q_used + 1;
+        if (shell_idle == 0 && q_used < SCHED_Q) { return 0; }
+        let n = bg_pick_from(cur_i);
+        if (n < 0) {
+            q_used = 0;
+            return 0;
+        }
+        shell_ksp = ksp;
+        shell_cr3 = read_cr3();
+        return bg_enter(n);
     }
-    if (sw != 0 || (saved_cs & 3) == 3) {
-        proc_ksp[cur_i] = saved_ksp;
-        proc_state[cur_i] = 1;
-        return bg_shell();
+    bg_tk_proc = bg_tk_proc + 1;
+    saved_cs = cs;
+    saved_ksp = ksp;
+    zm_cpu_reap();
+    // Dentro de una syscall no se cambia (no debería pasar: corren con IF=0).
+    if ((cs & 3) != 3) { return 0; }
+    q_used = q_used + 1;
+    let z = proc_zone[cur_i];
+    let thr = zcpu_throttled(z);
+    let key = 0;
+    if (shell_idle != 0 && kbd_head != kbd_tail) { key = 1; }
+    if (thr == 0 && key == 0 && q_used < SCHED_Q) { return 0; }
+    let n = BG_SHELL;
+    if (key == 0) { n = bg_next(cur_i); }
+    if (n == 0 - 1) {
+        // Nadie más: sigue el mismo, salvo que agotó su cuota (tope duro): el
+        // shell espera con hlt hasta que la ventana se renueve.
+        if (thr == 0 || shell_ksp == 0) {
+            q_used = 0;
+            return 0;
+        }
+        n = BG_SHELL;
     }
+    if (thr != 0) { zcpu_thr[z] = zcpu_thr[z] + 1; }
+    proc_ksp[cur_i] = ksp;
+    if (n == BG_SHELL) { return bg_leave(); }
+    switch_to(n);
+    q_used = 0;
+    nswitch_timer = nswitch_timer + 1;
+    return saved_ksp;
+}
+
+// Ventana del shell mientras espera una tecla (kbd_getc): duerme con hlt y
+// el PIT puede darle la CPU a los procesos; vuelve aquí cuando le toca. cli
+// antes de mirar: la interrupción que trae la tecla no se pierde entre mirar
+// y dormir (sti deja pasar una instrucción, el hlt).
+fn bg_wait() -> i64 {
+    if (net_on != 0 && net_irq_on == 0) { net_poll(); }
+    cli();
+    if (kbd_head == kbd_tail) {
+        shell_idle = 1;
+        shell_pre = 1;
+        sti();
+        hlt();
+        cli();
+        shell_pre = 0;
+        shell_idle = 0;
+    }
+    sti();
     return 0;
 }
 
@@ -1108,25 +1260,88 @@ fn bg_check_end() -> i64 {
     return 1;
 }
 
-// Una vuelta de la espera de una tecla con zonas en segundo plano: corre un
-// proceso listo, o duerme hasta la próxima interrupción (cli; sti; hlt: la
-// interrupción que despierta a un proceso no se pierde entre mirar y dormir).
-fn bg_step() -> i64 {
-    if (net_on != 0 && net_irq_on == 0) { net_poll(); }
-    let n = bg_pick();
-    if (n >= 0) {
-        bg_run(n);
-        bg_check_end();
+// SCHED: `spin <ticks>`, comando de diagnóstico permitido con zonas en
+// segundo plano. El shell gasta CPU (pause) hasta que pasan n ticks del PIT,
+// dentro de una ventana: los procesos siguen corriendo mientras tanto. Dice
+// en cuántos de esos ticks el PIT encontró corriendo al shell y en cuántos a
+// un proceso, y cuántas veces la CPU pasó del shell a un proceso o al revés
+// (un proceso que atiende rápido, como httpd, corre entre dos ticks: no suma
+// ticks pero sí cambios).
+fn cmd_spin(n: i64) -> i64 {
+    if (n < 1 || n > 6000) {
+        puts("usage: spin <ticks 1..6000>\n");
         return 0;
     }
-    if (bg_check_end() != 0) { return 0; }
-    cli();
-    if (bg_pick() < 0 && kbd_head == kbd_tail) {
-        sti();
-        hlt();
-    } else {
-        sti();
+    puts("spin begin ticks=");
+    put_int(n);
+    putc('\n');
+    let t0 = ticks;
+    let s0 = bg_tk_shell;
+    let p0 = bg_tk_proc;
+    let c0 = nswitch_shell;
+    shell_pre = 1;
+    while (ticks - t0 < n) { pause(); }
+    shell_pre = 0;
+    let t1 = ticks;
+    let s1 = bg_tk_shell;
+    let p1 = bg_tk_proc;
+    let c1 = nswitch_shell;
+    bg_nl();
+    puts("spin fin ticks=");
+    put_int(t1 - t0);
+    puts(" shell=");
+    put_int(s1 - s0);
+    puts(" procs=");
+    put_int(p1 - p0);
+    puts(" cambios=");
+    put_int(c1 - c0);
+    putc('\n');
+    return 0;
+}
+
+fn ps_state(st: i64) -> *u8 {
+    if (st == 1) { return "listo"; }
+    if (st == 2) { return "corre"; }
+    if (st == 3) { return "saliendo"; }
+    if (st == 4) { return "duerme"; }
+    if (st == 5) { return "zombi"; }
+    if (st == 6) { return "wait"; }
+    return "libre";
+}
+
+// SCHED: `ps`, la tabla de procesos (permitido con zonas en segundo plano):
+//   ps <ranura> pid=<pid> zona=<z> estado=<e> ticks=<ticks que corrió>
+//   ps switch timer=<n> shell=<n> yield=<n> q=<quantum> nproc=<ranuras>
+fn cmd_ps() -> i64 {
+    let i = 0;
+    while (i < NPROC) {
+        let st = proc_state[i];
+        if (st != 0) {
+            puts("ps ");
+            put_int(i);
+            puts(" pid=");
+            put_int(proc_pid[i]);
+            puts(" zona=");
+            put_int(proc_zone[i]);
+            puts(" estado=");
+            puts(ps_state(st));
+            puts(" ticks=");
+            put_int(proc_ticks[i]);
+            putc('\n');
+        }
+        i = i + 1;
     }
+    puts("ps switch timer=");
+    put_int(nswitch_timer);
+    puts(" shell=");
+    put_int(nswitch_shell);
+    puts(" yield=");
+    put_int(nswitch_yield);
+    puts(" q=");
+    put_int(SCHED_Q);
+    puts(" nproc=");
+    put_int(NPROC);
+    putc('\n');
     return 0;
 }
 

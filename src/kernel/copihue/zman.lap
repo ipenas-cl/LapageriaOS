@@ -786,11 +786,15 @@ fn zm_stop_msg(z: i64, pi: i64) -> i64 {
 
 // En cada tick del PIT con el planificador prendido (timer_should_switch).
 // Si retira al proceso que corre no vuelve (exit_current).
+// SCHED: con el shell en la CPU (sched_on en 0, desde una ventana del shell en
+// bg_tick) no hay proceso en curso: se retiran todos los pendientes.
 fn zm_cpu_reap() -> i64 {
     if (zm_pend == 0) { return 0; }
+    let me = cur_i;
+    if (sched_on == 0) { me = 0 - 1; }
     let i = 0;
-    while (i < 2) {
-        if (i != cur_i) {
+    while (i < NPROC) {
+        if (i != me) {
             let zi = proc_zone[i];
             let st = proc_state[i];
             if (st != 0 && st != 3 && st != 5 && zi > 0 && zi < 8 && zone_kpend[zi] != 0) {
@@ -800,7 +804,8 @@ fn zm_cpu_reap() -> i64 {
         }
         i = i + 1;
     }
-    let z = proc_zone[cur_i];
+    let z = 0;
+    if (me >= 0) { z = proc_zone[me]; }
     if (z > 0 && z < 8 && zone_kpend[z] != 0) {
         if (idle_on != 0) {
             // La zona esperaba en la tarea ociosa con la cuota de la ventana

@@ -305,21 +305,24 @@ interrupt fn irq_timer(frame: *InterruptFrame) {
     if (tr_en[4] != 0) { trace_hit(4, proc_pid[cur_i], ticks, 0); }
     // Retransmisión y TIME_WAIT de TCP, con o sin procesos corriendo.
     tcp_tick();
-    if (sched_on != 0) {
+    if (bg_on != 0) {
+        // SCHED: zonas en segundo plano. El PIT reparte la CPU entre el shell
+        // y los procesos (bg_tick, sched.lap); el marco puede ser el del
+        // shell, de anillo 0, en su propia pila.
+        let nk = bg_tick(frame as i64 - 120, frame.cs);
+        if (nk != 0) {
+            frame = (nk + 120) as *InterruptFrame;
+        }
+    } else if (sched_on != 0) {
         zcpu_tick();
         // Despierta a quien duerme en recv con el plazo vencido.
         udp_tick();
         saved_cs = frame.cs;
         saved_ksp = frame as i64 - 120;
         let sw = timer_should_switch();
-        // ZONAS-IP: zonas en segundo plano y una tecla esperando: el shell.
-        bg_preempt(sw);
         if (sw != 0) {
             frame = (saved_ksp + 120) as *InterruptFrame;
         }
-    } else if (bg_on != 0) {
-        // El shell atiende y los procesos esperan: los plazos de recv siguen.
-        udp_tick();
     }
 }
 

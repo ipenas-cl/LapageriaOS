@@ -635,9 +635,9 @@ fn udp_recv(me: i64, s: i64, fd: i64, buf: i64, max: i64, srcp: i64, tmo: i64) -
         udp_wsock[me] = s;
         let q = udp_ready_other(me);
         if (q >= 0) { udp_park(me, q); }
-        // ZONAS-IP: zonas en segundo plano: el shell espera teclas, se duerme
-        // y le vuelve la CPU (bg_step lo despierta como a los demás).
-        if (bg_on != 0 && shell_ctx.rip != 0) { udp_park(me, 0 - 1); }
+        // ZONAS-IP: zonas en segundo plano: se duerme y la CPU vuelve al
+        // shell (SCHED: el PIT lo despierta en la ronda, bg_tick).
+        if (bg_on != 0 && shell_ksp != 0) { udp_park(me, 0 - 1); }
         // Nadie más listo: se duerme aquí hasta la próxima interrupción
         // (PIT o e1000) y se vuelve a mirar.
         sti();

@@ -1438,7 +1438,7 @@ fn tcp_sleep(me: i64, tmo: i64) -> i64 {
     }
     let q = udp_ready_other(me);
     if (q >= 0) { tcp_park(me, q); }
-    if (bg_on != 0 && shell_ctx.rip != 0) { tcp_park(me, 0 - 1); }
+    if (bg_on != 0 && shell_ksp != 0) { tcp_park(me, 0 - 1); }
     sti();
     hlt();
     cli();
