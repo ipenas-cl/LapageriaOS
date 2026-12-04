@@ -26,6 +26,42 @@ incluido. `kernel.bin` 715405 B, `.bss` 468648 B, fin de imagen `0x521135`,
 `stage2.bin` 2521 B: iguales a `171a717`.
 
 
+SCHED, planificador apropiativo, desde `171a717` (PR 79, pin de Copihue
+v0.45.28; el pin no cambia). docs/zonas.md «Planificador apropiativo» y
+«Ranuras y pilas»; docs/exec.md.
+
+- Con zonas en segundo plano, `irq_timer` llama a `bg_tick` (`sched.lap`): el
+  PIT reparte la CPU por ronda entre las ranuras de proceso y el shell, con un
+  quantum de `SCHED_Q` = 2 ticks. El marco de interrupción del shell (anillo 0,
+  15 GPR y el marco de la CPU) queda en su pila (`shell_ksp`); el de un proceso
+  en su pila de TSS.rsp0. Al entrar se cargan CR3, TSS.rsp0 y la pila de
+  syscall. Un proceso se cambia solo en anillo 3; el shell, solo en sus
+  ventanas (`bg_wait` desde `kbd_getc`, y `spin`): fuera de ellas tiene el
+  kernel (fs, disco, consola, red, PMM). Se quitan `bg_step`, `bg_run`,
+  `bg_pick` y `bg_preempt`. `cputot` y la cuota por ventana se cobran aunque el
+  shell esté ocupado. Comandos nuevos, permitidos con zonas en segundo plano:
+  `spin <ticks>` y `ps`.
+- `NPROC` = 8 ranuras (antes 2). Las pilas de anillo 0 pasan de la RAM baja a
+  `kstk_area` en la `.bss` (64 KiB por ranura, dos pilas de 32 KiB con guarda);
+  `vm kguard` da `guards=24`. Ronda sobre N en `other_runnable`,
+  `eligible_proc` y `udp_ready_other`. Pids de fork desde 9. Las tablas de fds
+  de UDP y TCP pasan de 4 dueños a `NPROC + 2` (una ranura 4..7 daba -22 al
+  abrir un socket), y los dueños de las autopruebas del kernel de 2 y 3 a
+  `UDP_K0`/`UDP_K1` y `TCP_K0`/`TCP_K1`.
+- Códigos: `FORK_E_NOSLOT` (-41) es la tabla llena (el mismo hecho que «la otra
+  ranura»); `zone fail 54` queda solo para el tope de procesos de la zona;
+  nuevos 66 `tabla-llena` (-66 en la syscall 32) y 67 `zonas-en-segundo-plano`
+  (`zone boot` sin bg con zonas en bg); 64 y 65 sin usar. Clave `procs=1..8`
+  del manifiesto (2 si falta).
+- wait (31) sin `flags & 1` duerme aunque no haya otro proceso listo: otro
+  proceso, el shell (con zonas en bg) o la tarea ociosa. -61 solo con
+  `flags & 1`. `release_proc` despierta a un padre en wait.
+- Pruebas: `tests/qemu_sched_test.sh` nueva (falla contra `171a717`);
+  `qemu_fork_test.sh` llena la tabla con 6 zombis (`fork again err=-41 n=6`,
+  `fork reaped=6`, hijo con pid >= 9); `qemu_zoneip_test.sh` (e) espera 67;
+  `qemu_shell_test.sh` `vm kguard` con `guards=24`. Programas nuevos `gasta`,
+  `ptab` y `wblk` (`fork plant`).
+
 PIN28, pin de Copihue v0.45.27 → v0.45.28 (`0979d38`), desde `97379fc`.
 v0.45.28 arregla el bug AXE2: con `--axe2`, un programa sin `.data` ni `.bss`
 rellena la imagen con ceros hasta completar sus páginas de texto, así que la

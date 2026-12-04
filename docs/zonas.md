@@ -473,6 +473,7 @@ clave de hasta 15 bytes.
 | `syscalls` | lista `n,n,...` de syscalls permitidas | `1,5,6,7,8` |
 | `base` | directorio del que la raíz nace como clon | raíz vacía |
 | `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona») | sin IP: la zona no tiene red |
+| `procs` | tope de procesos vivos o zombis de la zona, 1..8 (`NPROC`; SCHED) | 2 |
 
 `syscalls` admite 1, 3..8, 12..26 y 28..31. No admite las que son de la
 global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 27
@@ -591,7 +592,7 @@ siguiente. Eso frena, no detiene.
 **CPU, tope total.** `cputot` es explícito y aparte: los ticks que el PIT
 le cobra a la zona desde que arrancó. En el tick en que `zcpu_tot` llega a
 `cputot` (`zm_cpu_charge`, desde `zcpu_tick`) la zona pasa a `cpu-stopped`
-y sus procesos se retiran (`zm_cpu_reap`, desde `timer_should_switch`): los
+y sus procesos se retiran (`zm_cpu_reap`, desde `timer_should_switch`, o desde `bg_tick` con zonas en segundo plano, también mientras el shell corre `spin`; ver «Planificador apropiativo»): los
 que no corren, en ese mismo tick; el que corre, en el primer tick en que
 está en anillo 3 (dentro de una syscall sigue hasta salir, y esos ticks
 también se cobran: por eso la prueba admite de 30 a 35 con `cputot=30`), o
@@ -626,7 +627,7 @@ global, como en `zone exec`.
 ### Códigos
 
 `zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
-signo menos. Son 30..63 y no se cruzan con los `zone fail` viejos (4, 6, 11,
+signo menos. Son 30..63, más 66 y 67 (SCHED), y no se cruzan con los `zone fail` viejos (4, 6, 11,
 16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
 compañía. Son el canal del shell y de la 32: no se confunden con los
 códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42), que son otro
@@ -641,13 +642,13 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 34 | `linea-sin-igual` | una línea sin `=` |
 | 35 | `clave-desconocida` | clave que no es de la tabla, o de más de 15 bytes |
 | 36 | `clave-repetida` | la misma clave dos veces |
-| 37 | `valor-no-numerico` | `mem`/`cpu`/`cputot` con algo que no es cifra; `syscalls` vacía o con un elemento vacío |
+| 37 | `valor-no-numerico` | `mem`/`cpu`/`cputot`/`procs` con algo que no es cifra; `syscalls` vacía o con un elemento vacío |
 | 38 | `falta-name` | sin `name` |
 | 39 | `falta-program` | sin `program` |
 | 40 | `nombre-invalido` | `name` de 9 o más, o con algo que no es letra o dígito |
 | 41 | `nombre-duplicado` | ya hay una zona con ese nombre |
-| 42 | `limite-cero` | `mem`, `cpu` o `cputot` en 0 |
-| 43 | `limite-enorme` | `mem` > 4096, `cpu` > 20, `cputot` > 100000 |
+| 42 | `limite-cero` | `mem`, `cpu`, `cputot` o `procs` en 0 |
+| 43 | `limite-enorme` | `mem` > 4096, `cpu` > 20, `cputot` > 100000, `procs` > 8 |
 | 44 | `zona-activa` | boot de una zona running (syscall 32) |
 | 45 | `zona-no-corre` | halt de una zona que no está running |
 | 46 | `sin-ranuras` | las 8 ranuras están ocupadas |
@@ -658,7 +659,7 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 51 | `programa-inexistente` | el AXE de `program` no está en el disco |
 | 52 | `programa-ilegible` | el fs no lo pudo leer |
 | 53 | `programa-mal-formado` | la cabecera AXE no es válida |
-| 54 | `sin-proceso-libre` | no hay ranura de proceso, o el tope de procesos de la zona; `zone boot` sin `bg` con una zona en segundo plano |
+| 54 | `sin-proceso-libre` | la zona llegó a su tope de procesos (`procs`). Hasta SCHED también salía con la tabla de procesos llena y con `zone boot` sin `bg` con una zona en segundo plano: ahora son 66 y 67 |
 | 55 | `sin-memoria` | el proceso no cabe en `mem` (o en la memoria del sistema) |
 | 56 | `base-invalida` | `base` vacía, de más de 63 bytes, `/`, o algo que no es un directorio |
 | 57 | `raiz-existe` | con `base`, `/zonas/<nombre>` ya existe |
@@ -668,6 +669,9 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 61 | `ip-duplicada` | `ip` de la global (`10.0.2.15`) o de otra zona viva |
 | 62 | `ip-reservada` | `ip` bien escrita que no sirve de IP local: 0/8, 127/8, 224/4, 240/4, `10.0.2.2` |
 | 63 | `modo-desconocido` | `zone boot <nombre> <algo>` con algo que no es `bg` |
+| 64, 65 | — | sin usar (SCHED): la syscall 32 da los códigos con signo menos, y -64 (retirado) y -65 (`WAIT_E_ARG`) son de wait |
+| 66 | `tabla-llena` | la tabla de procesos del kernel está llena (las 8 ranuras, vivos o zombis): `zone boot <z> bg`, y -66 en la syscall 32 (SCHED) |
+| 67 | `zonas-en-segundo-plano` | `zone boot <z>` sin `bg` con zonas en segundo plano vivas (SCHED) |
 
 Hasta ZONAS-IP no tenían prueba propia 52, 53, 54 (desde el shell), 57 y
 58; ahora las tiene `tests/qemu_zoneip_test.sh` (ver «Prueba de ZONAS-IP»).
@@ -731,40 +735,24 @@ La respuesta ARP y todo lo que sale de un socket de la zona llevan su IP.
 
 **`zone list`** muestra la IP (`ip=10.0.2.16`, `ip=-` sin IP).
 
-### Zonas en segundo plano (ZONAS-IP)
+### Zonas en segundo plano (ZONAS-IP; SCHED)
 
-`zone boot <nombre> bg` arma el programa del manifiesto en la ranura de
-proceso libre, imprime `zone boot <nombre> running` y
-`zone boot bg <nombre> pid=<pid>`, y vuelve al prompt en el acto. La zona
-corre mientras el shell espera teclas. Se pueden tener dos zonas así a la
-vez, una por ranura de proceso (cada una con su httpd, por ejemplo); una
-tercera da `zone fail 54`, y `zone boot <nombre>` sin `bg` también, porque
-necesita las dos ranuras libres. Otra palabra en lugar de `bg` da
+`zone boot <nombre> bg` arma el programa del manifiesto en la primera ranura
+de proceso libre, imprime `zone boot <nombre> running` y
+`zone boot bg <nombre> pid=<pid>`, y vuelve al prompt en el acto. Desde
+SCHED la zona corre **a la vez que el shell**: el PIT reparte la CPU entre
+los dos (ver «Planificador apropiativo» abajo). Hay 8 ranuras de proceso
+(`NPROC`): se pueden tener hasta 8 zonas así (o menos zonas con varios
+procesos cada una); con la tabla llena `zone boot <z> bg` da
+`zone fail 66 tabla-llena`, y `zone boot <nombre>` sin `bg` con alguna zona
+en segundo plano viva da `zone fail 67 zonas-en-segundo-plano` (las dos
+eran 54 antes de SCHED). Otra palabra en lugar de `bg` da
 `zone fail 63 modo-desconocido`. `zone boot <nombre>` sin `bg` no cambió:
 bloquea hasta el fin y termina con `zone boot end`.
 
-Cómo funciona (`sched.lap`, «zonas en segundo plano»). El shell sigue sin
-ser un proceso. Mientras espera una tecla (`kbd_getc`, desde `read_line`)
-le presta la CPU a los procesos (`bg_step`, `bg_run`: guarda su contexto en
-`shell_ctx`, como `sched_go`, y reanuda el marco del proceso). Vuelve al
-shell:
-
-- cuando llega una tecla: en el tick siguiente del PIT, si el proceso que
-  corre está en anillo 3 o en la tarea ociosa de la cuota de CPU, su marco
-  se guarda y el shell sigue (`bg_preempt`). Dentro de una syscall no se lo
-  toca: sale de ella y el tick siguiente lo saca;
-- cuando todos duermen: un proceso que en `recv` o `accept` tendría que
-  esperar sin otro listo ya no hace `hlt` dentro de la syscall; deja su
-  marco para volver a ejecutarla (como siempre) y vuelve al shell
-  (`udp_park`/`tcp_park` con `q = -1`). El shell duerme con `hlt` hasta la
-  próxima interrupción; la de red o el plazo (`udp_tick`, que ahora también
-  corre con el shell) lo despiertan;
-- cuando sale el último proceso (`exit_current`, como siempre).
-
-Así un comando del shell corre con los procesos quietos, nunca a mitad de
-una syscall. `zone halt <nombre>` retira sus procesos con IF en 0 (la IRQ de
-red toca los mismos sockets que `release_proc` cierra), libera páginas,
-tablas y cupo, y la zona queda `halted`:
+`zone halt <nombre>` retira sus procesos con IF en 0 (la IRQ de red toca los
+mismos sockets que `release_proc` cierra), libera páginas, tablas y cupo, y
+la zona queda `halted`:
 
 ```
 zone bg end <nombre> estado=halted pag=0
@@ -779,13 +767,162 @@ cuadran, `zone leak`. Lo que escribe una zona sale en su propia línea, y el
 prompt con lo que se estaba tecleando vuelve a salir debajo.
 
 Con zonas en segundo plano solo pasan los comandos que no arman procesos ni
-tocan el planificador o el disco entero: `help`, `echo`, `ticks`, `irqs`;
-`zone list`, `ls`, `halt`, `boot`, `cpu`, `create` y `destroy`; `fs cat`,
-`ls` y `stat`; `net stat`, `udp stat` y `tcp stat`. Los demás responden
-`shell busy: zonas en segundo plano` y no hacen nada.
+tocan el planificador o el disco entero: `help`, `echo`, `ticks`, `irqs`,
+`spin` y `ps`; `zone list`, `ls`, `halt`, `boot`, `cpu`, `create` y
+`destroy`; `fs cat`, `ls` y `stat`; `net stat`, `udp stat` y `tcp stat`. Los
+demás responden `shell busy: zonas en segundo plano` y no hacen nada.
 
 Los códigos de `zone halt` no cambian: inexistente 30, sin manifiesto 50,
 no corre 45 (también el segundo `halt` seguido).
+
+### Planificador apropiativo (SCHED)
+
+Hasta SCHED los procesos de las zonas en segundo plano solo avanzaban
+mientras el shell esperaba una tecla (`bg_step`/`bg_run`, que guardaban el
+shell en `shell_ctx`); un comando largo del shell los dejaba quietos. Ahora,
+con `bg_on`, cada tick del PIT pasa por `bg_tick` (`sched.lap`, desde
+`irq_timer`), que reparte la CPU **por ronda (round-robin)** entre las
+ranuras de proceso y el shell, en este orden:
+
+```
+ranura 0, ranura 1, ..., ranura 7, shell, ranura 0, ...
+```
+
+**Quantum.** `SCHED_Q = 2` ticks del PIT (20 ms a 100 Hz) para un proceso y
+para el shell que trabaja. El shell que solo espera una tecla cede en el
+primer tick, y una tecla que llega le devuelve la CPU en el tick siguiente
+(no espera la vuelta). Un proceso con la cuota por ventana de su zona agotada
+sale en el acto; si nadie más quiere la CPU, se la queda el shell, que espera
+con `hlt` (tope duro, como la tarea ociosa).
+
+**El shell es código de anillo 0, no un proceso.** Cuando el PIT lo saca,
+su marco de interrupción (los 15 GPR que guarda el prólogo de `irq_timer` y
+el marco de la CPU: rip, cs, rflags, rsp, ss, que en modo de 64 bits la CPU
+empuja aunque interrumpa anillo 0) queda **en su propia pila** (la del shell,
+`0xFFFFFFFF80090000` hacia abajo), y `shell_ksp` lo apunta. Mientras corre un
+proceso nadie usa esa pila: una interrupción desde anillo 3 cae en el
+TSS.rsp0 del proceso y una syscall en su pila de syscall. Se guarda también
+el CR3 del shell (`shell_cr3`). Volver al shell es apuntar `frame` a
+`shell_ksp + 120` (desde el PIT) o `resume_frame` (desde una syscall que
+duerme o el último exit): `iretq` vuelve a anillo 0 con el rsp del shell.
+Al entrar se cargan CR3 `0x1000`, TSS.rsp0 `0x86000` y la pila de syscall
+`0x81000` del shell (`bg_leave`).
+
+**Un proceso** guarda su marco completo en su pila de TSS.rsp0
+(`proc_ksp`): los 15 GPR, rip, cs, rflags, rsp y ss de anillo 3. Al entrar se
+cargan su CR3 (su PML4), su TSS.rsp0 y su pila de syscall (`bg_enter`,
+`switch_to`). Los registros que vuelven a anillo 3 son los del propio marco
+guardado; uno forjado (`forge`: el primero, el de una syscall que duerme)
+los trae en 0 salvo rbp. No hay registros del kernel en ningún marco de un
+proceso. Los `xmm` no se guardan: ni el kernel ni las syscalls los escriben
+(Copihue no emite código `xmm` en `--flat`, y no hay asm propio que lo haga).
+
+**Dónde se cambia de contexto (qué se protege y cómo).** El kernel no es
+reentrante: el fs, el disco, la consola, el PMM, la red y las tablas de
+procesos tienen estado global (búferes como `exec_buf`, `zone_raw`, el
+cursor de la consola, los sockets). La regla:
+
+- Un **proceso** se cambia solo cuando el PIT lo encuentra en **anillo 3**.
+  Las syscalls corren con IF = 0 (SFMASK `0x200`), así que una syscall nunca
+  queda a medias: las que esperan (`recv`, `accept`, `wait`) dejan un marco
+  que vuelve a ejecutar el `syscall` y ceden la CPU (`udp_park`, `tcp_park`,
+  `wait_park`), al otro proceso listo o, si no hay, al shell.
+- El **shell** se cambia solo dentro de una **ventana** (`shell_pre = 1`):
+  la espera de una tecla (`bg_wait`, desde `kbd_getc`: `hlt` con IF = 1) y el
+  comando de diagnóstico `spin`. En una ventana el shell no tiene nada a
+  medias (ni el fs, ni la consola, ni una tabla), así que mientras tanto un
+  proceso puede hacer cualquier syscall. Fuera de las ventanas el shell
+  tiene la CPU hasta volver a una: es un candado grande del kernel que tiene
+  el shell. Un comando como `zone halt` o `fs cat` corre con los procesos
+  quietos, como antes.
+
+Así, de dos contextos que tocan el kernel, a lo más uno está a mitad de algo.
+`zone halt` y `zone boot` sacan y meten procesos sin carreras: los procesos
+están parados con su marco guardado.
+
+**cputot y la cuota se cobran con el shell ocupado.** Con `bg_on`,
+`zcpu_tick` y `udp_tick` corren en cada tick, corra quien corra: la ventana
+de 20 ticks avanza con el tiempo, cada tick en que corre un proceso se le
+cobra a su zona (y a `ps`, ticks por proceso), y `zm_cpu_reap` retira a una
+zona que pasó `cputot` desde el tick del proceso o desde una ventana del
+shell. Una zona en segundo plano queda `cpu-stopped` aunque el shell esté
+corriendo `spin`.
+
+**`spin <ticks>`** (1..6000) es el comando de diagnóstico: el shell gasta
+CPU (`pause`) hasta que pasan n ticks del PIT, dentro de una ventana, y dice
+
+```
+spin begin ticks=<n>
+spin fin ticks=<n> shell=<ticks que corrió el shell> procs=<ticks que corrieron procesos> cambios=<cambios shell <-> proceso>
+```
+
+Un proceso que atiende rápido (httpd) corre entre dos ticks: no suma `procs`
+pero sí `cambios`.
+
+**`ps`** muestra la tabla y los contadores:
+
+```
+ps <ranura> pid=<pid> zona=<z> estado=<listo|corre|saliendo|duerme|zombi|wait> ticks=<n>
+ps switch timer=<proceso -> proceso por el PIT> shell=<shell <-> proceso> yield=<n> q=2 nproc=8
+```
+
+Sin zonas en segundo plano nada de esto corre: `zone boot` sin `bg`, `exec`,
+`zone exec`, las cuotas por ventana y la tarea ociosa siguen con
+`timer_should_switch` como antes (cambiar cada tick si hay otro listo),
+ahora en ronda sobre las 8 ranuras.
+
+#### Ranuras y pilas
+
+`NPROC = 8` (`sched.lap`, configurable). Todas las tablas por ranura son
+`[i64; NPROC]` (o `NPROC * k`: `proc_pages`, `proc_img`, `uline`,
+`tcp_fdmap`). Las pilas de anillo 0 ya no están en la RAM baja
+(`0x60000`/`0x68000` y `0x70000`/`0x78000`, que con sus guardas llenaban
+`0x58000..0x90000`): están en la `.bss` de la imagen, en `kstk_area`
+(`fork.lap`), alineada a 4096, que todas las tablas ven (la mitad alta
+compartida, PD `0x5000`):
+
+```
+ranura i: base = kstk_area + i * 64 KiB
+  base             guarda (sin hoja)
+  base + 4 KiB     .. base + 32 KiB   pila de TSS.rsp0 (tope base + 32 KiB)
+  base + 32 KiB    guarda (sin hoja)
+  base + 36 KiB    .. base + 64 KiB   pila de syscall (tope base + 64 KiB)
+```
+
+`nx_split` deja sin hoja la página más baja de cada pila en la tabla de 4 KiB
+de la imagen (`kguard_proc_va`): un desborde es `#PF` en la guarda, que no se
+puede apilar y termina en `#DF` por IST1. `vm kguard` comprueba las 16
+guardas (y las 8 de antes en la RAM baja, que siguen sin hoja aunque las pilas
+de `0x58000..0x78000` ya no se usan) y lee la de la ranura 1: `guards=24`.
+Cuesta 512 KiB de `.bss` (fin de imagen `0x5a961e`, tope `0x800000`).
+
+Los pids de las ranuras que arma el shell siguen siendo ranura + 1 (1..8);
+los de fork empiezan en 9 (`NPROC + 1`; antes en 3).
+
+Las tablas de fds de UDP y TCP (`udp_fdmap`, `tcp_fdmap`, 4 fds por dueño)
+tenían 4 dueños: las 2 ranuras y los dueños 2 y 3 de las autopruebas del
+kernel (`udp test`, `tcp test`). Ahora son `NPROC + 2`: las 8 ranuras y
+`UDP_K0`/`UDP_K1`, `TCP_K0`/`TCP_K1` (= 8 y 9) para las autopruebas.
+
+### Prueba de SCHED
+
+`tests/qemu_sched_test.sh` (en `make qemu-test`; sola con
+`make qemu-sched-test`). QEMU propio con e1000 y slirp, `hostfwd` al 80 de
+`10.0.2.16`:
+
+| Sección | Qué exige |
+|---|---|
+| (a) httpd y `spin` | httpd en una zona en segundo plano; `spin 600`, y durante el spin `curl` recibe 200 con `sitio: zona-wa`; `spin fin` llega después del curl, con `cambios` > 0 |
+| (b) dos CPU-bound | dos `gasta` (bucle en anillo 3 sin syscalls) en g1 y g2: los ticks de los dos en `ps` crecen entre dos `ps` con `spin 100` en medio; `switch timer` crece |
+| (c) `cputot` | `gasta` con `cputot=400`: `zone cpu-stopped gt pid=1 ticks=400/400` sale entre `spin begin` y `spin fin` de `spin 1200`; `zone list` dice `cpu-stopped` |
+| (d) tabla llena | `ptab` (hijos que salen y quedan zombis): fork -41 con 7 hijos (procs=8), -43 con 2 (procs=3); syscall 32 -1 desde una zona y -66 desde la global; `zone boot zq bg` 66, `zone boot zq` 67; `ps` con 8 procesos; `procs=9` 43 y `procs=0` 42; wait libera una ranura y fork vuelve a andar |
+| (e) wait bloqueante | `wblk`: bordes -60, -65 (pid 0 y -5), -62, -63, -61 con WNOHANG, todos con rdx=-1; con el hijo dormido en recv y nadie más listo, `wait(-1)` duerme y despierta con el pid del hijo y 42 (en primer plano por la tarea ociosa); en segundo plano (con cuatro `gasta` en las ranuras 0..3: wblk y su hijo, con su socket UDP, en las 4 y 5) el shell contesta `ticks` mientras el padre duerme |
+| (f) cierre | `zone bg fin mem=N antes=N`, sin `zone leak`, sin `user killed` ni excepciones |
+
+Contra `171a717` falla (54 comprobaciones): `spin` da `shell busy`, `ps` no
+existe, `gasta`/`ptab`/`wblk` no están en el disco y `procs=` es clave
+desconocida.
+
 
 ### Prueba de ZONAS-IP
 
@@ -801,7 +938,7 @@ código viejo, se ven todas); termina en 1 si hubo alguna.
 | (b) `ip=` | los bordes de la tabla de arriba con su código (60, 61, 62); `10.0.2.16` y `10.0.2.17` aceptadas; la misma IP en otra zona 61; `zone list` con `ip=` |
 | (c) sockets (`zred`) | zona con IP: bind 0, mismo puerto -98, `10.0.2.15` y `10.0.2.17` -99, su IP explícita 1, listen 80 0 y -98, `10.0.2.16:80` -99, connect al puerto 0 -22; zona sin IP: -101 en todo; zona con IP sin las syscalls de red: -1; red apagada: -100 |
 | (d) dos httpd | `zone boot wa bg` y `zone boot wb bg`; `curl` a cada puerto: 200 con `sitio: zona-wa` y `sitio: zona-wb`; `10.0.2.18` no contesta; `/estado` en una zona 503 |
-| (e) halt | con las dos en marcha: `zone boot zr` y `zone boot zr bg` 54, `exec zred` shell busy, `zone boot wa xx` 63; `zone halt wa` (httpd en `accept`): halted, `pag=0`, wb sigue contestando y wa no; segundo halt 45; wa vuelve a arrancar y contesta; halt de wb y de wa seguidos: `zone bg fin mem=N antes=N` sin `zone leak`; después `zone boot` sin bg anda |
+| (e) halt | con las dos en marcha: `zone boot zr` (sin bg) 67 (SCHED; antes 54, y `zone boot zr bg` también 54: con 8 ranuras ya no falla), `exec zred` shell busy, `zone boot wa xx` 63; `zone halt wa` (httpd en `accept`): halted, `pag=0`, wb sigue contestando y wa no; segundo halt 45; wa vuelve a arrancar y contesta; halt de wb y de wa seguidos: `zone bg fin mem=N antes=N` sin `zone leak`; después `zone boot` sin bg anda |
 | (f) captura | `tcpdump`: ARP reply del invitado por `10.0.2.16` y `10.0.2.17` y no por `10.0.2.18`; TCP del 80 desde `10.0.2.16` y `10.0.2.17`, nada de `10.0.2.18` ni de `10.0.2.15:80` |
 
 ### Lo que queda fuera
@@ -814,11 +951,20 @@ código viejo, se ven todas); termina en 1 si hubo alguna.
   manifiesto tienen IP propia.
 - **Persistencia.** Las zonas, su IP y su estado viven en memoria; tras un
   reinicio hay que volver a crearlas (la raíz sí queda en el disco).
-- **Más de 2 procesos.** Hay dos ranuras de proceso: dos zonas en segundo
-  plano a la vez, o una con dos procesos. Mientras hay zonas en segundo
-  plano el shell no arma otros procesos (`shell busy`).
-- **Concurrencia real del shell.** Los procesos avanzan solo mientras el
-  shell espera teclas; un comando largo del shell los deja quietos.
+- **Más de 8 procesos.** Hay `NPROC = 8` ranuras (SCHED). Subirlo es
+  cambiar la constante: cada ranura cuesta 64 KiB de `.bss` de pilas.
+  Mientras hay zonas en segundo plano el shell no arma otros procesos (`shell
+  busy`).
+- **Concurrencia dentro del kernel.** El shell solo cede la CPU en sus
+  ventanas (la espera de una tecla y `spin`); un comando que toca el fs, el
+  disco, la consola o la red corre con los procesos quietos (candado grande).
+  Una syscall nunca se interrumpe para correr otra cosa. Una sola CPU.
+- **COW en fork.** fork copia cada página de usuario; no hay copia en
+  escritura.
+- **Prioridades.** La ronda es pareja: no hay prioridades ni quantum por zona
+  (la cuota `cpu=` por ventana y `cputot` sí siguen).
+- **FPU/SSE.** El cambio de contexto guarda los 15 GPR, no los `xmm`: los
+  programas de Copihue `--flat` no los usan y el kernel no los escribe.
 - **Máscara de red, rutas, más vecinos.** Todo sale hacia la MAC de la
   puerta; el kernel no sabe qué IP están en la red local.
 - Un solo programa por manifiesto, que se lee de la raíz global (no de la
