@@ -33,6 +33,7 @@ import "fork_img.lap";
 import "fwait_img.lap";
 import "fexec_img.lap";
 import "fhijo_img.lap";
+import "regs_img.lap";
 import "fork.lap";
 import "zone_img.lap";
 import "atk_img.lap";

@@ -565,7 +565,8 @@ fn sys_exec(uname: i64) -> i64 {
 
 // ---- shell: `fork plant|nomem|free` ----
 
-// Escribe fork, fwait, fexec y fhijo (AXE2 del compilador) en la raíz.
+// Escribe fork, fwait, fexec y fhijo (AXE2 del compilador) y regs (AXE1,
+// PIN25) en la raíz.
 fn fork_plant() -> i64 {
     let n = fork_fill(exec_buf);
     if (n < 33 || n > 65568) { return exec_fail(9); }
@@ -582,6 +583,11 @@ fn fork_plant() -> i64 {
     n = fhijo_fill(exec_buf);
     if (n < 33 || n > 65568) { return exec_fail(9); }
     r = fs_write("fhijo", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    // PIN25: regs (AXE1), los registros que vuelven a anillo 3 tras una syscall.
+    n = regs_fill(exec_buf);
+    if (n < 16 || n > 4096) { return exec_fail(9); }
+    r = fs_write("regs", exec_buf, n);
     if (r != 0) { return exec_fail(r); }
     puts("fork plant ok\n");
     return 0;

@@ -8,6 +8,23 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+PIN25, pin de Copihue v0.45.25 (`d187505`), desde v0.45.24. El árbol compila
+sin cambios de código: ninguna llamada suelta que devuelva un enum, ninguna
+sentencia que solo calcule un valor y ninguna dirección de función que
+devuelva enum, struct o slice. En el código generado cambian dos cosas. (1)
+Slots del marco en qwords enteros: en `gdt_load` y en `idt_init` el
+`DescPtr` local (10 bytes) pasa de `rbp-26` a `rbp-32`; las dos funciones
+escriben y leen el mismo struct por esa dirección y no hay otro local
+después, así que el GDTR y el IDTR cargados son los mismos. (2) El epílogo de
+`syscall fn` pone en cero `rbx`, `rsi`, `rdi`, `r8`, `r9` y `r10` antes de
+`sysret`. `sys_user` devuelve dos valores, así que `rdx` no lo pone en cero el
+compilador: lo pone el kernel, 0 salvo en wait, donde es el código o
+`WAIT_NOCODE`. Prueba nueva `regs` (AXE1, `src/user/regs.lap`, lo escribe
+`fork plant`): pone un centinela distinto en cada uno de esos registros, hace
+la syscall 28, la 0 y wait(99, 1), y los imprime. `tests/qemu_fork_test.sh`
+exige 0 en todos salvo `rax`, y en wait `(-62, -1)`. Contra v0.45.24:
+`FAIL: regs t28: rsi volvió con 5f5f000000005f07 a anillo 3, no 0 (fuga de registros tras la syscall)`.
+
 ZONAS-01, zonas tipo contenedor (estilo Solaris Zones). Manifiesto de texto,
 `zone create`/`boot`/`halt`/`list`, raíz por zona, cuota de memoria, tope
 total de CPU (`cputot`, estado `cpu-stopped`) y syscall 32 (`zone_ctl`,

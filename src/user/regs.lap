@@ -1,0 +1,165 @@
+// regs (PIN25): qué registros devuelve a anillo 3 una syscall de LapageriaOS.
+//
+// Copihue v0.45.25 pone en cero, antes de sysret, rbx, rsi, rdi, r8, r9 y
+// r10 (y rdx si la syscall fn no devuelve dos valores). sys_user devuelve
+// dos valores (rax, rdx), así que rdx es un valor devuelto: el kernel le
+// pone 0 en toda syscall salvo wait (31), donde trae el código de salida.
+// Antes (v0.45.24) anillo 3 recibía lo que el cuerpo de la syscall dejó en
+// esos registros: argumentos del usuario o datos del kernel.
+//
+// El programa reserva una vez 128 bytes de su pila (snap_begin), pone un centinela
+// distinto en cada registro (rbx, rsi, rdx, r10, r8, r9, rdi), hace la
+// syscall y guarda los registros justo después, en ese espacio reservado,
+// antes de que corra cualquier otra instrucción. Después los imprime en
+// hexadecimal de 16 dígitos:
+//
+//   regs t28 rbx=.. rsi=.. rdx=.. r10=.. r8=.. r9=.. rdi=.. rax=..
+//   regs t0  ...   syscall 0, número sin manejador: vuelve por el final de sys_user
+//   regs w31 ...   wait(pid 99) sin bloquear: (WAIT_E_NOENT -62, WAIT_NOCODE -1)
+//
+// rax es el valor devuelto y se informa para comparar. Después de la última
+// prueba el programa sale con la syscall 5, sin devolver la pila.
+//
+// Regla de centinelas: ninguno de los centinelas es 0 (lo que se exige), ni
+// un código de error del kernel, ni -1 (WAIT_NOCODE). Si un registro vuelve
+// con su centinela, el kernel no lo tocó; si vuelve con otra cosa que no es
+// 0, es un valor del kernel. Los dos son fuga; se imprimen tal cual.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+// Reserva 128 bytes bajo rsp, guarda su base en r12 y los deja en cero,
+// para que un espacio sin guardar no se confunda con un valor. Es naked y se
+// llama con call: saca la dirección de vuelta a r13 antes de bajar rsp y
+// vuelve con jmp r13, así el ret no lee el espacio reservado.
+naked fn snap_begin() {
+    asm("pop r13");
+    asm("sub rsp, 128");
+    asm("mov r12, rsp");
+    asm("mov qword [rsp+0], 0");
+    asm("mov qword [rsp+8], 0");
+    asm("mov qword [rsp+16], 0");
+    asm("mov qword [rsp+24], 0");
+    asm("mov qword [rsp+32], 0");
+    asm("mov qword [rsp+40], 0");
+    asm("mov qword [rsp+48], 0");
+    asm("mov qword [rsp+56], 0");
+    asm("jmp r13");
+}
+
+// Guarda los registros justo después de la syscall, en el espacio reservado:
+// +0 rbx, +8 rsi, +16 rdx, +24 r10, +32 r8, +40 r9, +48 rdi, +56 rax.
+naked fn t_simple(nr: i64) {
+    asm("mov rax, rdi");
+    asm("mov rbx, 0x5b5b000000000b01");
+    asm("mov rsi, 0x5151000000005102");
+    asm("mov rdx, 0x5d5d000000005d03");
+    asm("mov r10, 0x5a5a000000005a06");
+    asm("mov r8,  0x5858000000005804");
+    asm("mov r9,  0x5959000000005905");
+    asm("mov rdi, 0x5f5f000000005f07");
+    asm("syscall");
+    asm("mov [r12+0], rbx");
+    asm("mov [r12+8], rsi");
+    asm("mov [r12+16], rdx");
+    asm("mov [r12+24], r10");
+    asm("mov [r12+32], r8");
+    asm("mov [r12+40], r9");
+    asm("mov [r12+48], rdi");
+    asm("mov [r12+56], rax");
+}
+
+// wait(99, 1): sin bloquear. rdi = 99 (pid), rsi = 1 (no bloquear).
+naked fn t_wait() {
+    asm("mov rax, 31");
+    asm("mov rbx, 0x5b5b000000000b01");
+    asm("mov rsi, 1");
+    asm("mov rdx, 0x5d5d000000005d03");
+    asm("mov r10, 0x5a5a000000005a06");
+    asm("mov r8,  0x5858000000005804");
+    asm("mov r9,  0x5959000000005905");
+    asm("mov rdi, 99");
+    asm("syscall");
+    asm("mov [r12+0], rbx");
+    asm("mov [r12+8], rsi");
+    asm("mov [r12+16], rdx");
+    asm("mov [r12+24], r10");
+    asm("mov [r12+32], r8");
+    asm("mov [r12+40], r9");
+    asm("mov [r12+48], rdi");
+    asm("mov [r12+56], rax");
+}
+
+fn slot(i: i64) -> i64 {
+    let p: *i64 = rsp_base() as *i64;
+    return p[i];
+}
+
+// Base del espacio reservado, guardada por snap_begin. r12 lo conservan
+// las funciones que genera el compilador.
+naked fn rsp_base() -> i64 {
+    asm("mov rax, r12");
+}
+
+fn put_hex16(n: i64) {
+    let i: i64 = 60;
+    while (i >= 0) {
+        let d: i64 = (n >> i) & 15;
+        if (d < 10) { emit(48 + d); } else { emit(87 + d); }
+        i = i - 4;
+    }
+}
+
+fn puts_tag(tag: i64) {
+    emit('r');
+    emit('e');
+    emit('g');
+    emit('s');
+    emit(' ');
+    let t: i64 = tag;
+    while (t != 0) {
+        emit(t & 255);
+        t = t >> 8;
+    }
+}
+
+fn name(i: i64) {
+    emit(' ');
+    if (i == 0) { emit('r'); emit('b'); emit('x'); }
+    if (i == 1) { emit('r'); emit('s'); emit('i'); }
+    if (i == 2) { emit('r'); emit('d'); emit('x'); }
+    if (i == 3) { emit('r'); emit('1'); emit('0'); }
+    if (i == 4) { emit('r'); emit('8'); }
+    if (i == 5) { emit('r'); emit('9'); }
+    if (i == 6) { emit('r'); emit('d'); emit('i'); }
+    if (i == 7) { emit('r'); emit('a'); emit('x'); }
+    emit('=');
+}
+
+fn report(tag: i64) {
+    puts_tag(tag);
+    let i: i64 = 0;
+    while (i < 8) {
+        name(i);
+        put_hex16(slot(i));
+        i = i + 1;
+    }
+    emit(10);
+}
+
+naked fn _start() {
+    snap_begin();
+    t_simple(28);
+    report(0x383274);
+    t_simple(0);
+    report(0x3074);
+    t_wait();
+    report(0x313377);
+
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

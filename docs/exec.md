@@ -291,7 +291,7 @@ lectura falla por checksum y no hay proceso.
 
 ## AXE1 y `const` / `align(4096) let` desde el compilador (EX-08)
 
-Con Copihue v0.44.3 o posterior (el pin es v0.45.24), `copihue --flat 0x400000 --axe1 [--sizes] -o p.axe p.lap`
+Con Copihue v0.44.3 o posterior (el pin es v0.45.25), `copihue --flat 0x400000 --axe1 [--sizes] -o p.axe p.lap`
 escribe el AXE1 entero: 16 bytes de cabecera (magic, tamaño de la imagen u32,
 entrada u64 = dirección de `_start`) y la imagen, de 1 a 4080 bytes. `zatk`
 (`src/user/ataque.lap`) se arma así (`make`: `--sizes` se compara con
@@ -348,6 +348,18 @@ antes del `leave`, y `r11`, `rcx`, la pila de usuario y `sysret` siguen igual.
 Un proceso que vuelve por `resume_frame` (yield, el hijo de fork, un wait que
 durmió) tiene los registros del marco armado por `forge` (en 0); un wait que
 durmió vuelve a ejecutar el `syscall` y sale por `sys_user` con sus dos valores.
+
+**Registros al volver (PIN25, Copihue v0.45.25).** Después de `sysret`, anillo
+3 recibe en `rax` (y en `rdx`) lo que devolvió `sys_user`, y en `rbx`, `rsi`,
+`rdi`, `r8`, `r9` y `r10` cero: el epílogo de la `syscall fn` los pone en cero
+(hallazgo 104 de Copihue). `rcx`, `r11` y `rsp` son los del propio programa, y
+`rbp` y `r12`–`r15` vuelven como los dejó. `rdx` es el segundo valor devuelto:
+0 salvo en wait. Con v0.45.24 esos registros traían lo que el cuerpo dejó: el
+argumento del usuario que el prólogo movió, o datos del kernel (en wait(99),
+`rdi` = `0x6ff20`, una dirección de la pila de syscall). `regs`
+(`src/user/regs.lap`) lo comprueba en `tests/qemu_fork_test.sh`. Esto vale
+para la vuelta por `sysret`; un proceso que vuelve por `resume_frame` recibe
+los registros del marco que armó `forge` (arriba).
 
 **`ptr` se quitó (PIN24).** Hasta la etapa 4 era `wait(pid, ptr, flags)` y el
 kernel escribía el código en `*ptr` después de validarlo (`user_w8_ok`). Con
