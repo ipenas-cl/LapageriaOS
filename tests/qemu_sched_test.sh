@@ -26,7 +26,8 @@
 #       el padre duerme y despierta con el pid y el código 42; los bordes -60,
 #       -65 (pid 0 y -5), -62, -63 y -61 (WNOHANG), cada uno con rdx=-1. En
 #       primer plano (exec) y en una zona en segundo plano, con el shell
-#       atendiendo mientras el padre duerme.
+#       atendiendo mientras el padre duerme (con cuatro gasta en las ranuras
+#       0..3: wblk y su hijo, con su socket UDP, en las ranuras 4 y 5).
 #   (f) cierre: zone bg fin sin zone leak, nadie muerto por un fallo.
 #
 # Cada comprobación que falla deja una línea FAIL y la prueba sigue; termina
@@ -330,9 +331,24 @@ got=$(echo "$w" | sed -n 's/^wblk got=\([0-9]*\) rdx=42 child=\1$/\1/p')
 [ -n "$got" ] || bad "exec wblk: el wait bloqueante no dio el pid del hijo y 42: $(echo "$w" | grep 'got=')"
 okif "(e) exec wblk: con el hijo dormido en recv y nadie más listo, wait(-1) duerme y despierta con pid=$got y rdx=42; bordes -60, -65 (0 y -5), -62, -63, -61, cada uno con rdx=-1"
 
+# En segundo plano, con cuatro gasta en las ranuras 0..3: wblk cae en la 4 y su
+# hijo en la 5, así los sockets de una ranura >= 4 también se prueban (las
+# tablas de UDP y TCP tenían 4 dueños fijos).
+typewait "zone destroy pt" 30
+typewait "zone destroy zq" 30
+typewait "zone destroy p3" 30
+for h in h1 h2 h3 h4; do
+    mf /m/$h "name=$h" "program=gasta" "mem=16"
+    typewait "zone create /m/$h" 30
+done
 mf /m/wb "name=wb" "program=wblk" "mem=32" "ip=10.0.2.17" "syscalls=1,3,4,5,12,14,25,29,31"
-want "zone create /m/wb" "zone created 5 wb defined"
-wantbg wb 1
+want "zone create /m/wb" "zone created 6 wb defined"
+wantbg h1 1
+wantbg h2 2
+wantbg h3 3
+wantbg h4 4
+settle
+wantbg wb 5
 waitcount "wblk nohang=-61 rdx=-1" 2 100 || bad "wb: falta nohang"
 want "ticks" "ticks [0-9]*" 30
 waitcount "wblk after=-60 rdx=-1" 2 300 || bad "wb: falta after"
@@ -341,7 +357,9 @@ lt=$(lineno 'ticks [0-9]+')
 lg=$(lineno 'wblk got=[0-9]+ rdx=42 child=[0-9]+')
 [ "$lg" -gt 0 ] || bad "wb: el wait bloqueante en segundo plano no despertó con 42"
 [ "$ln" -gt 0 ] && [ "$lt" -gt "$ln" ] && [ "$lg" -gt "$lt" ] || bad "wb: el shell no contestó 'ticks' mientras el padre dormía en wait: nohang=$ln ticks=$lt got=$lg"
-okif "(e) wblk en una zona en segundo plano: el padre duerme en wait y el shell contesta 'ticks' (línea $lt, entre $ln y $lg); despierta con 42"
+has "wblk bind=-22" && bad "wb: el socket UDP de la ranura 5 dio -22"
+okif "(e) wblk en una zona en segundo plano (ranuras 4 y 5, con cuatro gasta corriendo): el padre duerme en wait y el shell contesta 'ticks' (línea $lt, entre $ln y $lg); despierta con 42"
+for h in h1 h2 h3 h4; do typewait "zone halt $h" 30; done
 settle
 
 # ---- (f) cierre ----

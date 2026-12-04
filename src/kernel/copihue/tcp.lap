@@ -1461,7 +1461,7 @@ fn tcp_do_listen(me: i64, port: i64) -> i64 {
 
 fn tcp_listen_at(me: i64, port: i64, lip: i64) -> i64 {
     if (port < 1 || port > 65535) { return 0 - 22; }
-    if (me < 0 || me > 3) { return 0 - 22; }
+    if (me < 0 || me > TCP_K1) { return 0 - 22; }
     if (tcp_find_listen(lip, port) >= 0) { return 0 - 98; }
     let fd = tcp_free_fd(me);
     if (fd < 0) { return 0 - 24; }
@@ -1515,7 +1515,7 @@ fn tcp_do_connect(me: i64, dst: i64, tmo: i64) -> i64 {
 // connect desde la IP local lip (la de la zona del proceso). Al volver a
 // entrar tras dormir, el TCB pendiente ya tiene la suya.
 fn tcp_connect_at(me: i64, dst: i64, tmo: i64, lip: i64) -> i64 {
-    if (me < 0 || me > 3) { return 0 - 22; }
+    if (me < 0 || me > TCP_K1) { return 0 - 22; }
     let t = 0 - 1;
     let fd = 0 - 1;
     if (me < NPROC && tcp_cpend[me] != 0) {
