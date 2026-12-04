@@ -215,7 +215,13 @@ viejas de zonas (`qemu_iso_test`, `qemu_zswitch_test`, `qemu_cpu_test`,
 ataques de anillo 3, `qemu_http_test`) siguen en verde.
 
 Tras el rebase sobre `89efed9` (PIN24, línea base 272 `ok`, pin v0.45.24)
-hace falta otra corrida completa: la cuenta final va aquí cuando termine.
+corrí `make all` con Copihue `40b815ea3513a5e2b1d4dc5f33441557d4142a10`
+(v0.45.24; borré `build/copihue` porque estaba en v0.45.19) y `make qemu-test`
+completo: exit 0, **285 `ok`** = 272 de PIN24 + 13 de `qemu_zones_test`,
+ningún `FAIL`, UEFI y `qemu_bigkernel_test` incluidos. Log:
+`/Users/admin/lapageriaos-work/zonas-rebased-qemu.log`. Tamaños iguales a
+los de ZONAS-01 sobre `3abaec5` (`kernel.bin` 682310 B, `.bss` 468392,
+fin `0x518eee`, `stage2.bin` 2521 B).
 
 ## Tamaños
 
