@@ -8,6 +8,15 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+Etapa 4, procesos: fork con copia (syscall 29, sin COW), exec desde anillo 3
+(30), wait (31) y exit con código (5 guarda `rdi & 255`; muerto por excepción,
+`256 + vector`), con zombis y huérfanos (`fork.lap`, `sched.lap`). Cada
+resultado tiene su código con nombre (`FORK_E_*`, `EXEC_E_*`, `WAIT_E_*`,
+`docs/exec.md`), distinto de la negación de una zona (-1). `zone fork nombre`
+habilita 3, 29, 30 y 31 en una zona. Siguen 2 ranuras de proceso. Prueba nueva
+`tests/qemu_fork_test.sh` (en `make qemu-test`; falla contra `2b0d276`):
+264 `ok`. `kernel.bin` 607634 bytes, `.bss` 467540, fin de imagen `0x5067e6`.
+
 Etapa 4, pin de Copihue v0.45.19 (`b5b3dcc`), desde v0.45.9 (salta v0.45.10 a
 v0.45.18). El árbol compila sin errores nuevos. Cambia el código generado: una
 lectura `*p` de un puntero angosto lee al ancho del tipo (`stage2`, `atk2`,
