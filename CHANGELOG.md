@@ -21,7 +21,7 @@ después, así que el GDTR y el IDTR cargados son los mismos. (2) El epílogo de
 compilador: lo pone el kernel, 0 salvo en wait, donde es el código o
 `WAIT_NOCODE`. Prueba nueva `regs` (AXE1, `src/user/regs.lap`, lo escribe
 `fork plant`): pone un centinela distinto en cada uno de esos registros, hace
-la syscall 28, la 0 y wait(99, 1), y los imprime. `tests/qemu_fork_test.sh`
+las syscalls 28, 0, 32 (zone_ctl de ZONAS-01, con op desconocida: rax = -22) y wait(99, 1), y los imprime. `tests/qemu_fork_test.sh`
 exige 0 en todos salvo `rax`, y en wait `(-62, -1)`. Contra v0.45.24:
 `FAIL: regs t28: rsi volvió con 5f5f000000005f07 a anillo 3, no 0 (fuga de registros tras la syscall)`.
 

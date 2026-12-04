@@ -16,6 +16,8 @@
 //   regs t28 rbx=.. rsi=.. rdx=.. r10=.. r8=.. r9=.. rdi=.. rax=..
 //   regs t0  ...   syscall 0, número sin manejador: vuelve por el final de sys_user
 //   regs w31 ...   wait(pid 99) sin bloquear: (WAIT_E_NOENT -62, WAIT_NOCODE -1)
+//   regs t32 ...   zone_ctl (32, ZONAS-01) con op = el centinela de rdi (fuera de
+//                  1..3): operación desconocida, rax = -22, rdx = 0
 //
 // rax es el valor devuelto y se informa para comparar. Después de la última
 // prueba el programa sale con la syscall 5, sin devolver la pila.
@@ -157,6 +159,8 @@ naked fn _start() {
     report(0x3074);
     t_wait();
     report(0x313377);
+    t_simple(32);
+    report(0x323374);
 
     rax = 5;
     rdi = 0;

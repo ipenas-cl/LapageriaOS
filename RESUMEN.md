@@ -1,6 +1,6 @@
 # PIN25: pin de Copihue v0.45.25 y prueba de registros limpios tras una syscall
 
-Rama `pin-v0.45.25`, desde `89efed9` (main, PR 74 / PIN24).
+Rama `pin-v0.45.25`, desde `89efed9` (main, PR 74 / PIN24); rebasada sobre `b55894d` (main, PR 75 / ZONAS-01).
 
 ## Línea base (`89efed9`, pin v0.45.24)
 
@@ -37,15 +37,17 @@ Rama `pin-v0.45.25`, desde `89efed9` (main, PR 74 / PIN24).
 disco por `fork plant` como `regs`. Reserva 128 bytes de su pila, guarda la
 base en `r12`, pone un centinela distinto en `rbx`, `rsi`, `rdx`, `r10`, `r8`,
 `r9` y `rdi`, hace la syscall y guarda los registros justo después (por
-`r12`, antes de cualquier otra instrucción). Tres casos:
+`r12`, antes de cualquier otra instrucción). Cuatro casos:
 
 - `t28`: cpu_ticks (28).
 - `t0`: syscall 0, sin manejador; vuelve por el final de `sys_user`.
 - `w31`: wait(99, 1), sin bloquear: `(-62, -1)` = (WAIT_E_NOENT, WAIT_NOCODE).
   Aquí `rdi` = 99 y `rsi` = 1 son argumentos, no centinelas.
+- `t32`: zone_ctl (32, ZONAS-01) con op = el centinela de `rdi`, fuera de 1..3:
+  operación desconocida, `rax` = -22 y `rdx` = 0. No toca ninguna zona.
 
 `tests/qemu_fork_test.sh` (sección 7) exige 0 en `rbx rsi rdx r10 r8 r9 rdi`
-en `t28` y `t0`, y en `w31` 0 en `rbx rsi r10 r8 r9 rdi` con `rax` = -62 y
+en `t28`, `t0` y `t32`, y en `w31` 0 en `rbx rsi r10 r8 r9 rdi` con `rax` = -62 y
 `rdx` = -1.
 
 Salida con v0.45.25 (pasa):
@@ -53,12 +55,14 @@ Salida con v0.45.25 (pasa):
     regs t28 rbx=0000000000000000 rsi=0000000000000000 rdx=0000000000000000 r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=000000000000000c
     regs t0 rbx=0000000000000000 rsi=0000000000000000 rdx=0000000000000000 r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=0000000000000000
     regs w31 rbx=0000000000000000 rsi=0000000000000000 rdx=ffffffffffffffff r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=ffffffffffffffc2
+    regs t32 rbx=0000000000000000 rsi=0000000000000000 rdx=0000000000000000 r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=ffffffffffffffea
 
 Salida del mismo árbol compilado con v0.45.24 (falla):
 
     regs t28 rbx=0000000000000000 rsi=5f5f000000005f07 rdx=0000000000000000 r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=000000000000001c rax=000000000000000d
     regs t0 rbx=0000000000000000 rsi=5f5f000000005f07 rdx=0000000000000000 r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=0000000000000000 rax=0000000000000000
     regs w31 rbx=0000000000000000 rsi=ffffffffffffffc2 rdx=ffffffffffffffff r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=000000000006ff20 rax=ffffffffffffffc2
+    regs t32 rbx=0000000000000000 rsi=5f5f000000005f07 rdx=0000000000000000 r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=5f5f000000005f07 rax=ffffffffffffffea
 
     FAIL: regs t28: rsi volvió con 5f5f000000005f07 a anillo 3, no 0 (fuga de registros tras la syscall)
 
@@ -75,15 +79,15 @@ del kernel son los dos fuga, y se imprimen tal cual.
 
 ## Cuenta de `ok` y tamaños
 
-| | línea base (`89efed9`, v0.45.24) | PIN25 (v0.45.25) |
-|---|---|---|
-| `make qemu-test` | 272 `ok` | 273 `ok`, exit 0, ningún `FAIL` |
-| `kernel.bin` | 656800 | 664997 (+8197) |
-| `.bss` | 467540 | 467540 |
-| fin de imagen | `0x5127f4` | `0x5147f9` |
-| `stage2.bin` | 2521 | 2521 |
+| | antes de zonas (`89efed9`, v0.45.24) | PIN25 antes del rebase | main con zonas (`b55894d`, v0.45.24) | PIN25 rebasado (v0.45.25) |
+|---|---|---|---|---|
+| `make qemu-test` | 272 `ok` | 273 `ok` | 285 `ok` | 286 `ok`, exit 0, ningún `FAIL` |
+| `kernel.bin` | 656800 | 664997 (+8197) | 682310 | 690507 (+8197) |
+| `.bss` | 467540 | 467540 | 468392 | 468392 |
+| fin de imagen | `0x5127f4` | `0x5147f9` | `0x518eee` | `0x51aef3` |
+| `stage2.bin` | 2521 | 2521 | 2521 | 2521 |
 
-El kernel crece por la imagen `regs` embebida (AXE1 de 1394 B; el `.lap` que
+El kernel crece por la imagen `regs` embebida (AXE1 de 1418 B con el caso t32; el `.lap` que
 la embebe son ~8 KB de escrituras).
 
 ## Límites
