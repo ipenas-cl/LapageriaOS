@@ -1,0 +1,635 @@
+// Etapa 4: fork con copia, exec desde anillo 3, wait y exit con código.
+//
+// Syscalls nuevas (las viejas no cambian de número):
+//   29 fork()                 hijo: 0; padre: pid del hijo; o FORK_E_*
+//   30 exec(nombre)           no vuelve si sale bien; o EXEC_E_*
+//   31 wait(pid, ptr, flags)  pid del hijo recogido; o WAIT_E_*
+// y la 5 (exit) ahora guarda rdi & 255 como código de salida.
+//
+// Ranuras: sigue habiendo 2 (sched.lap). Las pilas de anillo 0 de cada ranura
+// son fijas en la RAM baja, con una página de guarda debajo de cada una (VM-01,
+// nx.lap kguard_va): 0x58000..0x90000 está lleno. Más ranuras piden mover esas
+// pilas y sus guardas. Con 2, conviven un padre y un hijo; un segundo fork con
+// el hijo vivo o zombi da FORK_E_NOSLOT.
+//
+// Estados de proc_state: 0 libre, 1 listo, 2 corriendo, 3 saliendo, 4 dormido
+// en recv (UDP/TCP), 5 zombi (salió y su padre no lo recogió), 6 en wait.
+//
+// Cada resultado dice una sola cosa (sshhole, docs/seguridad.md). Los códigos
+// no se pisan con los de otras syscalls: -1 sigue siendo "la zona lo niega"
+// (zone_gate), -2 escape de zona, -3/-9/-11/-12/-16/-22 los de zone.lap.
+
+// Las tres syscalls desde fuera del planificador (la demo `user`).
+const SYS_E_CTX = -39;
+
+// fork: no hubo marco libre en el PMM (pmm_last_err == PMM_E_NOMEM).
+const FORK_E_NOMEM = -40;
+// fork: la otra ranura está ocupada (proceso vivo o zombi sin recoger).
+const FORK_E_NOSLOT = -41;
+// fork: la zona del padre llegó a su tope de páginas (PMM_E_QUOTA).
+const FORK_E_QUOTA = -42;
+// fork: la zona del padre llegó a su tope de procesos (zone_acquire).
+const FORK_E_NPROC = -43;
+// fork: el mapa del hijo falló por otra cosa que memoria (no debería pasar:
+// el hijo tiene las mismas tablas y páginas que el padre).
+const FORK_E_MAP = -44;
+
+// exec: el archivo no está.
+const EXEC_E_NOENT = -50;
+// exec: la cabecera no es AXE1/AXE2 válida (magic, entrada, tamaños que no cierran).
+const EXEC_E_FORMAT = -51;
+// exec: la cabecera pide más de lo que cabe (AXE1 > 4080 B, AXE2 > 64 KiB).
+const EXEC_E_TOOBIG = -52;
+// exec: el CRC de un bloque del archivo no cierra.
+const EXEC_E_CORRUPT = -53;
+// exec: no hubo marcos para la imagen nueva.
+const EXEC_E_NOMEM = -54;
+// exec: el puntero del nombre no es memoria legible del proceso.
+const EXEC_E_FAULT = -55;
+// exec: otro error del sistema de archivos (disco, no es un archivo, ...).
+const EXEC_E_IO = -56;
+// exec: la zona llegó a su tope de páginas al armar la imagen nueva.
+const EXEC_E_QUOTA = -57;
+// exec: el nombre está vacío o no termina en 0 dentro de 16 bytes.
+const EXEC_E_NAME = -58;
+
+// wait: el que llama no tiene hijos (wait(-1)).
+const WAIT_E_NOCHILD = -60;
+// wait: el hijo existe y sigue vivo, con flags & 1 (no bloquear), o sin otro
+// proceso que pueda correr mientras se espera.
+const WAIT_E_ALIVE = -61;
+// wait: ningún proceso (vivo o zombi) tiene ese pid.
+const WAIT_E_NOENT = -62;
+// wait: el pid existe pero no es hijo del que llama.
+const WAIT_E_NOTCHILD = -63;
+// wait: ptr no es memoria escribible del proceso.
+const WAIT_E_FAULT = -64;
+// wait: pid 0 o menor que -1.
+const WAIT_E_ARG = -65;
+
+// Código de salida de un proceso muerto por una excepción: 256 + vector. Un
+// exit normal guarda solo los 8 bits bajos, así que no se confunden.
+const EXIT_KILLED = 256;
+
+let proc_ppid: [i64; 2];
+let proc_xcode: [i64; 2];
+// Pids de fork: 3, 4, ... (1 y 2 son los de las ranuras armadas por el shell).
+let next_pid: i64 = 3;
+let fork_buf: [u8; 4096];
+let fork_root: i64 = 0;
+// exec desde anillo 3: las páginas de la imagen vieja mientras se arma la nueva.
+let ux_old: [i64; 32];
+
+// ---- punteros de usuario ----
+
+// 1 si va está mapeada en las tablas del proceso actual con P y U (y W si
+// write). Va además de uptr_range_ok (udp.lap), que mira las regiones.
+fn user_page_ok(va: i64, write: i64) -> i64 {
+    if (va < 0x400000 || va >= 0x800000000000) { return 0; }
+    let e = nx_leaf(proc_pml4[cur_i], va);
+    if ((e & 1) == 0 || (e & 4) == 0) { return 0; }
+    if (write != 0 && (e & 2) == 0) { return 0; }
+    return 1;
+}
+
+fn user_w8_ok(p: i64) -> i64 {
+    if (uptr_range_ok(p, 8, 1) == 0) { return 0; }
+    if (user_page_ok(p, 1) == 0 || user_page_ok(p + 7, 1) == 0) { return 0; }
+    return 1;
+}
+
+// ---- ranuras, padres e hijos ----
+
+// Pilas de anillo 0 y de syscall de la ranura (las mismas de proc_begin).
+fn proc_stacks(pi: i64) -> i64 {
+    if (pi == 0) {
+        proc_rsp0[0] = 0x60000;
+        proc_sys[0] = 0x70000;
+    } else {
+        proc_rsp0[1] = 0x68000;
+        proc_sys[1] = 0x78000;
+    }
+    return 0;
+}
+
+// Ranura del proceso vivo (1, 2, 4, 6) que es padre de pi, o -1.
+fn parent_slot(pi: i64) -> i64 {
+    let pp = proc_ppid[pi];
+    if (pp == 0) { return 0 - 1; }
+    let i = 0;
+    while (i < 2) {
+        let st = proc_state[i];
+        if (i != pi && proc_pid[i] == pp && (st == 1 || st == 2 || st == 4 || st == 6)) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Ranura con ese pid, viva o zombi, o -1.
+fn pid_slot(pid: i64) -> i64 {
+    let i = 0;
+    while (i < 2) {
+        if (proc_state[i] != 0 && proc_pid[i] == pid) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Un hijo de me: zombi si zombie != 0, cualquiera si no. -1 si no hay.
+fn child_slot(me: i64, zombie: i64) -> i64 {
+    let mine = proc_pid[me];
+    let i = 0;
+    while (i < 2) {
+        let st = proc_state[i];
+        if (i != me && st != 0 && proc_ppid[i] == mine) {
+            if (zombie == 0 || st == 5) { return i; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// release_proc: los hijos de pi quedan huérfanos. Un zombi se libera (nadie
+// lo va a recoger); uno vivo se libera solo al salir.
+fn orphan_children(pi: i64) -> i64 {
+    let mine = proc_pid[pi];
+    let i = 0;
+    while (i < 2) {
+        if (i != pi && proc_state[i] != 0 && proc_ppid[i] == mine) {
+            if (proc_state[i] == 5) { proc_state[i] = 0; }
+            proc_ppid[i] = 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// De vuelta al shell no queda nadie que recoja: los zombis se liberan.
+fn reap_all() -> i64 {
+    let i = 0;
+    while (i < 2) {
+        if (proc_state[i] == 5) {
+            proc_state[i] = 0;
+            proc_ppid[i] = 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---- fork ----
+
+fn fork_pmm_err() -> i64 {
+    if (pmm_last_err == PMM_E_QUOTA) { return FORK_E_QUOTA; }
+    if (pmm_last_err == PMM_E_NOMEM) { return FORK_E_NOMEM; }
+    return FORK_E_MAP;
+}
+
+// Una página de usuario va del padre al hijo ci. e es la hoja del padre. El
+// marco nuevo entra escribible, se copia por fork_buf (lectura con las tablas
+// del padre, escritura con las del hijo) y luego toma los permisos del padre.
+fn fork_page(ci: i64, va: i64, e: i64) -> i64 {
+    let pa = take_page(ci, 0);
+    if (pa == 0) { return fork_pmm_err(); }
+    let r = map_in(proc_pml4[ci], va, pa, 7 | pte_nx_bit());
+    if (r == MAP_E_NOMEM) { return fork_pmm_err(); }
+    if (r != MAP_OK) { return FORK_E_MAP; }
+    if (last_alloc_pt != 0) {
+        if (track(ci, last_alloc_pt) == 0) { return FORK_E_MAP; }
+    }
+    let src: *u64 = va as *u64;
+    let buf: *u64 = fork_buf as *u64;
+    let i = 0;
+    while (i < 512) {
+        buf[i] = src[i];
+        i = i + 1;
+    }
+    write_cr3(proc_pml4[ci]);
+    let dst: *u64 = va as *u64;
+    i = 0;
+    while (i < 512) {
+        dst[i] = buf[i];
+        i = i + 1;
+    }
+    write_cr3(fork_root);
+    // P, W, U, PWT, PCD, PAT y G de la hoja del padre, y NX; sin A ni D.
+    let flags = (e & 0x19F) | (e & pte_nx_bit());
+    if (protect_in(proc_pml4[ci], va, flags) != MAP_OK) { return FORK_E_MAP; }
+    return 0;
+}
+
+fn fork_pt(ci: i64, pt: i64, base: i64) -> i64 {
+    let p: *u64 = pt as *u64;
+    let d = 0;
+    while (d < 512) {
+        let e: i64 = p[d];
+        if ((e & 1) != 0 && (e & 4) != 0) {
+            let r = fork_page(ci, base + (d << 12), e);
+            if (r != 0) { return r; }
+        }
+        d = d + 1;
+    }
+    return 0;
+}
+
+// Solo las entradas con bit de usuario: PD[0] de la mitad baja (la RAM baja
+// del kernel, low_pd_entry) no lo tiene y no se copia.
+fn fork_pd(ci: i64, pd: i64, base: i64) -> i64 {
+    let p: *u64 = pd as *u64;
+    let c = 0;
+    while (c < 512) {
+        let e: i64 = p[c];
+        if ((e & 1) != 0 && (e & 4) != 0 && (e & 128) == 0) {
+            let r = fork_pt(ci, pte_pa(e), base + (c << 21));
+            if (r != 0) { return r; }
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
+fn fork_pdpt(ci: i64, pdpt: i64, base: i64) -> i64 {
+    let p: *u64 = pdpt as *u64;
+    let b = 0;
+    while (b < 512) {
+        let e: i64 = p[b];
+        if ((e & 1) != 0 && (e & 4) != 0 && (e & 128) == 0) {
+            let r = fork_pd(ci, pte_pa(e), base + (b << 30));
+            if (r != 0) { return r; }
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+// Recorre la mitad baja (PML4[0..255]) del padre pp y copia cada hoja de
+// usuario al hijo ci. La mitad alta del hijo es la compartida (attach_half).
+fn fork_space(pp: i64, ci: i64) -> i64 {
+    let p: *u64 = proc_pml4[pp] as *u64;
+    let a = 0;
+    while (a < 256) {
+        let e: i64 = p[a];
+        if ((e & 1) != 0 && (e & 4) != 0) {
+            let r = fork_pdpt(ci, pte_pa(e), a << 39);
+            if (r != 0) { return r; }
+        }
+        a = a + 1;
+    }
+    return 0;
+}
+
+// Syscall 29. El hijo es una copia del padre: las mismas páginas de usuario
+// (copiadas, no compartidas; sin COW), la misma zona, las mismas regiones
+// (proc_io, proc_uva, ...) y la salida por líneas si el padre la tiene. No
+// hereda sockets. Arranca en la instrucción que sigue al `syscall`, con la
+// misma pila y rbp, y rax = 0.
+fn sys_fork() -> i64 {
+    if (sched_on == 0) { return SYS_E_CTX; }
+    let pp = cur_i;
+    let ci = 1 - pp;
+    if (proc_state[ci] != 0) { return FORK_E_NOSLOT; }
+    let z = proc_zone[pp];
+    if (zone_acquire(z) != 0) { return FORK_E_NPROC; }
+    proc_held[ci] = 1;
+    proc_zone[ci] = z;
+    proc_pid[ci] = next_pid;
+    next_pid = next_pid + 1;
+    proc_ppid[ci] = proc_pid[pp];
+    proc_xcode[ci] = 0;
+    proc_stacks(ci);
+    proc_npages[ci] = 0;
+    proc_ksp[ci] = 0;
+    proc_rec0[ci] = 0;
+    proc_rec1[ci] = 0;
+    proc_faults[ci] = 0;
+    uline_n[ci] = 0;
+    proc_lbuf[ci] = proc_lbuf[pp];
+    proc_io[ci] = proc_io[pp];
+    proc_ihi[ci] = proc_ihi[pp];
+    proc_wlo[ci] = proc_wlo[pp];
+    proc_stk[ci] = proc_stk[pp];
+    proc_uva[ci] = proc_uva[pp];
+    udp_release(ci);
+    tcp_release(ci);
+    // Marca la ranura como tomada mientras se arma (release_proc la deja en 0).
+    proc_state[ci] = 3;
+    charge_zone = z;
+    let r = 0;
+    if (proc_tables(ci) == 0) { r = fork_pmm_err(); }
+    if (r == 0) {
+        fork_root = proc_pml4[pp];
+        r = fork_space(pp, ci);
+        write_cr3(proc_pml4[pp]);
+    }
+    charge_zone = 0;
+    if (r != 0) {
+        release_proc(ci);
+        proc_ppid[ci] = 0;
+        return r;
+    }
+    read_user_ctx();
+    let urbp = user_rbp();
+    forge(ci, uctx_rip, uctx_rsp, uctx_rfl | 0x202);
+    let fr: *u64 = proc_ksp[ci] as *u64;
+    fr[10] = urbp;
+    proc_state[ci] = 1;
+    return proc_pid[ci];
+}
+
+// ---- wait ----
+
+// Duerme a me (estado 6) y pasa a q. Al despertar, el proceso vuelve a
+// ejecutar el `syscall` de wait con los mismos argumentos (como udp_park).
+fn wait_park(me: i64, q: i64, pid: i64, ptr: i64, flags: i64) -> i64 {
+    read_user_ctx();
+    let urbp = user_rbp();
+    forge(me, uctx_rip - 2, uctx_rsp, uctx_rfl | 0x202);
+    let fr: *u64 = proc_ksp[me] as *u64;
+    fr[14] = 31;
+    fr[8] = pid;
+    fr[9] = ptr;
+    fr[12] = flags;
+    fr[10] = urbp;
+    switch_to(q);
+    proc_state[me] = 6;
+    resume_frame();
+    return 0;
+}
+
+// Syscall 31. pid > 0 es ese hijo; -1 es cualquiera (un zombi primero). Con
+// un zombi: escribe su código en *ptr (si ptr no es 0), libera la ranura y
+// devuelve su pid. Con el hijo vivo: WAIT_E_ALIVE si flags & 1; si no, duerme
+// hasta que un hijo salga y vuelve a mirar.
+fn sys_wait(pid: i64, ptr: i64, flags: i64) -> i64 {
+    if (sched_on == 0) { return SYS_E_CTX; }
+    if (pid == 0 || pid < 0 - 1) { return WAIT_E_ARG; }
+    if (ptr != 0 && user_w8_ok(ptr) == 0) { return WAIT_E_FAULT; }
+    let me = cur_i;
+    let s = 0 - 1;
+    if (pid > 0) {
+        s = pid_slot(pid);
+        if (s < 0) { return WAIT_E_NOENT; }
+        if (s == me || proc_ppid[s] != proc_pid[me]) { return WAIT_E_NOTCHILD; }
+    } else {
+        s = child_slot(me, 1);
+        if (s < 0) { s = child_slot(me, 0); }
+        if (s < 0) { return WAIT_E_NOCHILD; }
+    }
+    if (proc_state[s] == 5) {
+        let cp = proc_pid[s];
+        if (ptr != 0) {
+            let q: *i64 = ptr as *i64;
+            q[0] = proc_xcode[s];
+        }
+        proc_state[s] = 0;
+        proc_ppid[s] = 0;
+        return cp;
+    }
+    if ((flags & 1) != 0) { return WAIT_E_ALIVE; }
+    let q = other_runnable(me);
+    // Nadie más puede correr (el hijo duerme en recv): no hay a quién ceder.
+    if (q < 0 || proc_ksp[q] == 0) { return WAIT_E_ALIVE; }
+    return wait_park(me, q, pid, ptr, flags);
+}
+
+// ---- exec desde anillo 3 ----
+
+// Copia el nombre de usuario p a zone_raw (16 bytes, con el 0). Cada byte se
+// valida antes de leerlo.
+fn uexec_name(p: i64) -> i64 {
+    let i = 0;
+    while (i < 16) {
+        zone_raw[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 16) {
+        let a = p + i;
+        if (uptr_range_ok(a, 1, 0) == 0 || user_page_ok(a, 0) == 0) { return EXEC_E_FAULT; }
+        let b: *u8 = a as *u8;
+        let c: i64 = b[0];
+        c = c & 255;
+        if (c == 0) {
+            if (i == 0) { return EXEC_E_NAME; }
+            return 0;
+        }
+        zone_raw[i] = c as u8;
+        i = i + 1;
+    }
+    return EXEC_E_NAME;
+}
+
+// exec_hdr dijo "tamaño malo" (1): demasiado grande o solo mal formado.
+fn uexec_size_err() -> i64 {
+    let kind = exec_magic();
+    let h: *Axe = axe_of(exec_buf);
+    let sz: i64 = h.size;
+    if (kind == 1 && sz > 4080) { return EXEC_E_TOOBIG; }
+    if (kind == 2) {
+        let h2: *Axe2 = axe2_of(exec_buf);
+        let mem: i64 = h2.mem;
+        if (sz > 65536 || mem > 65536) { return EXEC_E_TOOBIG; }
+    }
+    return EXEC_E_FORMAT;
+}
+
+// Lee zone_path y deja la imagen en la ranura 0 de exec (exec_code, ex_*).
+// 0 o un EXEC_E_*. No imprime.
+fn uexec_load() -> i64 {
+    let n = fs_read(zone_path, exec_buf, 65568);
+    if (n < 0) {
+        if (n == 0 - 7) { return EXEC_E_NOENT; }
+        if (n == 0 - 5) { return EXEC_E_CORRUPT; }
+        return EXEC_E_IO;
+    }
+    let e = exec_hdr(n);
+    if (e == 1) { return uexec_size_err(); }
+    if (e != 0) { return EXEC_E_FORMAT; }
+    exec_take();
+    return 0;
+}
+
+fn uexec_pmm_err() -> i64 {
+    if (pmm_last_err == PMM_E_QUOTA) { return EXEC_E_QUOTA; }
+    return EXEC_E_NOMEM;
+}
+
+// Syscall 30. Arma la imagen nueva en tablas nuevas mientras la vieja sigue
+// entera; si algo falla, se devuelven las páginas nuevas y el proceso sigue
+// con su imagen y su pila. Si sale bien: CR3 nuevo, las páginas viejas (imagen,
+// pila, E/S, las de la syscall 8 y las tablas) vuelven al PMM, mismo pid, misma
+// zona, pila nueva en cero, y el proceso arranca en la entrada del archivo.
+fn sys_exec(uname: i64) -> i64 {
+    if (sched_on == 0) { return SYS_E_CTX; }
+    let pi = cur_i;
+    let r = uexec_name(uname);
+    if (r != 0) { return r; }
+    let z = proc_zone[pi];
+    let g = zone_resolve(z);
+    if (g != 0) { return g; }
+    r = uexec_load();
+    if (r != 0) { return r; }
+    // Lo viejo, aparte.
+    let oldn = proc_npages[pi];
+    let i = 0;
+    while (i < oldn) {
+        ux_old[i] = proc_pages[pi * 32 + i];
+        i = i + 1;
+    }
+    let old_root = proc_pml4[pi];
+    let o_io = proc_io[pi];
+    let o_ihi = proc_ihi[pi];
+    let o_wlo = proc_wlo[pi];
+    let o_stk = proc_stk[pi];
+    let o_uva = proc_uva[pi];
+    proc_npages[pi] = 0;
+    proc_io[pi] = 0;
+    proc_ihi[pi] = 0;
+    proc_wlo[pi] = 0;
+    proc_stk[pi] = 0;
+    proc_uva[pi] = 0;
+    charge_zone = z;
+    let ok = proc_tables(pi);
+    if (ok != 0) {
+        if (ex_kind[0] == 2) {
+            ok = image_fill(pi, exec_code as i64, ex_sz[0], ex_text[0], ex_mem[0]);
+        } else {
+            build_guard = 1;
+            ok = legacy_fill(pi, exec_code as i64, ex_sz[0], 0);
+            build_guard = 0;
+        }
+    }
+    if (ok == 0) {
+        r = uexec_pmm_err();
+        // Las páginas nuevas vuelven; la imagen vieja queda como estaba.
+        write_cr3(old_root);
+        let k = 0;
+        let nn = proc_npages[pi];
+        while (k < nn) {
+            free_page(proc_pages[pi * 32 + k]);
+            k = k + 1;
+        }
+        charge_zone = 0;
+        i = 0;
+        while (i < oldn) {
+            proc_pages[pi * 32 + i] = ux_old[i];
+            i = i + 1;
+        }
+        proc_npages[pi] = oldn;
+        proc_pml4[pi] = old_root;
+        proc_io[pi] = o_io;
+        proc_ihi[pi] = o_ihi;
+        proc_wlo[pi] = o_wlo;
+        proc_stk[pi] = o_stk;
+        proc_uva[pi] = o_uva;
+        proc_state[pi] = 2;
+        return r;
+    }
+    write_cr3(proc_pml4[pi]);
+    let f = 0;
+    i = 0;
+    while (i < oldn) {
+        if (free_page(ux_old[i]) == PMM_OK) { f = f + 1; }
+        i = i + 1;
+    }
+    charge_zone = 0;
+    uline_flush(pi);
+    putc('\n');
+    puts("uexec pid=");
+    put_int(proc_pid[pi]);
+    puts(" old=");
+    put_int(oldn);
+    puts(" freed=");
+    put_int(f);
+    puts("\n");
+    proc_rec0[pi] = 0;
+    proc_rec1[pi] = 0;
+    proc_faults[pi] = 0;
+    let top = 0x413000;
+    if (ex_kind[0] != 2) { top = 0x410000; }
+    forge(pi, ex_ent[0], top, 0x202);
+    proc_state[pi] = 2;
+    saved_ksp = proc_ksp[pi];
+    resume_frame();
+    return 0;
+}
+
+// ---- shell: `fork plant|nomem|free` ----
+
+// Escribe fork, fwait, fexec y fhijo (AXE2 del compilador) en la raíz.
+fn fork_plant() -> i64 {
+    let n = fork_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    let r = fs_write("fork", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    n = fwait_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    r = fs_write("fwait", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    n = fexec_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    r = fs_write("fexec", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    n = fhijo_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    r = fs_write("fhijo", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    puts("fork plant ok\n");
+    return 0;
+}
+
+// `fork nomem`: arma `fork` del disco, vacía el pool del PMM (pmm_edge_drain)
+// y lo corre. Su fork tiene que dar FORK_E_NOMEM y el padre tiene que seguir.
+// Al volver, los marcos tomados vuelven al pool.
+fn fork_nomem() -> i64 {
+    fs_copy(fs_name, "fork", 5);
+    build_zone = 0;
+    charge_zone = 0;
+    let entry = exec_prepare();
+    if (entry == 0) { return 0; }
+    let iflags: u64 = irq_save();
+    if (shared_init() == 0) {
+        irq_restore(iflags);
+        return exec_fail(6);
+    }
+    if (exec_build(0, 0) == 0) {
+        write_cr3(0x1000);
+        release_proc(0);
+        irq_restore(iflags);
+        return exec_fail(6);
+    }
+    let before = pmm_free;
+    let taken = pmm_edge_drain();
+    puts("fork nomem drained=");
+    put_int(taken);
+    puts(" free=");
+    put_int(pmm_free);
+    puts("\n");
+    sched_go();
+    let back = pmm_edge_refill();
+    irq_restore(iflags);
+    puts("fork nomem refill=");
+    put_int(back);
+    puts("\n");
+    if (back == taken && pmm_edge_dup == 0) { puts("fork nomem ok\n"); }
+    else { puts("fork nomem fail\n"); }
+    return before;
+}
+
+fn cmd_fork() -> i64 {
+    let pos = fs_scan(4, fs_name);
+    if (pos < 0 || fs_name[0] == 0) {
+        puts("usage: fork plant|nomem|free\n");
+        return 0;
+    }
+    if (exec_is("plant")) { return fork_plant(); }
+    if (exec_is("nomem")) { return fork_nomem(); }
+    if (exec_is("free")) {
+        puts("fork pmm free=");
+        put_int(pmm_free);
+        puts("\n");
+        return 0;
+    }
+    puts("usage: fork plant|nomem|free\n");
+    return 0;
+}

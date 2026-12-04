@@ -1,0 +1,84 @@
+// La imagen que pone `fexec` con exec (etapa 4). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o fhijo.axe fhijo.lap
+//
+// Imprime `fhijo ok`, su pid (tiene que ser el mismo de fexec), su dato
+// inicial (44, del archivo) y el byte del fondo de su pila (0x412000): fexec
+// dejó ahí 0x5A antes del exec, y la pila nueva tiene que estar en cero.
+// Sale con 0. Sin cadenas.
+
+let gv: i64 = 44;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+// `fhijo <tag>=N`: hasta 8 letras en un entero (la primera en el byte bajo).
+fn line(tag: i64, n: i64) {
+    emit('f');
+    emit('h');
+    emit('i');
+    emit('j');
+    emit('o');
+    emit(' ');
+    let t: i64 = tag;
+    while (t != 0) {
+        emit(t & 255);
+        t = t >> 8;
+    }
+    emit('=');
+    put_num(n);
+    emit(10);
+}
+
+fn fhijo_main() {
+    emit('f');
+    emit('h');
+    emit('i');
+    emit('j');
+    emit('o');
+    emit(' ');
+    emit('o');
+    emit('k');
+    emit(10);
+    let me: i64 = syscall(3);
+    // "pid", "val", "stack"
+    line(0x646970, me);
+    line(0x6c6176, gv);
+    let p: *u8 = 0x412000 as *u8;
+    let b: i64 = p[0];
+    line(0x6b63617473, b & 255);
+}
+
+naked fn _start() {
+    fhijo_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

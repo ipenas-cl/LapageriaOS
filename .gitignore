@@ -22,6 +22,10 @@ src/kernel/copihue/tcpmulti_img.lap
 src/kernel/copihue/tcphog_img.lap
 src/kernel/copihue/tcpsnd_img.lap
 src/kernel/copihue/traza_img.lap
+src/kernel/copihue/fork_img.lap
+src/kernel/copihue/fwait_img.lap
+src/kernel/copihue/fexec_img.lap
+src/kernel/copihue/fhijo_img.lap
 
 *.o
 *.img

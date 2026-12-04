@@ -405,6 +405,13 @@ fn exec_prepare() -> i64 {
         puts("exec bad magic\n");
         return 0;
     }
+    return exec_take();
+}
+
+// Pasa la imagen que validó exec_hdr de exec_buf a exec_code y deja su
+// descriptor en la ranura 0. Devuelve la entrada. exec_prepare y exec desde
+// anillo 3 (fork.lap, uexec_load) la usan.
+fn exec_take() -> i64 {
     let kind = hd_kind;
     let sz = hd_sz;
     let text = hd_text;

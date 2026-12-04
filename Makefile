@@ -144,7 +144,7 @@ QEMU_CPU = -cpu qemu64
 # existir antes de esas reglas: si no, la etapa 1 y la etapa 2 no esperan
 # al compilador (el CI de la etapa 2 falló así la primera vez).
 COPIHUE_REPO   ?= https://github.com/ipenas-cl/copihue.git
-COPIHUE_COMMIT ?= v0.45.9
+COPIHUE_COMMIT ?= v0.45.19
 COPIHUE_DIR     = $(BUILD_DIR)/copihue
 COPIHUE       ?= $(COPIHUE_DIR)/copihue
 
@@ -171,6 +171,11 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/cal_img.lap \
                      $(KERNEL_SRC)/copihue/chk_img.lap \
                      $(KERNEL_SRC)/copihue/exec.lap \
+                     $(KERNEL_SRC)/copihue/fork_img.lap \
+                     $(KERNEL_SRC)/copihue/fwait_img.lap \
+                     $(KERNEL_SRC)/copihue/fexec_img.lap \
+                     $(KERNEL_SRC)/copihue/fhijo_img.lap \
+                     $(KERNEL_SRC)/copihue/fork.lap \
                      $(KERNEL_SRC)/copihue/zone_img.lap \
                      $(KERNEL_SRC)/copihue/atk_img.lap \
                      $(KERNEL_SRC)/copihue/par_img.lap \
@@ -364,6 +369,40 @@ $(CHK_IMG): src/user/chk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --checked --sizes -o $(CHK_AXE) src/user/chk.lap > $(CHK_SIZES)
 	scripts/chksizes.sh $(CHK_SIZES) data=8 bss=0 text_bytes=4096 image=4104 entry=0x400000 data_at=0x401000
 	scripts/mkaxe.sh -a $(CHK_AXE) $@ chk_fill
+
+# Etapa 4: fork, wait y exec desde anillo 3. Cuatro AXE2 del compilador:
+# fork (fork con copia y wait), fwait (los bordes de wait), fexec (exec que
+# falla y exec de fhijo) y fhijo (la imagen nueva). `fork plant` los escribe
+# en el disco; tests/qemu_fork_test.sh los corre. Los datos (`let` con valor)
+# van en la página que sigue al texto: data_at=0x401000.
+FORK_AXE = $(BUILD_DIR)/fork.axe
+FORK_IMG = $(KERNEL_SRC)/copihue/fork_img.lap
+FWAIT_AXE = $(BUILD_DIR)/fwait.axe
+FWAIT_IMG = $(KERNEL_SRC)/copihue/fwait_img.lap
+FEXEC_AXE = $(BUILD_DIR)/fexec.axe
+FEXEC_IMG = $(KERNEL_SRC)/copihue/fexec_img.lap
+FHIJO_AXE = $(BUILD_DIR)/fhijo.axe
+FHIJO_IMG = $(KERNEL_SRC)/copihue/fhijo_img.lap
+
+$(FORK_IMG): src/user/fork.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FORK_AXE) src/user/fork.lap > $(BUILD_DIR)/fork.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/fork.sizes entry=0x400000 data_at=0x401000 data=16
+	scripts/mkaxe.sh -a $(FORK_AXE) $@ fork_fill
+
+$(FWAIT_IMG): src/user/fwait.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FWAIT_AXE) src/user/fwait.lap > $(BUILD_DIR)/fwait.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/fwait.sizes entry=0x400000 data_at=0x401000 data=8
+	scripts/mkaxe.sh -a $(FWAIT_AXE) $@ fwait_fill
+
+$(FEXEC_IMG): src/user/fexec.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FEXEC_AXE) src/user/fexec.lap > $(BUILD_DIR)/fexec.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/fexec.sizes entry=0x400000 data_at=0x401000 data=64
+	scripts/mkaxe.sh -a $(FEXEC_AXE) $@ fexec_fill
+
+$(FHIJO_IMG): src/user/fhijo.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FHIJO_AXE) src/user/fhijo.lap > $(BUILD_DIR)/fhijo.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/fhijo.sizes entry=0x400000 data_at=0x401000 data=8
+	scripts/mkaxe.sh -a $(FHIJO_AXE) $@ fhijo_fill
 
 # Programa de la zona. Misma cabecera AXE1; zone plant lo escribe como ztest.
 ZONE_BIN = $(BUILD_DIR)/zona.bin
@@ -606,6 +645,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ata_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -643,6 +683,11 @@ qemu-ahci-test: $(OS_IMAGE)
 # HR-03: disk y fs sobre el disco SATA por blk (tests/qemu_ahci_fs_test.sh).
 qemu-ahci-fs-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
+
+# Etapa 4: fork, wait y exec desde anillo 3 (tests/qemu_fork_test.sh).
+.PHONY: qemu-fork-test
+qemu-fork-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
 
 # Solo scripts/mkaxe.sh (EX-02): cabeceras AXE1 y AXE2, relleno, bss y rechazos.
 # No arranca QEMU.

@@ -670,14 +670,14 @@ fn zone_net(pos: i64) -> i64 {
 // no existe (-3): no hay forma de distinguir los dos casos desde la zona.
 // El intento deja zone-deny (sonda 19) con b = 4.
 
-// Ranura del proceso vivo con ese pid (listo, corriendo o dormido), o -1.
-// pid 0 es el que llama.
+// Ranura del proceso vivo con ese pid (listo, corriendo, dormido en recv o en
+// wait), o -1. Un zombi (5) ya no está vivo. pid 0 es el que llama.
 fn proc_find(pid: i64) -> i64 {
     if (pid == 0) { return cur_i; }
     let i = 0;
     while (i < 2) {
         let st = proc_state[i];
-        if (proc_pid[i] == pid && (st == 1 || st == 2 || st == 4)) { return i; }
+        if (proc_pid[i] == pid && (st == 1 || st == 2 || st == 4 || st == 6)) { return i; }
         i = i + 1;
     }
     return 0 - 1;
@@ -743,6 +743,20 @@ fn zone_sched(pos: i64) -> i64 {
     if (z <= 0) { return zone_fail(11); }
     zone_mask[z] = zone_mask[z] | (1 << 4) | (1 << 25) | (1 << 26) | (1 << 28);
     puts("zone sched ok\n");
+    return 0;
+}
+
+// `zone fork nombre` (etapa 4): agrega 3 (getpid), 29 (fork), 30 (exec) y 31
+// (wait). Por defecto una zona nueva no crea ni reemplaza procesos. El hijo
+// de un fork queda en la zona del padre y cuenta en su cupo de páginas y de
+// procesos.
+fn zone_fork(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_name);
+    if (p < 0) { return zone_fail(11); }
+    let z = zone_by_name(fs_name);
+    if (z <= 0) { return zone_fail(11); }
+    zone_mask[z] = zone_mask[z] | (1 << 3) | (1 << 29) | (1 << 30) | (1 << 31);
+    puts("zone fork ok\n");
     return 0;
 }
 
@@ -943,6 +957,7 @@ fn cmd_zone() -> i64 {
     if (fs_is("parcpu")) { return zone_plant_parcpu(); }
     if (fs_is("sched")) { return zone_sched(pos); }
     if (fs_is("trace")) { return zone_trace(pos); }
+    if (fs_is("fork")) { return zone_fork(pos); }
     if (fs_is("pair")) { return zone_pair_run(pos); }
     return zone_fail(11);
 }

@@ -72,7 +72,8 @@ syscall fn sys_user(nr: i64, ch: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64
         return r;
     }
     if (nr == 4) { return yield_current(); }
-    if (nr == 5) { return exit_current(); }
+    // Etapa 4: el código de salida son los 8 bits bajos de rdi (fork.lap).
+    if (nr == 5) { return exit_current(ch & 255); }
     if (nr == 6) {
         let r = zone_sys_write(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
@@ -147,6 +148,23 @@ syscall fn sys_user(nr: i64, ch: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64
     // 28 cpu_ticks (sched.lap): ticks cobrados a la propia zona.
     if (nr == 28) {
         let r = zcpu_sys_ticks();
+        if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
+        return r;
+    }
+    // Etapa 4 (fork.lap): 29 fork, 30 exec, 31 wait. Un exec que sale bien y
+    // un wait que duerme no vuelven por aquí.
+    if (nr == 29) {
+        let r = sys_fork();
+        if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
+        return r;
+    }
+    if (nr == 30) {
+        let r = sys_exec(ch);
+        if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
+        return r;
+    }
+    if (nr == 31) {
+        let r = sys_wait(ch, a2, a3);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
         return r;
     }

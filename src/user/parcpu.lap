@@ -19,6 +19,10 @@
 // y falla con un mensaje claro, sin esperar el plazo de 60 s. Sin cadenas ni
 // globales: un let global cae en la página de código.
 
+// El dígito se ensancha antes de restar: hasta Copihue v0.45.9 `u8 - 48` se
+// truncaba a 8 bits; desde v0.45.19 la resta es de 64 (etapa 4). Con el cast
+// la intención es la misma con los dos.
+//
 // Gasta CPU hasta que la zona lleva 10*d ticks cobrados. 1 si lo logró, 0 si
 // agotó las `cap` lecturas del contador (vueltas del bucle exterior) sin llegar.
 fn hog_ticks(d: i64, cap: i64) -> i64 {
@@ -54,13 +58,13 @@ fn yields(n: i64) {
 fn run() {
     let m: i64 = *(0x401C00 as *u8) & 255;
     if (m == 107) {
-        if (hog_ticks(*(0x401C01 as *u8) - 48, 2000000) == 0) { put_fail(); }
+        if (hog_ticks((*(0x401C01 as *u8) as i64) - 48, 2000000) == 0) { put_fail(); }
         return;
     }
     // 'n' + dígito: como 'k' pero con solo 1000 lecturas. Con d = 9 (90 ticks)
     // no llega nunca: la prueba lo usa para ver la salida por tope.
     if (m == 110) {
-        if (hog_ticks(*(0x401C01 as *u8) - 48, 1000) == 0) { put_fail(); }
+        if (hog_ticks((*(0x401C01 as *u8) as i64) - 48, 1000) == 0) { put_fail(); }
         return;
     }
     yields(6);

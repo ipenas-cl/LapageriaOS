@@ -449,6 +449,8 @@ fn release_proc(pi: i64) -> i64 {
     proc_stk[pi] = 0;
     udp_release(pi);
     tcp_release(pi);
+    // Etapa 4: sus hijos quedan sin padre (un zombi suyo se libera).
+    orphan_children(pi);
     return f;
 }
 
@@ -462,9 +464,16 @@ fn exit_log(me: i64) -> i64 {
     return 0;
 }
 
-fn exit_current() -> i64 {
+// Etapa 4: code queda en proc_xcode. Si el padre sigue vivo, el proceso
+// devuelve sus páginas igual pero su ranura queda zombi (5) con el pid y el
+// código hasta que el padre lo recoja con wait; si el padre espera (6), se
+// despierta. Sin padre, la ranura queda libre como antes.
+fn exit_current(code: i64) -> i64 {
     let me = cur_i;
+    let par = parent_slot(me);
     proc_state[me] = 3;
+    proc_xcode[me] = code;
+    if (par >= 0 && proc_state[par] == 6) { proc_state[par] = 1; }
     let n = other_alive(me);
     if (n >= 0 && proc_ksp[n] != 0) {
         // Salir con el otro vivo también cambia la zona activa; no hay
@@ -477,12 +486,14 @@ fn exit_current() -> i64 {
         write_cr3(proc_pml4[n]);
         saved_ksp = proc_ksp[n];
         release_proc(me);
+        if (par >= 0) { proc_state[me] = 5; }
         exit_log(me);
         resume_frame();
     } else {
         write_cr3(0x1000);
         release_proc(me);
         exit_log(me);
+        reap_all();
         sched_on = 0;
         tss.rsp0 = 0x86000;
         set_syscall_stack(0x81000);
@@ -519,7 +530,7 @@ fn user_kill(vec: i64, err: i64, has_err: i64, addr: i64) -> i64 {
     put_hex64(addr);
     puts("\n");
     user_kills = user_kills + 1;
-    return exit_current();
+    return exit_current(EXIT_KILLED + vec);
 }
 
 fn note_user_fault(err: i64) -> i64 {
@@ -719,15 +730,11 @@ fn uio_base() -> i64 {
 // tres tablas (PML4, PDPT, PD) con la mitad del kernel. 1 si salió bien. Deja
 // charge_zone en la zona; el que sigue lo pone en 0 al terminar o fallar.
 fn proc_begin(pi: i64) -> i64 {
-    if (pi == 0) {
-        proc_pid[0] = 1;
-        proc_rsp0[0] = 0x60000;
-        proc_sys[0] = 0x70000;
-    } else {
-        proc_pid[1] = 2;
-        proc_rsp0[1] = 0x68000;
-        proc_sys[1] = 0x78000;
-    }
+    proc_pid[pi] = pi + 1;
+    proc_stacks(pi);
+    // Etapa 4: un proceso que arma el shell no tiene padre.
+    proc_ppid[pi] = 0;
+    proc_xcode[pi] = 0;
     proc_uva[pi] = 0;
     proc_held[pi] = 0;
     uline_n[pi] = 0;
@@ -742,6 +749,13 @@ fn proc_begin(pi: i64) -> i64 {
     if (zone_acquire(build_zone) != 0) { return 0; }
     proc_held[pi] = 1;
     charge_zone = build_zone;
+    return proc_tables(pi);
+}
+
+// Las tres tablas (PML4, PDPT, PD) de la ranura pi con la mitad del kernel,
+// registradas en proc_pages. Paga charge_zone. 1, o 0 sin marcos (fork.lap
+// mira pmm_last_err). proc_begin, fork y exec desde anillo 3 la usan.
+fn proc_tables(pi: i64) -> i64 {
     let pml4 = take_table(pi);
     let pdpt = take_table(pi);
     let pd = take_table(pi);
@@ -770,6 +784,12 @@ fn build_fail() -> i64 {
 // Una página de código y una de pila: la distribución de legado.
 fn build_proc(pi: i64, src: i64, n: i64, secret: i64) -> i64 {
     if (proc_begin(pi) == 0) { return 0; }
+    return legacy_fill(pi, src, n, secret);
+}
+
+// Lo de build_proc después de las tablas: páginas, copia y marco. exec desde
+// anillo 3 (fork.lap) la llama sobre tablas nuevas de un proceso que ya existe.
+fn legacy_fill(pi: i64, src: i64, n: i64, secret: i64) -> i64 {
     let code = take_page(pi, 0);
     let stack = take_page(pi, 0);
     if (code == 0 || stack == 0) {
@@ -848,6 +868,18 @@ fn build_image(pi: i64, src: i64, n: i64, text_n: i64, mem_n: i64) -> i64 {
         return 0;
     }
     if (proc_begin(pi) == 0) { return 0; }
+    return image_fill(pi, src, n, text_n, mem_n);
+}
+
+// Lo de build_image después de las tablas (exec desde anillo 3 la llama sobre
+// tablas nuevas). Revalida los tamaños: no depende de quién llama.
+fn image_fill(pi: i64, src: i64, n: i64, text_n: i64, mem_n: i64) -> i64 {
+    let npg = (mem_n + 4095) >> 12;
+    let tpg = (text_n + 4095) >> 12;
+    if (npg < 1 || npg > 16 || tpg < 1 || tpg > npg || n < 1 || n > mem_n) {
+        zone_errno = 9;
+        return 0;
+    }
     let i = 0;
     while (i < npg) {
         let pg = take_page(pi, 0);

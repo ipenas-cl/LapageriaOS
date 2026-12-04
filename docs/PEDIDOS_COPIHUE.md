@@ -2,9 +2,11 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.9, commit
-`d934bc49af868b5f5e69c5f25d8cd6e89203daad` (EX-15). `git -C build/copihue
-rev-parse HEAD` después del `make` devolvió ese commit. Hasta EX-14 el pin era
+Compilador fijado en el Makefile: v0.45.19, commit
+`b5b3dcc87a3f8e30d468533b4e7ea682f9238947` (etapa 4). `git -C build/copihue
+rev-parse HEAD` después del `make` devolvió ese commit. Hasta EX-15 el pin era
+v0.45.9 (`d934bc49af868b5f5e69c5f25d8cd6e89203daad`; la etapa 4 salta
+v0.45.10–v0.45.18). Hasta EX-14 el pin era
 v0.45.7 (`7c4e5f87a7611dab8f3fc9b2011f064521f32a74`; EX-15 salta v0.45.8).
 Hasta EX-13b el pin era
 v0.45.6 (`b3c5d39c3597e096db4d40d5dc64c3573927329c`); EX-13 saltó v0.45.2–v0.45.4.
@@ -27,6 +29,26 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## Etapa 4 (pin v0.45.19: lecturas angostas al ancho del tipo)
+
+Sin errores de compilación nuevos en el árbol (kernel, `boot.lap`,
+`stage2.lap`, `loader.lap`, los programas de usuario). Lo que cambia en el
+código generado, comparado con `-S` contra v0.45.9:
+
+- `*p` con `p: *u16` / `*u8` lee 2 / 1 bytes (`movzx`); antes leía 4 / 8 y
+  recortaba después, o no recortaba. En `stage2` (lecturas de `kern_packet` y
+  `kern_cap`) el resultado es el mismo: se recortaba a 16 bits enseguida. En
+  `atk2` (modo 111) y `ataque` (modo 97) es la lectura a propósito de `1 << 63`:
+  sigue siendo #GP. En `traza` es `emit(*(buf + i))`: antes pasaba 8 bytes en
+  `rdi` y el kernel tomaba `& 255`; ahora pasa el byte. Las pruebas no cambian.
+- Se quitan `movzx rax, al` / `mov eax, eax` después de `& 255` /
+  `& 0xFFFFFFFF` (redundantes) y, en `parcpu`, después de `u8 - 48`: ahí la
+  resta ya no se recorta a 8 bits. Con dígitos da lo mismo; el fuente ahora
+  ensancha antes de restar, `(*(p) as i64) - 48`, para que la intención no
+  dependa de la versión (sale el mismo binario).
+
+Ver `RESUMEN.md` de la etapa 4 para el pedido de lenguaje que salió de fork.
 
 ## EX-15 (pin v0.45.9: `const` antes de su declaración, trap `ud2`)
 

@@ -264,6 +264,13 @@ las de trazas se acotan:
 `zone sched nombre` agrega 4, 25, 26 y 28; `zone trace nombre` agrega 23 y 24. Una
 zona nueva no tiene ninguna.
 
+Etapa 4: `zone fork nombre` agrega 3 (getpid), 29 (fork), 30 (exec) y 31
+(wait); ver `docs/exec.md`, "Procesos: fork, exec y wait". Sin ella, fork en
+una zona da `-1` (la negación de siempre), que no se confunde con ningún
+`FORK_E_*`. El hijo de un fork queda en la zona del padre: cuenta en su tope de
+procesos (`FORK_E_NPROC`) y de páginas (`FORK_E_QUOTA`). Un exec desde una zona
+resuelve el nombre en la raíz de la zona, como las syscalls 6 y 7.
+
 Un pid que existe en otra zona y uno que no existe dan lo mismo: `-3`, sin
 distinguirse. Si existe, el intento deja `zone-deny` (sonda 19) con `a` =
 syscall (25, 26, 23 o 24) y `b` = 4, con el pid y la zona de quien lo

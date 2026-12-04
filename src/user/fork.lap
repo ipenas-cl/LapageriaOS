@@ -1,0 +1,228 @@
+// fork con copia (etapa 4). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o fork.axe fork.lap
+//
+// AXE2: texto en 0x400000, `val` y `wcode` en la página de datos (0x401000),
+// E/S en 0x410000, guarda en 0x411000 y pila en 0x412000. `fork plant` lo
+// escribe como fork; `exec fork` lo corre y `fork nomem` lo corre con el pool
+// del PMM vacío.
+//
+// El padre pone val = 33 y llama a fork (syscall 29). El hijo ve 0, imprime el
+// val que heredó (33), lo cambia a 22, lo vuelve a leer, pide su pid
+// (syscall 3) y sale con el código 7. El padre ve el pid del hijo, pide otro
+// fork con el hijo todavía en la otra ranura (vivo o zombi: tiene que dar
+// FORK_E_NOSLOT), espera al hijo con wait (syscall 31, bloqueante), y
+// comprueba que su val sigue en 33: la página de datos del hijo era una copia.
+//
+// Si el primer fork falla imprime `fork fail err=N` y `fork parent alive`, y
+// sale con 0: el padre sigue vivo (es lo que mira `fork nomem`).
+//
+// Sin cadenas: la salida va carácter a carácter por la syscall 1.
+
+let val: i64 = 11;
+let wcode: i64 = 0;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+// Entero con signo en decimal.
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn w_fork() {
+    emit('f');
+    emit('o');
+    emit('r');
+    emit('k');
+    emit(' ');
+}
+
+fn w_val() {
+    emit('v');
+    emit('a');
+    emit('l');
+    emit('=');
+}
+
+fn w_child() {
+    emit('c');
+    emit('h');
+    emit('i');
+    emit('l');
+    emit('d');
+}
+
+fn w_parent() {
+    emit('p');
+    emit('a');
+    emit('r');
+    emit('e');
+    emit('n');
+    emit('t');
+}
+
+fn w_err() {
+    emit('e');
+    emit('r');
+    emit('r');
+    emit('=');
+}
+
+fn w_pid() {
+    emit('p');
+    emit('i');
+    emit('d');
+    emit('=');
+}
+
+// fork child before=N / fork child after=N / fork child pid=N
+fn child_part() {
+    w_fork();
+    w_child();
+    emit(' ');
+    emit('b');
+    emit('e');
+    emit('f');
+    emit('o');
+    emit('r');
+    emit('e');
+    emit('=');
+    put_num(val);
+    emit(10);
+    val = 22;
+    w_fork();
+    w_child();
+    emit(' ');
+    emit('a');
+    emit('f');
+    emit('t');
+    emit('e');
+    emit('r');
+    emit('=');
+    put_num(val);
+    emit(10);
+    let me: i64 = syscall(3);
+    w_fork();
+    w_child();
+    emit(' ');
+    w_pid();
+    put_num(me);
+    emit(10);
+    syscall(5, 7);
+}
+
+fn parent_part(c: i64) {
+    // fork parent child=N
+    w_fork();
+    w_parent();
+    emit(' ');
+    w_child();
+    emit('=');
+    put_num(c);
+    emit(10);
+    // fork again err=N: la otra ranura la tiene el hijo (vivo o zombi).
+    let again: i64 = syscall(29);
+    w_fork();
+    emit('a');
+    emit('g');
+    emit('a');
+    emit('i');
+    emit('n');
+    emit(' ');
+    w_err();
+    put_num(again);
+    emit(10);
+    // fork wait=N code=N: wait bloqueante por ese pid.
+    let w: i64 = syscall(31, c, &wcode as i64, 0);
+    w_fork();
+    emit('w');
+    emit('a');
+    emit('i');
+    emit('t');
+    emit('=');
+    put_num(w);
+    emit(' ');
+    emit('c');
+    emit('o');
+    emit('d');
+    emit('e');
+    emit('=');
+    put_num(wcode);
+    emit(10);
+    // fork parent val=N: la copia del hijo no tocó la del padre.
+    w_fork();
+    w_parent();
+    emit(' ');
+    w_val();
+    put_num(val);
+    emit(10);
+    let me: i64 = syscall(3);
+    w_fork();
+    w_parent();
+    emit(' ');
+    w_pid();
+    put_num(me);
+    emit(10);
+}
+
+fn fork_main() {
+    val = 33;
+    let r: i64 = syscall(29);
+    if (r == 0) {
+        child_part();
+        return;
+    }
+    if (r < 0) {
+        w_fork();
+        emit('f');
+        emit('a');
+        emit('i');
+        emit('l');
+        emit(' ');
+        w_err();
+        put_num(r);
+        emit(10);
+        w_fork();
+        w_parent();
+        emit(' ');
+        emit('a');
+        emit('l');
+        emit('i');
+        emit('v');
+        emit('e');
+        emit(10);
+        return;
+    }
+    parent_part(r);
+}
+
+naked fn _start() {
+    fork_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
