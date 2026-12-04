@@ -43,7 +43,8 @@ const ZE_ACTIVE = 44;
 const ZE_NOTRUN = 45;
 const ZE_NOSLOT = 46;
 const ZE_PROG = 47;
-const ZE_IP = 48;
+// 48 era `ip-no-soportada` (la clave `ip` se rechazaba). ZONAS-IP la acepta:
+// el 48 queda retirado y no se reutiliza para otra cosa.
 const ZE_BADSYS = 49;
 const ZE_NOMAN = 50;
 const ZE_PROGNOENT = 51;
@@ -55,6 +56,12 @@ const ZE_BASE = 56;
 const ZE_ROOTEX = 57;
 const ZE_ROOTFS = 58;
 const ZE_HASMAN = 59;
+// ZONAS-IP: la clave `ip` del manifiesto (zm_ip, zman.lap) y el modo de
+// `zone boot`.
+const ZE_IPFMT = 60;
+const ZE_IPDUP = 61;
+const ZE_IPRSV = 62;
+const ZE_MODE = 63;
 
 // Código de salida de un proceso retirado por el tope total de CPU de su
 // zona (EXIT_KILLED + vector va de 256 a 287).
@@ -91,6 +98,11 @@ let zone_prog: [ZoneStr; 8];
 let zone_mcpu: [i64; 8];
 let zone_cputot: [i64; 8];
 let zone_kpend: [i64; 8];
+// ZONAS-IP: IP local de una zona con manifiesto, como entero de 32 bits
+// (10.0.2.16 = 0x0A000210); 0 = sin IP. La global es NET_IP_GLOBAL (net.lap).
+// zone_bg: la zona se arrancó con `zone boot <nombre> bg`.
+let zone_ip: [i64; 8];
+let zone_bg: [i64; 8];
 
 fn zone_fail(n: i64) -> i64 {
     puts("zone fail ");
@@ -187,6 +199,17 @@ fn zone_init() -> i64 {
     zone_fuga[0] = 0;
     zone_set_name(0, "global");
     return 0;
+}
+
+// ZONAS-IP: IP local de la zona z (red compartida, al estilo shared-IP de
+// Solaris). La global, NET_IP_GLOBAL. Una zona con manifiesto, la de su clave
+// `ip`, o 0 si no tiene: sin IP no hay red (las syscalls que abren un socket
+// dan NET_E_NOIP). Una zona sin manifiesto (`zone create <nombre> <páginas>`
+// y `zone net`) comparte la de la global, como antes de ZONAS-IP.
+fn zone_local_ip(z: i64) -> i64 {
+    if (z <= 0 || z >= 8) { return NET_IP_GLOBAL; }
+    if (zone_st[z] == 0) { return NET_IP_GLOBAL; }
+    return zone_ip[z];
 }
 
 fn zone_for_new(parent: i64) -> i64 {

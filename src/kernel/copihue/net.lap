@@ -6,10 +6,23 @@
 // contesta ARP who-has de 10.0.2.15, ICMP echo a esa IP y se entregan
 // los datagramas UDP de los puertos que abrió un programa de usuario.
 //
+// ZONAS-IP: IP locales. La global es 10.0.2.15 (NET_IP_GLOBAL); cada zona
+// con manifiesto y `ip=` agrega la suya mientras está running (net_ip_live).
+// ARP contesta por todas ellas, net_ip solo deja pasar lo que va a una, y
+// UDP y TCP entregan por (IP destino, puerto). Ver docs/red.md, «IP locales».
+//
 // La trama sigue siendo el buffer de bytes que entrega el DMA. Encima
 // se lee con structs packed de a un byte: el ethertype y el resto van
 // en orden de red, y un u16 nativo los daría vuelta. net_layout exige
 // los anchos. El descriptor legacy es 16 bytes, little-endian.
+
+const NET_IP_GLOBAL = 0x0A00020F;
+const NET_IP_GW = 0x0A000202;
+// Errores de las syscalls que abren un socket (bind 12, listen 17, connect
+// 19), además de los de udp.lap y tcp.lap: la zona no tiene IP (-101), y
+// la IP local pedida no es la de la zona del proceso (-99).
+const NET_E_NOIP = -101;
+const NET_E_ADDR = -99;
 
 packed struct RxD {
     addr: u64,

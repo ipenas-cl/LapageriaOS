@@ -12,7 +12,8 @@
 //   cputot=<ticks en total, 1..100000>   sin tope si falta
 //   syscalls=<n,n,...>                   1,5,6,7,8 si falta
 //   base=<directorio>                    la raíz nace como clon de ese directorio
-//   ip=...                               reconocida y rechazada (ZE_IP)
+//   ip=<A.B.C.D>                         IP local de la zona (ZONAS-IP); sin
+//                                        ella la zona no tiene red
 //
 // Estados (zone_st): defined (creada, nunca arrancada), running (con
 // procesos), exited (el programa terminó solo, o murió por un fallo), halted
@@ -37,6 +38,8 @@ let zm_mem: i64 = 0;
 let zm_cpu: i64 = 0;
 let zm_cputot: i64 = 0;
 let zm_mask: i64 = 0;
+// IP de la clave `ip` (0 si el manifiesto no la trae).
+let zm_ipv: i64 = 0;
 // Alguna zona tiene un retiro por tope total pendiente (zone_kpend).
 let volatile zm_pend: i64 = 0;
 
@@ -59,7 +62,6 @@ fn zm_slug(c: i64) -> *u8 {
     if (c == ZE_NOTRUN) { return "zona-no-corre"; }
     if (c == ZE_NOSLOT) { return "sin-ranuras"; }
     if (c == ZE_PROG) { return "programa-invalido"; }
-    if (c == ZE_IP) { return "ip-no-soportada"; }
     if (c == ZE_BADSYS) { return "syscall-no-permitida"; }
     if (c == ZE_NOMAN) { return "zona-sin-manifiesto"; }
     if (c == ZE_PROGNOENT) { return "programa-inexistente"; }
@@ -71,6 +73,10 @@ fn zm_slug(c: i64) -> *u8 {
     if (c == ZE_ROOTEX) { return "raiz-existe"; }
     if (c == ZE_ROOTFS) { return "raiz-error-fs"; }
     if (c == ZE_HASMAN) { return "zona-con-manifiesto"; }
+    if (c == ZE_IPFMT) { return "ip-mal-formada"; }
+    if (c == ZE_IPDUP) { return "ip-duplicada"; }
+    if (c == ZE_IPRSV) { return "ip-reservada"; }
+    if (c == ZE_MODE) { return "modo-desconocido"; }
     return "?";
 }
 
@@ -101,6 +107,8 @@ fn zm_clear(z: i64) -> i64 {
     zone_mcpu[z] = 0;
     zone_cputot[z] = 0;
     zone_kpend[z] = 0;
+    zone_ip[z] = 0;
+    zone_bg[z] = 0;
     let i = 0;
     while (i < 16) {
         zone_prog[z].b[i] = 0;
@@ -209,6 +217,58 @@ fn zm_syscalls() -> i64 {
     return 0;
 }
 
+// ip=A.B.C.D: cuatro octetos decimales separados por un punto, cada uno de 1 a
+// 3 cifras y de 0 a 255, sin ceros a la izquierda ("010" se rechaza: hay quien
+// lo lee en octal); de 7 a 15 bytes, solo cifras y puntos. Lo demás es
+// ZE_IPFMT (vacía, larga, 3 o 5 octetos, octeto vacío o de 256 o más, otro
+// carácter). Una IP bien escrita que no sirve como IP local es ZE_IPRSV: 0/8
+// (0.0.0.0 incluida), 127/8 (loopback), 224/4 (multicast), 240/4 (reservada,
+// con 255.255.255.255) y 10.0.2.2 (la puerta, el único vecino de la pila).
+// ZE_IPDUP si es la de la global (10.0.2.15) o la de otra zona viva. Deja la
+// IP en zm_ipv.
+fn zm_ip() -> i64 {
+    if (zm_vlen < 7 || zm_vlen > 15) { return ZE_IPFMT; }
+    let v = 0;
+    let oct = 0;
+    let nd = 0;
+    let first = 0;
+    let dots = 0;
+    let i = 0;
+    while (i <= zm_vlen) {
+        let c = 46;
+        if (i < zm_vlen) { c = zm_val[i] & 255; }
+        if (c == 46) {
+            if (nd == 0) { return ZE_IPFMT; }
+            if (i < zm_vlen) { dots = dots + 1; }
+            if (dots > 3) { return ZE_IPFMT; }
+            v = (v << 8) | oct;
+            oct = 0;
+            nd = 0;
+        } else {
+            if (c < 48 || c > 57) { return ZE_IPFMT; }
+            if (nd == 0) { first = c; }
+            if (nd >= 1 && first == 48) { return ZE_IPFMT; }
+            nd = nd + 1;
+            if (nd > 3) { return ZE_IPFMT; }
+            oct = oct * 10 + (c - 48);
+            if (oct > 255) { return ZE_IPFMT; }
+        }
+        i = i + 1;
+    }
+    if (dots != 3) { return ZE_IPFMT; }
+    let a = (v >> 24) & 255;
+    if (a == 0 || a == 127 || a >= 224) { return ZE_IPRSV; }
+    if (v == NET_IP_GW) { return ZE_IPRSV; }
+    if (v == NET_IP_GLOBAL) { return ZE_IPDUP; }
+    let z = 1;
+    while (z < 8) {
+        if (zone_live[z] != 0 && zone_ip[z] == v) { return ZE_IPDUP; }
+        z = z + 1;
+    }
+    zm_ipv = v;
+    return 0;
+}
+
 fn zm_value(bit: i64) -> i64 {
     if (bit == 1) {
         if (zm_vlen > 8 || zone_ident_ok(zm_val) == 0) { return ZE_NAME; }
@@ -247,7 +307,7 @@ fn zm_value(bit: i64) -> i64 {
         return 0;
     }
     if (bit == 32) { return zm_syscalls(); }
-    if (bit == 64) { return ZE_IP; }
+    if (bit == 64) { return zm_ip(); }
     // base: una ruta de 1 a 63 bytes; que sea un directorio lo ve zm_mkroot.
     if (zm_vlen < 1 || zm_vlen > 63) { return ZE_BASE; }
     fs_zero(zm_base, 64);
@@ -284,6 +344,7 @@ fn zm_parse(path: *u8) -> i64 {
     zm_cpu = 0;
     zm_cputot = 0;
     zm_mask = zone_user_mask();
+    zm_ipv = 0;
     fs_zero(zm_name, 16);
     fs_zero(zm_prog, 16);
     fs_zero(zm_base, 64);
@@ -363,6 +424,8 @@ fn zm_create(pos: i64) -> i64 {
     zone_mcpu[slot] = zm_cpu;
     zone_cputot[slot] = zm_cputot;
     zone_kpend[slot] = 0;
+    zone_ip[slot] = zm_ipv;
+    zone_bg[slot] = 0;
     let i = 0;
     while (i < 16) {
         zone_prog[slot].b[i] = zm_prog[i];
@@ -509,9 +572,21 @@ fn zm_puts_prog(z: i64) -> i64 {
     return 0;
 }
 
+fn put_ip(v: i64) -> i64 {
+    put_int((v >> 24) & 255);
+    putc('.');
+    put_int((v >> 16) & 255);
+    putc('.');
+    put_int((v >> 8) & 255);
+    putc('.');
+    put_int(v & 255);
+    return 0;
+}
+
 // zone list: una línea por zona viva.
 //   zone list <id> <nombre> estado=<e> mem=<usadas>/<tope> max=<marca>
 //     cpu=<cuota>/20 ticks=<cobrados>/<tope total o -> prog=<programa o ->
+//     ip=<IP local o ->
 fn zm_list() -> i64 {
     let z = 0;
     while (z < 8) {
@@ -536,6 +611,11 @@ fn zm_list() -> i64 {
             if (zone_cputot[z] > 0) { put_int(zone_cputot[z]); } else { putc('-'); }
             puts(" prog=");
             if (zone_st[z] != 0) { zm_puts_prog(z); } else { putc('-'); }
+            puts(" ip=");
+            let ip = zone_local_ip(z);
+            // Una zona sin manifiesto y sin `zone net` no tiene red.
+            if (z > 0 && zone_st[z] == 0 && (zone_mask[z] & ((1 << 12) | (1 << 17) | (1 << 19))) == 0) { ip = 0; }
+            if (ip != 0) { put_ip(ip); } else { putc('-'); }
             putc('\n');
         }
         z = z + 1;
