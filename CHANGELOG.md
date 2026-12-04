@@ -8,6 +8,15 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+Etapa 4, pin de Copihue v0.45.19 (`b5b3dcc`), desde v0.45.9 (salta v0.45.10 a
+v0.45.18). El árbol compila sin errores nuevos. Cambia el código generado: una
+lectura `*p` de un puntero angosto lee al ancho del tipo (`stage2`, `atk2`,
+`ataque`, `traza`) y se quitan extensiones redundantes; en `parcpu`, `u8 - 48`
+ya no se recorta a 8 bits, y el fuente ensancha el dígito antes de restar.
+Ninguno cambia lo que ven las pruebas: `make qemu-test` da las mismas 257
+líneas `ok` que la línea base. `kernel.bin` 558118 bytes (igual), `stage2.bin`
+2521 (antes 2518), cargador UEFI 7368 (antes 7370).
+
 EX-15, pin de Copihue v0.45.9 (`d934bc4`), desde v0.45.7 (salta v0.45.8).
 v0.45.8 vuelve error de compilación un índice constante fuera de rango en la
 lectura o en `&a[i]` de un arreglo local y los arreglos `[T; 0]`; v0.45.9 deja
