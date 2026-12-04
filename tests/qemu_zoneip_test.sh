@@ -81,6 +81,13 @@ bad() {
     echo "FAIL: $*"
     NFAIL=$((NFAIL + 1))
 }
+# okif <texto>: `ok` si ninguna comprobación falló desde el okif anterior; si
+# no, una línea FAIL con el texto de la sección.
+MARK=0
+okif() {
+    if [ "$NFAIL" -eq "$MARK" ]; then echo "ok   $*"; else echo "FAIL: sección con $((NFAIL - MARK)) fallas: $*"; fi
+    MARK=$NFAIL
+}
 
 start_qemu() {
     local try
@@ -182,7 +189,7 @@ settle() {
     done
 }
 # get <puerto> <archivo de cabeceras> <archivo de cuerpo> [ruta]: 0 si contestó.
-get() { "$CURL" -s -0 --max-time 6 -D "$2" -o "$3" "http://127.0.0.1:$1${4:-/}"; }
+get() { : > "$2"; : > "$3"; "$CURL" -s -0 --max-time 6 -D "$2" -o "$3" "http://127.0.0.1:$1${4:-/}"; }
 status_of() { head -1 "$1" | tr -d '\r'; }
 
 start_qemu
@@ -198,7 +205,7 @@ typewait "fs mkdir /m" 30
 typewait "fs mkdir /zonas" 30
 typewait "fs write /zonas/r58 x" 30
 rej /m/r58 58 raiz-error-fs "name=r58" "program=zred"
-echo "ok   (a) /zonas/r58 es un archivo: zone create da 58 raiz-error-fs (el fs no pudo crear el directorio raíz)"
+okif "(a) /zonas/r58 es un archivo: zone create da 58 raiz-error-fs (el fs no pudo crear el directorio raíz)"
 
 # ---- (b) la clave ip: bordes ----
 rej /m/i1 61 ip-duplicada "name=i1" "program=zred" "ip=10.0.2.15"
@@ -215,7 +222,7 @@ rej /m/ib 60 ip-mal-formada "name=ib" "program=zred" "ip=10.0.2.1600000000000"
 rej /m/ic 60 ip-mal-formada "name=ic" "program=zred" "ip="
 rej /m/id 60 ip-mal-formada "name=id" "program=zred" "ip=10.0.2.a"
 rej /m/ie 60 ip-mal-formada "name=ie" "program=zred" "ip=10..2.16"
-echo "ok   (b) ip: 10.0.2.15 (la global) 61; 0.0.0.0, 255.255.255.255, 127.0.0.1, 224.0.0.1, 10.0.2.2 (la puerta) 62; 10.0.2.256, 10.0.2, 10.0.2.16.1, 010.0.2.16, 22 bytes, vacía, letras, octeto vacío 60"
+okif "(b) ip: 10.0.2.15 (la global) 61; 0.0.0.0, 255.255.255.255, 127.0.0.1, 224.0.0.1, 10.0.2.2 (la puerta) 62; 10.0.2.256, 10.0.2, 10.0.2.16.1, 010.0.2.16, 22 bytes, vacía, letras, octeto vacío 60"
 
 # Zonas de la prueba. wa y wb: httpd con IP propia. zr: zred con IP; zn: zred
 # sin IP; zd: zred con IP pero sin las syscalls de red.
@@ -236,7 +243,7 @@ zl wb | grep -q " ip=10.0.2.17$" || bad "zone list wb: $(zl wb)"
 zl zn | grep -q " ip=-$" || bad "zone list zn: $(zl zn)"
 typewait "zone list" 30
 win "zone list" | grep -qx "zone list 0 global estado=global .* prog=- ip=10.0.2.15" || bad "zone list global: $(win 'zone list' | tr '\n' '|')"
-echo "ok   (b) ip=10.0.2.16 y 10.0.2.17 aceptadas (zone list ip=...); la misma IP en otra zona 61; zona sin ip: ip=-; la global ip=10.0.2.15"
+okif "(b) ip=10.0.2.16 y 10.0.2.17 aceptadas (zone list ip=...); la misma IP en otra zona 61; zona sin ip: ip=-; la global ip=10.0.2.15"
 
 # ---- (a) 52, 53, 57 ----
 typewait "fs mkdir /dirx" 30
@@ -253,13 +260,13 @@ typewait "fs mkdir /img" 30
 typewait "fs mkdir /zonas/p57" 30
 mf /m/p57 "name=p57" "program=zred" "base=/img"
 want "zone create /m/p57" "zone fail 57 raiz-existe"
-echo "ok   (a) program es un directorio: 52 programa-ilegible; un archivo que no es AXE: 53 programa-mal-formado; base con /zonas/<nombre> ya creado: 57 raiz-existe"
+okif "(a) program es un directorio: 52 programa-ilegible; un archivo que no es AXE: 53 programa-mal-formado; base con /zonas/<nombre> ya creado: 57 raiz-existe"
 
 # ---- (c) sockets por zona, con la red apagada y prendida ----
 typewait "zone boot zr" 300
 [ "$(zv "zone boot zr" b0)" = -100 ] || bad "zred en zr sin net up: b0=$(zv "zone boot zr" b0), esperaba -100: $(win 'zone boot zr' | tr '\n' '|')"
 [ "$(zv "zone boot zr" l0)" = -100 ] || bad "zred en zr sin net up: l0=$(zv "zone boot zr" l0)"
-echo "ok   (c) red apagada: bind y listen de una zona con IP dan -100"
+okif "(c) red apagada: bind y listen de una zona con IP dan -100"
 want "net up" "net up ok" 150
 typewait "zone boot zr" 300
 w="zone boot zr"
@@ -268,19 +275,19 @@ for kv in b0=0 b1=-98 b2=-99 b3=-99 b4=1 l0=0 l1=-98 l2=-99 c0=-22; do
     [ "$(zv "$w" "$k")" = "$v" ] || bad "zred en zr (10.0.2.19): $k=$(zv "$w" "$k"), esperaba $v"
 done
 win "$w" | grep -qx "zone boot end zr estado=exited pag=0" || bad "zone boot zr: $(win "$w" | tr '\n' '|')"
-echo "ok   (c) zona con IP: bind 0, mismo puerto -98, 10.0.2.15 y 10.0.2.17 -99, su IP explícita 1; listen 80 0, otra vez -98, 10.0.2.16:80 -99"
+okif "(c) zona con IP: bind 0, mismo puerto -98, 10.0.2.15 y 10.0.2.17 -99, su IP explícita 1; listen 80 0, otra vez -98, 10.0.2.16:80 -99"
 typewait "zone boot zn" 300
 w="zone boot zn"
 for k in b0 b1 b2 b3 b4 l0 l1 l2 c0; do
     [ "$(zv "$w" "$k")" = -101 ] || bad "zred en zn (sin IP): $k=$(zv "$w" "$k"), esperaba -101"
 done
-echo "ok   (c) zona sin IP: bind, listen y connect dan -101 (zona sin IP), aunque la red está prendida"
+okif "(c) zona sin IP: bind, listen y connect dan -101 (zona sin IP), aunque la red está prendida"
 typewait "zone boot zd" 300
 w="zone boot zd"
 for k in b0 b2 l0 c0; do
     [ "$(zv "$w" "$k")" = -1 ] || bad "zred en zd (sin las syscalls de red): $k=$(zv "$w" "$k"), esperaba -1"
 done
-echo "ok   (c) zona con IP sin las syscalls de red en su manifiesto: -1 (negación). -1, -99, -100 y -101 son cuatro resultados distintos"
+okif "(c) zona con IP sin las syscalls de red en su manifiesto: -1 (negación). -1, -99, -100 y -101 son cuatro resultados distintos"
 
 # ---- (d) dos zonas con httpd a la vez, en segundo plano ----
 typewait "fs write /zonas/wa/sitio zona-wa" 30
@@ -306,7 +313,7 @@ get "$PA" "$TMP/he" "$TMP/be" /estado || bad "curl /estado a wa no contestó"
 grep -q "syscall 7 = -13" "$TMP/be" || bad "/estado en wa: $(cat "$TMP/be")"
 waitcount "httpd 503 GET /estado" 1 50 || bad "falta 'httpd 503 GET /estado'"
 settle
-echo "ok   (d) wa (10.0.2.16) y wb (10.0.2.17) con httpd en el 80 a la vez: 200 con sitio: zona-wa y sitio: zona-wb; 10.0.2.18 no contesta; /estado en wa 503"
+okif "(d) wa (10.0.2.16) y wb (10.0.2.17) con httpd en el 80 a la vez: 200 con sitio: zona-wa y sitio: zona-wb; 10.0.2.18 no contesta; /estado en wa 503"
 
 # ---- (e) el shell con las zonas en marcha, y zone halt ----
 want "zone boot zr" "zone fail 54 sin-proceso-libre"
@@ -321,7 +328,7 @@ grep -q "<p>sitio: zona-wb</p>" "$TMP/bb2" || bad "wb tras el halt de wa: $(tr '
 if get "$PA" "$TMP/ha2" "$TMP/ba2"; then bad "wa contestó después del halt: $(status_of "$TMP/ha2")"; fi
 settle
 want "zone halt wa" "zone fail 45 zona-no-corre"
-echo "ok   (e) zone halt wa desde el shell con httpd en accept: halted, pag=0; wb sigue contestando y wa no; segundo halt 45; con las dos ranuras ocupadas zone boot da 54 (con y sin bg); exec: shell busy"
+okif "(e) zone halt wa desde el shell con httpd en accept: halted, pag=0; wb sigue contestando y wa no; segundo halt 45; con las dos ranuras ocupadas zone boot da 54 (con y sin bg); exec: shell busy"
 want "zone boot wa bg" "zone boot bg wa pid=1"
 waitcount "httpd listen 80" 3 100 || bad "wa otra vez: no hay el tercer 'httpd listen 80'"
 settle
@@ -337,7 +344,7 @@ echo "$fin" | grep -qx "zone bg fin mem=\([0-9]*\) antes=\1" || bad "zone bg fin
 has "zone leak" && bad "zone leak"
 has "user killed.*" && bad "un proceso murió por un fallo"
 want "zone boot zr" "zone boot end zr estado=exited pag=0" 300
-echo "ok   (e) wa vuelve a arrancar en segundo plano y contesta; halt de wb y de wa seguidos: $fin, sin zone leak; el shell vuelve a arrancar zonas en primer plano"
+okif "(e) wa vuelve a arrancar en segundo plano y contesta; halt de wb y de wa seguidos: $fin, sin zone leak; el shell vuelve a arrancar zonas en primer plano"
 
 # ---- (f) la captura ----
 stop_qemu
@@ -350,7 +357,7 @@ echo "$tcp" | grep -q "IP 10.0.2.16.80 > 10.0.2.2" || bad "pcap: no hay TCP de 1
 echo "$tcp" | grep -q "IP 10.0.2.17.80 > 10.0.2.2" || bad "pcap: no hay TCP de 10.0.2.17:80"
 echo "$tcp" | grep -q "IP 10.0.2.18.80 > " && bad "pcap: algo salió de 10.0.2.18"
 echo "$tcp" | grep -q "IP 10.0.2.15.80 > " && bad "pcap: una respuesta de zona salió con la IP de la global"
-echo "ok   (f) pcap: ARP reply del invitado por 10.0.2.16 y 10.0.2.17 y no por 10.0.2.18; el TCP del 80 sale de 10.0.2.16 y de 10.0.2.17, nada de 10.0.2.18 ni de 10.0.2.15:80"
+okif "(f) pcap: ARP reply del invitado por 10.0.2.16 y 10.0.2.17 y no por 10.0.2.18; el TCP del 80 sale de 10.0.2.16 y de 10.0.2.17, nada de 10.0.2.18 ni de 10.0.2.15:80"
 
 if [ "$NFAIL" -gt 0 ]; then
     echo "FAIL: qemu_zoneip_test ($NFAIL comprobaciones)"
