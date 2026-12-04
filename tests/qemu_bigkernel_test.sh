@@ -11,7 +11,8 @@
 #   la segunda página de 2 MiB y falla).
 # BIOS (imagen de <build>/kbig) y UEFI (BOOTX64.EFI y kernel.bin de
 # <build>/kbig/uefi/esp): prompt, `hh on text=0xffffffff80400000`, `nx` sin
-# fail con wx=0 huge=0 y leaves = code + nx, la .bss del `nx map` más allá de
+# fail con wx=0 huge=0 y leaves = code + nx, la .bss del `nx map` después de
+# kernel.bin y hasta más allá de
 # 3 MiB de imagen, `pmm edge` (con `image-end -> notowned`) y `vm map ok`.
 # Por BIOS además se vuelca con el monitor lo que el kernel no toca del
 # relleno por encima de 2 MiB (físico 0x600000..) y se compara con el archivo.
@@ -130,8 +131,13 @@ check_kernel() {
     map=$(printf '%s\n' "$clean" | sed -n 's/^nx map text \(0x[0-9a-f]*\) \(0x[0-9a-f]*\) data \(0x[0-9a-f]*\) \(0x[0-9a-f]*\) bss \(0x[0-9a-f]*\) \(0x[0-9a-f]*\)$/\5 \6/p' | head -1)
     [ -n "$map" ] || fail "$WHO: falta 'nx map'"
     set -- $map
-    # nx map imprime 32 bits: 0x80400000 es la imagen.
-    [ $(($1)) -ge $((0x80700000)) ] || fail "$WHO: la .bss empieza en $1, antes de 3 MiB de imagen"
+    # nx map imprime 32 bits: 0x80400000 es la imagen. La .bss va después del
+    # relleno (pasado kernel.bin, que pasa de 2 MiB) y llega más allá de 3 MiB.
+    # SCHED: antes se exigía que empezara pasados 3 MiB, lo que solo vale con
+    # una .bss de menos de 1 MiB - 64 KiB; con las pilas de las 8 ranuras de
+    # proceso mide unos 974 KiB.
+    [ $(($1)) -ge $((0x80400000 + bsize)) ] || fail "$WHO: la .bss empieza en $1, antes del fin de kernel.bin ($bsize bytes)"
+    [ $(($2)) -gt $((0x80700000)) ] || fail "$WHO: la .bss termina en $2, antes de 3 MiB de imagen"
     [ $(($2)) -le $((0x80000000 + END)) ] || fail "$WHO: la .bss termina en $2, pasado el tope"
     printf '%s\n' "$clean" | grep -Eq '^pmm edge fail' && fail "$WHO: $(printf '%s\n' "$clean" | grep '^pmm edge fail' | head -1)"
     printf '%s\n' "$clean" | grep -qx 'pmm edge image -> notowned' || fail "$WHO: falta 'pmm edge image -> notowned'"
@@ -158,7 +164,11 @@ padb=$((PAD * 1024))
     || fail "los últimos $padb bytes de kernel.bin no son el relleno 0xA5"
 off=2097152
 len=$((bsize - off))
-[ $((bsize - padb)) -lt "$off" ] && [ "$len" -gt 1048576 ] || fail "BIOS: el relleno no cubre 2 MiB..fin del archivo"
+# Más de 512 KiB por encima de 2 MiB: 8 trozos de 64 KiB de la etapa 2. SCHED:
+# antes se exigía más de 1 MiB, pero el relleno se calcula para que kernel.bin
+# + .bss lleguen a 64 KiB del tope de 4 MiB, y con la .bss de 974 KiB (las pilas
+# de las 8 ranuras) quedan unos 1001 KiB.
+[ $((bsize - padb)) -lt "$off" ] && [ "$len" -gt 524288 ] || fail "BIOS: el relleno no cubre 2 MiB..fin del archivo"
 rm -f "$TMP/dump.bin"
 (echo "pmemsave $((0x400000 + off)) $len \"$TMP/dump.bin\""; sleep 1) | socat - UNIX-CONNECT:"$MON" >/dev/null 2>&1
 for _ in $(seq 50); do

@@ -1,0 +1,125 @@
+// ptab: llena la tabla de procesos (SCHED). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o ptab.axe ptab.lap
+//
+// `fork plant` lo escribe en la raíz como ptab. Cada hijo sale en el acto
+// (exit 50 + k) y queda zombi, ocupando su ranura hasta que el padre lo
+// recoge con wait: así la tabla se llena sin depender del reparto de la CPU.
+//
+//   ptab full n=N err=E   N hijos creados; E es lo que dio el fork siguiente:
+//                         FORK_E_NOSLOT (-41) con la tabla llena, o
+//                         FORK_E_NPROC (-43) si antes llegó el tope de
+//                         procesos de la zona (`procs=` del manifiesto)
+//   ptab ctl=C            zone_ctl(1) (syscall 32, arrancar la zona `zq`) con
+//                         la tabla llena: -66 (tabla llena) desde la global, -1
+//                         (negada) en una zona, que no tiene la 32
+//   ptab hold             espera unos 600 ticks cediendo la CPU, con la tabla
+//                         llena (para que la prueba pruebe `zone boot` desde
+//                         el shell)
+//   ptab wait=P rdx=X     recoge un zombi: su pid y su código
+//   ptab again=P          con esa ranura libre, fork vuelve a andar (P > 0)
+//   ptab fin n=K err=E    recoge al resto: K zombis, y E = -60 al final
+//
+// Syscalls: 1, 4, 5, 16 (ticks), 29, 31 y 32 (la global).
+
+// Página de E/S de un AXE2: nombre de la zona de la syscall 32 en +0x800.
+const IO_NAME = 0x410800;
+const HOLD = 600;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn ptab_main() {
+    let n: i64 = 0;
+    let r: i64 = 0;
+    while (n < 64) {
+        r = syscall(29);
+        if (r == 0) { syscall(5, 50 + n); }
+        if (r < 0) { break; }
+        n = n + 1;
+    }
+    say("ptab full n=");
+    put_num(n);
+    say(" err=");
+    put_num(r);
+    emit(10);
+    let nm: *u8 = IO_NAME as *u8;
+    nm[0] = 'z';
+    nm[1] = 'q';
+    nm[2] = 0;
+    let c: i64 = syscall(32, 1);
+    say("ptab ctl=");
+    put_num(c);
+    emit(10);
+    say("ptab hold\n");
+    let t0: i64 = syscall(16);
+    while (syscall(16) - t0 < HOLD) { syscall(4); }
+    let (w, code) = syscall2(31, 0 - 1, 0);
+    say("ptab wait=");
+    put_num(w);
+    say(" rdx=");
+    put_num(code);
+    emit(10);
+    let a: i64 = syscall(29);
+    if (a == 0) { syscall(5, 99); }
+    say("ptab again=");
+    put_num(a);
+    emit(10);
+    let k: i64 = 0;
+    let e: i64 = 0;
+    while (k < 64) {
+        let (p, _) = syscall2(31, 0 - 1, 0);
+        if (p < 0) {
+            e = p;
+            break;
+        }
+        k = k + 1;
+    }
+    say("ptab fin n=");
+    put_num(k);
+    say(" err=");
+    put_num(e);
+    emit(10);
+}
+
+naked fn _start() {
+    ptab_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

@@ -95,10 +95,12 @@ fn nx_phys(e: i64) -> i64 {
     return (e >> 12) << 12;
 }
 
-// Página de guarda de cada pila de anillo 0 (su página más baja):
-//   0x58000 bajo proc_rsp0[0] (tope 0x60000)
-//   0x60000 bajo proc_rsp0[1] (0x68000)   0x68000 bajo proc_sys[0] (0x70000)
-//   0x70000 bajo proc_sys[1] (0x78000)    0x78000 bajo la de syscall del shell (0x81000)
+// Página de guarda de cada pila de anillo 0 de la RAM baja (su página más baja):
+//   0x58000, 0x60000, 0x68000 y 0x70000: bajo las pilas de las dos ranuras de
+//   antes de SCHED (0x60000/0x68000 y 0x70000/0x78000). Esas pilas ya no se
+//   usan (las de las ranuras están en kstk_area, fork.lap, con sus guardas:
+//   kguard_proc_va); las guardas quedan sin hoja igual.
+//   0x78000 bajo la de syscall del shell (0x81000)
 //   0x81000 bajo TSS.rsp0 del shell (0x86000)
 //   0x86000 bajo la pila del shell (0x90000, se usa por la vista alta)
 fn kguard_n() -> i64 { return 7; }
@@ -175,6 +177,18 @@ fn nx_split() -> i64 {
         g = g + 1;
     }
     h[(0x86000 >> 12) & 511] = 0;
+    // SCHED: guardas de las pilas de anillo 0 de las NPROC ranuras, en la .bss
+    // de la imagen (kstk_area, fork.lap): la hoja de la página más baja de cada
+    // pila queda en 0 en la tabla de 4 KiB de la imagen, que comparten todas
+    // las tablas (PD alta 0x5000).
+    let gp = 0;
+    while (gp < kguard_proc_n()) {
+        let off = hh_phys(kguard_proc_va(gp)) - kimg_phys();
+        if (off < 0 || (off >> 21) >= npg) { return 0; }
+        let gm: *u64 = kimg_pt[off >> 21] as *u64;
+        gm[(off >> 12) & 511] = 0;
+        gp = gp + 1;
+    }
     kern_low_pt = pt;
     kern_hh_pt = hpt;
     let pd: *u64 = 0x3000;

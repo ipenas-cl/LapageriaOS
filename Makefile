@@ -21,6 +21,7 @@
 #   qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh).
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
+#   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona
 #              (tests/qemu_fs2_test.sh).
 #   qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh;
@@ -178,6 +179,9 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/fexec_img.lap \
                      $(KERNEL_SRC)/copihue/fhijo_img.lap \
                      $(KERNEL_SRC)/copihue/regs_img.lap \
+                     $(KERNEL_SRC)/copihue/gasta_img.lap \
+                     $(KERNEL_SRC)/copihue/ptab_img.lap \
+                     $(KERNEL_SRC)/copihue/wblk_img.lap \
                      $(KERNEL_SRC)/copihue/fork.lap \
                      $(KERNEL_SRC)/copihue/zone_img.lap \
                      $(KERNEL_SRC)/copihue/atk_img.lap \
@@ -421,6 +425,31 @@ $(REGS_IMG): src/user/regs.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe1 --sizes -o $(REGS_AXE) src/user/regs.lap > $(BUILD_DIR)/regs.sizes
 	scripts/chksizes.sh $(BUILD_DIR)/regs.sizes data=0 bss=0 entry=0x400000
 	scripts/mkaxe.sh -a $(REGS_AXE) $@ regs_fill
+
+# SCHED: gasta (CPU sin syscalls), ptab (llena la tabla de procesos) y wblk
+# (wait bloqueante), AXE2 del compilador. `fork plant` los escribe en el disco;
+# tests/qemu_sched_test.sh los corre.
+GASTA_AXE = $(BUILD_DIR)/gasta.axe
+GASTA_IMG = $(KERNEL_SRC)/copihue/gasta_img.lap
+PTAB_AXE = $(BUILD_DIR)/ptab.axe
+PTAB_IMG = $(KERNEL_SRC)/copihue/ptab_img.lap
+WBLK_AXE = $(BUILD_DIR)/wblk.axe
+WBLK_IMG = $(KERNEL_SRC)/copihue/wblk_img.lap
+
+$(GASTA_IMG): src/user/gasta.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(GASTA_AXE) src/user/gasta.lap > $(BUILD_DIR)/gasta.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/gasta.sizes entry=0x400000 data=0 bss=0
+	scripts/mkaxe.sh -a $(GASTA_AXE) $@ gasta_fill
+
+$(PTAB_IMG): src/user/ptab.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(PTAB_AXE) src/user/ptab.lap > $(BUILD_DIR)/ptab.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/ptab.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(PTAB_AXE) $@ ptab_fill
+
+$(WBLK_IMG): src/user/wblk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(WBLK_AXE) src/user/wblk.lap > $(BUILD_DIR)/wblk.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/wblk.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(WBLK_AXE) $@ wblk_fill
 
 # Programa de la zona. Misma cabecera AXE1; zone plant lo escribe como ztest.
 ZONE_BIN = $(BUILD_DIR)/zona.bin
@@ -701,6 +730,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -743,6 +773,11 @@ qemu-ahci-fs-test: $(OS_IMAGE)
 .PHONY: qemu-zoneip-test
 qemu-zoneip-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
+
+# SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
+.PHONY: qemu-sched-test
+qemu-sched-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
 
 # Etapa 4: fork, wait y exec desde anillo 3 (tests/qemu_fork_test.sh).
 .PHONY: qemu-fork-test
@@ -878,6 +913,7 @@ help:
 	@echo "  make qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh)."
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."
+	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."

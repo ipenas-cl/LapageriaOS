@@ -5,7 +5,8 @@
 # src/user/). Todo corre en anillo 3:
 #
 #   exec fork    fork (29): el hijo ve val = 33 heredado, lo cambia a 22; el
-#                padre ve el pid del hijo, un segundo fork da FORK_E_NOSLOT
+#                padre ve el pid del hijo, llena la tabla (SCHED: NPROC = 8) con 6
+#                hijos zombis y el fork siguiente da FORK_E_NOSLOT
 #                (-41), wait (31) bloqueante le da el pid en rax y el código 7
 #                en rdx (`let (w, code) = syscall2(31, c, 0)`, PIN24), y su
 #                val sigue en 33: la misma va (0x401000) es memoria distinta.
@@ -138,12 +139,13 @@ need "fork child before=33" "el hijo no heredó val=33"
 need "fork child after=22" "el hijo no vio su escritura"
 child=$(printf '%s\n' "$out" | sed -n 's/^fork parent child=\([0-9-][0-9]*\)$/\1/p')
 [ -n "$child" ] || fail "el padre no imprimió el pid del hijo: $out"
-[ "$child" -ge 3 ] || fail "pid del hijo $child (se esperaba >= 3, distinto del padre): $out"
+[ "$child" -ge 9 ] || fail "pid del hijo $child (se esperaba >= 9: los pids 1..8 son de las ranuras que arma el shell, SCHED): $out"
 need "fork child pid=$child" "el hijo no tiene el pid que vio el padre"
 need "fork parent pid=1" "el padre no es el pid 1"
 need "getpid $child" "getpid del hijo"
 need "getpid 1" "getpid del padre"
-need "fork again err=-41" "un segundo fork con la ranura ocupada no dio FORK_E_NOSLOT"
+need "fork again err=-41 n=6" "con la tabla llena (padre, hijo y 6 zombis: NPROC = 8) fork no dio FORK_E_NOSLOT"
+need "fork reaped=6" "el padre no recogió a los 6 zombis"
 need "fork wait=$child rdx=7" "wait no devolvió el pid en rax y el código 7 en rdx"
 need "fork parent val=33" "la página del padre cambió con la escritura del hijo"
 printf '%s\n' "$out" | grep -Eqx "exit pid=$child freed=[0-9]+" || fail "el hijo no salió: $out"
@@ -151,7 +153,7 @@ printf '%s\n' "$out" | grep -Eqx "exit pid=1 freed=[0-9]+" || fail "el padre no 
 need "exec ok" "exec fork no terminó"
 free1=$(pmm_free)
 [ "$free1" = "$free0" ] || fail "fork: el pool quedó en $free1, antes $free0 (fuga de páginas o tablas)"
-echo "ok   fork: hijo pid=$child ve 0 y val=33, escribe 22; el padre ve su pid, val sigue en 33 (0x401000 distinta), fork otra vez -41, wait=$child y rdx=7 (syscall2), pool igual ($free0)"
+echo "ok   fork: hijo pid=$child ve 0 y val=33, escribe 22; el padre ve su pid, val sigue en 33 (0x401000 distinta), con la tabla llena (8 ranuras: padre, hijo y 6 zombis) fork -41, 6 zombis recogidos, wait=$child y rdx=7 (syscall2), pool igual ($free0)"
 
 # 2. Los bordes de wait.
 typewait "exec fwait" 600

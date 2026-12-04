@@ -97,11 +97,16 @@ let tc_oos: [i64; 32];
 let tc_ool: [i64; 32];
 let tc_txb: [u8; 32768];
 let tc_rxb: [u8; 32768];
-// fd de un proceso -> TCB + 1 (0 = libre). Índice: dueño * 4 + fd.
-let tcp_fdmap: [i64; 16];
+// fd de un proceso -> TCB + 1 (0 = libre). Índice: dueño * 4 + fd. Dueños:
+// las NPROC ranuras de proceso, y TCP_K0 y TCP_K1, los dos dueños de las
+// pruebas del kernel (`tcp test`, desde el shell; antes eran 2 y 3, que con
+// SCHED son ranuras de verdad).
+const TCP_K0 = NPROC;
+const TCP_K1 = NPROC + 1;
+let tcp_fdmap: [i64; (NPROC + 2) * 4];
 // connect en curso por proceso: TCB + 1, y su fd.
-let tcp_cpend: [i64; 2];
-let tcp_cfd: [i64; 2];
+let tcp_cpend: [i64; NPROC];
+let tcp_cfd: [i64; NPROC];
 let tcp_last: [u8; 1600];
 let tcp_lastlen: i64 = 0;
 let tcp_dry: i64 = 0;
@@ -268,12 +273,15 @@ fn tcp_reset() -> i64 {
     tcp_f_swat = 0;
     tcp_f_held = 0;
     i = 0;
-    while (i < 16) {
+    while (i < (NPROC + 2) * 4) {
         tcp_fdmap[i] = 0;
         i = i + 1;
     }
-    tcp_cpend[0] = 0;
-    tcp_cpend[1] = 0;
+    i = 0;
+    while (i < NPROC) {
+        tcp_cpend[i] = 0;
+        i = i + 1;
+    }
     return 0;
 }
 
@@ -283,7 +291,7 @@ fn tcp_reset() -> i64 {
 fn tcp_event(t: i64) -> i64 {
     let o = tc_own[t];
     if (o < 0 && tc_par[t] != 0) { o = tc_own[tc_par[t] - 1]; }
-    if (o >= 0 && o < 2) {
+    if (o >= 0 && o < NPROC) {
         if (proc_state[o] == 4) { proc_state[o] = 1; }
     }
     return 0;
@@ -559,7 +567,7 @@ fn tcp_free_tcb() -> i64 {
 }
 
 fn tcp_fd_t(owner: i64, fd: i64) -> i64 {
-    if (owner < 0 || owner > 3) { return 0 - 1; }
+    if (owner < 0 || owner > TCP_K1) { return 0 - 1; }
     if (fd < 0 || fd > 3) { return 0 - 1; }
     let m = tcp_fdmap[owner * 4 + fd];
     if (m == 0) { return 0 - 1; }
@@ -1438,7 +1446,7 @@ fn tcp_sleep(me: i64, tmo: i64) -> i64 {
     }
     let q = udp_ready_other(me);
     if (q >= 0) { tcp_park(me, q); }
-    if (bg_on != 0 && shell_ctx.rip != 0) { tcp_park(me, 0 - 1); }
+    if (bg_on != 0 && shell_ksp != 0) { tcp_park(me, 0 - 1); }
     sti();
     hlt();
     cli();
@@ -1453,7 +1461,7 @@ fn tcp_do_listen(me: i64, port: i64) -> i64 {
 
 fn tcp_listen_at(me: i64, port: i64, lip: i64) -> i64 {
     if (port < 1 || port > 65535) { return 0 - 22; }
-    if (me < 0 || me > 3) { return 0 - 22; }
+    if (me < 0 || me > TCP_K1) { return 0 - 22; }
     if (tcp_find_listen(lip, port) >= 0) { return 0 - 98; }
     let fd = tcp_free_fd(me);
     if (fd < 0) { return 0 - 24; }
@@ -1507,10 +1515,10 @@ fn tcp_do_connect(me: i64, dst: i64, tmo: i64) -> i64 {
 // connect desde la IP local lip (la de la zona del proceso). Al volver a
 // entrar tras dormir, el TCB pendiente ya tiene la suya.
 fn tcp_connect_at(me: i64, dst: i64, tmo: i64, lip: i64) -> i64 {
-    if (me < 0 || me > 3) { return 0 - 22; }
+    if (me < 0 || me > TCP_K1) { return 0 - 22; }
     let t = 0 - 1;
     let fd = 0 - 1;
-    if (me < 2 && tcp_cpend[me] != 0) {
+    if (me < NPROC && tcp_cpend[me] != 0) {
         t = tcp_cpend[me] - 1;
         fd = tcp_cfd[me];
     } else {
@@ -1542,7 +1550,7 @@ fn tcp_connect_at(me: i64, dst: i64, tmo: i64, lip: i64) -> i64 {
         tc_own[t] = me;
         tcp_setst(t, 2);
         tcp_fdmap[me * 4 + fd] = t + 1;
-        if (me < 2) {
+        if (me < NPROC) {
             tcp_cpend[me] = t + 1;
             tcp_cfd[me] = fd;
         }
@@ -1555,7 +1563,7 @@ fn tcp_connect_at(me: i64, dst: i64, tmo: i64, lip: i64) -> i64 {
         tcp_poll();
         let st = tc_st[t];
         if (st == 4 || st == 7) {
-            if (me < 2) { tcp_cpend[me] = 0; }
+            if (me < NPROC) { tcp_cpend[me] = 0; }
             return fd;
         }
         if (st == 11 || st == 0) {
@@ -1563,14 +1571,14 @@ fn tcp_connect_at(me: i64, dst: i64, tmo: i64, lip: i64) -> i64 {
             if (e == 0) { e = 0 - 104; }
             tcp_drop(t);
             tcp_fdmap[me * 4 + fd] = 0;
-            if (me < 2) { tcp_cpend[me] = 0; }
+            if (me < NPROC) { tcp_cpend[me] = 0; }
             return e;
         }
         if (tmo == 0 || tcp_sleep(me, tmo) != 0) {
             // Plazo vencido: se aborta el intento.
             tcp_drop(t);
             tcp_fdmap[me * 4 + fd] = 0;
-            if (me < 2) { tcp_cpend[me] = 0; }
+            if (me < NPROC) { tcp_cpend[me] = 0; }
             return 0 - 110;
         }
     }
@@ -1681,7 +1689,7 @@ fn tcp_release(owner: i64) -> i64 {
         tcp_do_close(owner, fd);
         fd = fd + 1;
     }
-    if (owner >= 0 && owner < 2) {
+    if (owner >= 0 && owner < NPROC) {
         tcp_cpend[owner] = 0;
     }
     return 0;
@@ -1852,7 +1860,7 @@ fn tcp_t_pat(n: i64, base: i64) -> i64 {
 fn tcp_st_ooo() -> i64 {
     tcp_reset();
     tcp_inj_win = 2000;
-    let t = tcp_t_conn(2, 5003, 2999);
+    let t = tcp_t_conn(TCP_K0, 5003, 2999);
     if (t < 0) { return 100; }
     let iss = tcp_t_iss;
     if (tc_rnxt[t] != 3000) { return 101; }
@@ -1868,18 +1876,18 @@ fn tcp_st_ooo() -> i64 {
     tcp_inj(5003, 24, 3400, iss + 1, 50, 0);
     if (tcp_l_ack() != 3000 || tcp_oo_blocks(t) != 2 || tcp_ooo_n != o0 + 3) { return 104; }
     // Nada es legible todavía.
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 16, 0) != (0 - 11)) { return 105; }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 16, 0) != (0 - 11)) { return 105; }
     // Llega el primero: se absorbe el bloque [100,300) y queda el de 400.
     tcp_inj_c0 = 0;
     tcp_inj(5003, 24, 3000, iss + 1, 100, 0);
     if (tcp_l_ack() != 3300 || tc_rxn[t] != 300 || tcp_oo_blocks(t) != 1) { return 106; }
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 512, 0) != 300) { return 107; }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 512, 0) != 300) { return 107; }
     if (tcp_t_pat(300, 0) == 0) { return 108; }
     // Se llena el hueco [300,400): sale también [400,450).
     tcp_inj_c0 = 44;
     tcp_inj(5003, 24, 3300, iss + 1, 100, 0);
     if (tcp_l_ack() != 3450 || tc_rxn[t] != 150 || tcp_oo_blocks(t) != 0) { return 109; }
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 512, 0) != 150) { return 110; }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 512, 0) != 150) { return 110; }
     if (tcp_t_pat(150, 300) == 0) { return 111; }
     // Duplicado y solapado dentro de la cola: un solo bloque de 150.
     tcp_inj_c0 = 38;
@@ -1921,31 +1929,31 @@ fn tcp_st_rtt() -> i64 {
     tcp_reset();
     tcp_inj_win = 2000;
     tcp_skew = 100;
-    let lfd = tcp_do_listen(2, 5004);
+    let lfd = tcp_do_listen(TCP_K0, 5004);
     if (lfd != 0) { return 120; }
     tcp_inj(5004, 2, 700, 0, 0, 0);
     let iss = tcp_l_seq();
     tcp_skew = 108;
     tcp_inj(5004, 16, 701, iss + 1, 0, 0);
-    let cfd = tcp_do_accept(2, lfd, 0);
-    let t = tcp_fd_t(2, cfd);
+    let cfd = tcp_do_accept(TCP_K0, lfd, 0);
+    let t = tcp_fd_t(TCP_K0, cfd);
     if (t < 0) { return 121; }
     // R = 8: SRTT 8 (x8 = 64), RTTVAR 4 (x4 = 16), RTO = 8 + 16 = 24.
     if (tc_srtt[t] != 64 || tc_rvar[t] != 16 || tc_rto[t] != 24) { return 122; }
     let n0 = tcp_rtt_n;
     // R = 8 otra vez: RTTVAR x4 = 16 - 4 + 0 = 12, SRTT igual, RTO = 8 + 12.
-    if (tcp_do_send(2, cfd, tcp_hold as i64, 100, 0) != 100) { return 123; }
+    if (tcp_do_send(TCP_K0, cfd, tcp_hold as i64, 100, 0) != 100) { return 123; }
     tcp_skew = 116;
     tcp_inj(5004, 16, 701, iss + 101, 0, 0);
     if (tc_srtt[t] != 64 || tc_rvar[t] != 12 || tc_rto[t] != 20 || tcp_rtt_n != n0 + 1) { return 124; }
     // R = 16: |64 - 128| / 8 = 8, RTTVAR x4 = 12 - 3 + 8 = 17, SRTT x8 = 72, RTO = 9 + 17.
-    if (tcp_do_send(2, cfd, tcp_hold as i64, 100, 0) != 100) { return 125; }
+    if (tcp_do_send(TCP_K0, cfd, tcp_hold as i64, 100, 0) != 100) { return 125; }
     tcp_skew = 132;
     tcp_inj(5004, 16, 701, iss + 201, 0, 0);
     if (tc_srtt[t] != 72 || tc_rvar[t] != 17 || tc_rto[t] != 26) { return 126; }
     // Karn: el segmento se retransmite, su ACK no da muestra.
     let n1 = tcp_rtt_n;
-    if (tcp_do_send(2, cfd, tcp_hold as i64, 100, 0) != 100) { return 127; }
+    if (tcp_do_send(TCP_K0, cfd, tcp_hold as i64, 100, 0) != 100) { return 127; }
     tcp_skew = 132 + 26 + 1;
     tcp_tick();
     if (tc_rto[t] != 52) { return 128; }
@@ -1953,7 +1961,7 @@ fn tcp_st_rtt() -> i64 {
     tcp_inj(5004, 16, 701, iss + 301, 0, 0);
     if (tcp_rtt_n != n1 || tc_rto[t] != 26) { return 129; }
     // SYN|ACK retransmitido: sin muestra y RTO de 300 al empezar los datos.
-    let l2 = tcp_do_listen(2, 5005);
+    let l2 = tcp_do_listen(TCP_K0, 5005);
     tcp_skew = 200;
     tcp_inj(5005, 2, 900, 0, 0, 0);
     let iss2 = tcp_l_seq();
@@ -1962,8 +1970,8 @@ fn tcp_st_rtt() -> i64 {
     tcp_skew = 261;
     let n2 = tcp_rtt_n;
     tcp_inj(5005, 16, 901, iss2 + 1, 0, 0);
-    let c2 = tcp_do_accept(2, l2, 0);
-    let t2 = tcp_fd_t(2, c2);
+    let c2 = tcp_do_accept(TCP_K0, l2, 0);
+    let t2 = tcp_fd_t(TCP_K0, c2);
     if (t2 < 0) { return 130; }
     if (tc_rto[t2] != 300 || tcp_rtt_n != n2 || tc_hrtt[t2] != 0) { return 131; }
     if (tc_cwnd[t2] != 2920 || tc_ssth[t2] < 1000000) { return 132; }
@@ -1978,13 +1986,13 @@ fn tcp_st_cc() -> i64 {
     tcp_reset();
     tcp_skew = 0;
     tcp_inj_win = 60000;
-    let t = tcp_t_conn(2, 5006, 5000);
+    let t = tcp_t_conn(TCP_K0, 5006, 5000);
     if (t < 0) { return 140; }
     let iss = tcp_t_iss;
     if (tc_cwnd[t] != 2920) { return 141; }
     // Dos envíos de 2048: con cwnd 2920 salen solo 2920 bytes.
-    if (tcp_do_send(2, 1, tcp_hold as i64, 2048, 0) != 2048) { return 142; }
-    if (tcp_do_send(2, 1, tcp_hold as i64, 2048, 0) != 2048) { return 143; }
+    if (tcp_do_send(TCP_K0, 1, tcp_hold as i64, 2048, 0) != 2048) { return 142; }
+    if (tcp_do_send(TCP_K0, 1, tcp_hold as i64, 2048, 0) != 2048) { return 143; }
     if (tcp_sub(tc_nxt[t], tc_una[t]) != 2920) { return 144; }
     // Arranque lento: confirmar 1460 sube cwnd 1460 y salen los 1176 que faltaban.
     tcp_inj(5006, 16, 5001, iss + 1 + 1460, 0, 0);
@@ -2001,8 +2009,8 @@ fn tcp_st_cc() -> i64 {
     tcp_inj(5006, 16, 5001, iss + 1 + 4096, 0, 0);
     if (tc_una[t] != ((iss + 1 + 4096) & 0xFFFFFFFF) || tc_txn[t] != 0 || tc_dl[t] != 0) { return 149; }
     // Tras el timeout, un ACK que pasa lo reenviado (tc_nxt retrocedió).
-    if (tcp_do_send(2, 1, tcp_hold as i64, 2048, 0) != 2048) { return 150; }
-    if (tcp_do_send(2, 1, tcp_hold as i64, 2048, 0) != 2048) { return 151; }
+    if (tcp_do_send(TCP_K0, 1, tcp_hold as i64, 2048, 0) != 2048) { return 150; }
+    if (tcp_do_send(TCP_K0, 1, tcp_hold as i64, 2048, 0) != 2048) { return 151; }
     let una1 = tc_una[t];
     let mx1 = tc_max[t];
     tcp_skew = tcp_skew + 500;
@@ -2015,11 +2023,11 @@ fn tcp_st_cc() -> i64 {
     // Retransmisión rápida: 4096 bytes en vuelo, tres ACK duplicados.
     tcp_reset();
     tcp_inj_win = 60000;
-    t = tcp_t_conn(2, 5007, 6000);
+    t = tcp_t_conn(TCP_K0, 5007, 6000);
     iss = tcp_t_iss;
     tc_cwnd[t] = 20000;
-    if (tcp_do_send(2, 1, tcp_hold as i64, 2048, 0) != 2048) { return 156; }
-    if (tcp_do_send(2, 1, tcp_hold as i64, 2048, 0) != 2048) { return 157; }
+    if (tcp_do_send(TCP_K0, 1, tcp_hold as i64, 2048, 0) != 2048) { return 156; }
+    if (tcp_do_send(TCP_K0, 1, tcp_hold as i64, 2048, 0) != 2048) { return 157; }
     if (tcp_sub(tc_nxt[t], tc_una[t]) != 4096) { return 158; }
     let f0 = tcp_fast_n;
     tcp_inj(5007, 16, 6001, iss + 1, 0, 0);
@@ -2048,9 +2056,9 @@ fn tcp_st_cc() -> i64 {
 fn tcp_st_full() -> i64 {
     tcp_reset();
     tcp_inj_win = 2000;
-    let l1 = tcp_do_listen(2, 6001);
-    let l2 = tcp_do_listen(2, 6002);
-    let l3 = tcp_do_listen(2, 6003);
+    let l1 = tcp_do_listen(TCP_K0, 6001);
+    let l2 = tcp_do_listen(TCP_K0, 6002);
+    let l3 = tcp_do_listen(TCP_K0, 6003);
     if (l1 != 0 || l2 != 1 || l3 != 2) { return 170; }
     // 3 hijos en 6001 y 2 en 6002: 3 + 5 = 8 bloques.
     let i = 0;
@@ -2078,31 +2086,31 @@ fn tcp_st_full() -> i64 {
     tcp_inj_sport = 4000;
     if (tcp_bklog != b0 + 1 || tcp_tx_n != t0 || tcp_full != f0 + 1) { return 175; }
     // listen y connect del otro dueño también se rechazan.
-    if (tcp_do_listen(3, 6200) != (0 - 24)) { return 176; }
-    if (tcp_do_connect(3, (0x0A000202 << 16) | 4000, 0) != (0 - 24)) { return 177; }
-    if (tcp_fdmap[3 * 4] != 0 || tcp_cpend[1] != 0) { return 178; }
+    if (tcp_do_listen(TCP_K1, 6200) != (0 - 24)) { return 176; }
+    if (tcp_do_connect(TCP_K1, (0x0A000202 << 16) | 4000, 0) != (0 - 24)) { return 177; }
+    if (tcp_fdmap[TCP_K1 * 4] != 0 || tcp_cpend[1] != 0) { return 178; }
     // Cerrar los escuchadores libera sus hijos (con RST a los SYN_RCVD).
-    tcp_do_close(2, l1);
+    tcp_do_close(TCP_K0, l1);
     if (tcp_used() != 4) { return 179; }
-    tcp_do_close(2, l2);
-    tcp_do_close(2, l3);
+    tcp_do_close(TCP_K0, l2);
+    tcp_do_close(TCP_K0, l3);
     if (tcp_used() != 0) { return 180; }
     // Y vuelve a haber lugar.
-    let t = tcp_t_conn(2, 6004, 100);
+    let t = tcp_t_conn(TCP_K0, 6004, 100);
     if (t < 0 || tcp_used() != 2) { return 181; }
     tcp_reset();
     // TIME_WAIT reciclado: el hijo de 5009 cierra primero y queda en TIME_WAIT.
-    t = tcp_t_conn(2, 5009, 100);
+    t = tcp_t_conn(TCP_K0, 5009, 100);
     if (t < 0) { return 182; }
     let iss = tcp_t_iss;
-    tcp_do_close(2, 1);
+    tcp_do_close(TCP_K0, 1);
     if (tc_st[t] != 5) { return 183; }
     tcp_inj(5009, 16, 101, iss + 2, 0, 0);
     tcp_inj(5009, 17, 101, iss + 2, 0, 0);
     if (tc_st[t] != 10) { return 184; }
     // 1 TIME_WAIT + 5009 + 6001 con 3 hijos + 6002 con 1 hijo = 8.
-    let a = tcp_do_listen(2, 6001);
-    let b = tcp_do_listen(2, 6002);
+    let a = tcp_do_listen(TCP_K0, 6001);
+    let b = tcp_do_listen(TCP_K0, 6002);
     if (a < 0 || b < 0) { return 185; }
     i = 0;
     while (i < 4) {
@@ -2128,7 +2136,7 @@ fn tcp_st_full() -> i64 {
 fn tcp_st_fault() -> i64 {
     tcp_reset();
     tcp_inj_win = 2000;
-    let t = tcp_t_conn(2, 5008, 9000);
+    let t = tcp_t_conn(TCP_K0, 5008, 9000);
     if (t < 0) { return 190; }
     let iss = tcp_t_iss;
     // swap: A (9001) se retiene, B (9101) entra primero y luego A.
@@ -2140,7 +2148,7 @@ fn tcp_st_fault() -> i64 {
     tcp_inj_c0 = 100;
     tcp_inj(5008, 24, 9101, iss + 1, 100, 0);
     if (tcp_f_held != 0 || tc_rxn[t] != 200 || tc_rnxt[t] != 9201 || tcp_l_ack() != 9201) { return 192; }
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 512, 0) != 200) { return 193; }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 512, 0) != 200) { return 193; }
     if (tcp_t_pat(200, 0) == 0) { return 194; }
     // El retenido sin sucesor sale a los 20 ticks.
     tcp_f_swat = 1;
@@ -2150,7 +2158,7 @@ fn tcp_st_fault() -> i64 {
     tcp_skew = tcp_skew + 25;
     tcp_tick();
     if (tcp_f_held != 0 || tc_rxn[t] != 50 || tcp_l_ack() != 9251) { return 196; }
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 512, 0) != 50) { return 197; }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 512, 0) != 50) { return 197; }
     // rxdrop 2 1: el segundo con datos se pierde.
     let d0 = tcp_fdrop;
     tcp_f_rxat = 2;
@@ -2166,7 +2174,7 @@ fn tcp_st_fault() -> i64 {
     let tx0 = tcp_tx_n;
     tcp_f_txat = 1;
     tcp_f_txn = 1;
-    if (tcp_do_send(2, 1, tcp_hold as i64, 10, 0) != 10) { return 201; }
+    if (tcp_do_send(TCP_K0, 1, tcp_hold as i64, 10, 0) != 10) { return 201; }
     if (tcp_tx_n != tx0 || tcp_fdrop != d0 + 2) { return 202; }
     tcp_skew = tcp_skew + 60;
     tcp_tick();
@@ -2205,11 +2213,11 @@ fn tcp_selftest() -> i64 {
     if (tcp_sub(5, 5) != 0) { return tcp_fail(3); }
     if (tcp_rand() == tcp_rand()) { return tcp_fail(4); }
     // Handshake pasivo.
-    let lfd = tcp_do_listen(2, 5000);
+    let lfd = tcp_do_listen(TCP_K0, 5000);
     if (lfd != 0) { return tcp_fail(5); }
-    if (tcp_do_listen(3, 5000) != (0 - 98)) { return tcp_fail(6); }
-    if (tcp_do_listen(2, 0) != (0 - 22)) { return tcp_fail(7); }
-    if (tcp_do_accept(2, 0, 0) != (0 - 11)) { return tcp_fail(8); }
+    if (tcp_do_listen(TCP_K1, 5000) != (0 - 98)) { return tcp_fail(6); }
+    if (tcp_do_listen(TCP_K0, 0) != (0 - 22)) { return tcp_fail(7); }
+    if (tcp_do_accept(TCP_K0, 0, 0) != (0 - 11)) { return tcp_fail(8); }
     if (tcp_inj(5000, 2, 1000, 0, 0, 0) != 0) { return tcp_fail(9); }
     if (tcp_l_fl() != 0x12 || tcp_l_ack() != 1001) { return tcp_fail(10); }
     let iss = tcp_l_seq();
@@ -2217,14 +2225,14 @@ fn tcp_selftest() -> i64 {
     // Opción MSS 1460 y checksum válido en el SYN|ACK.
     if ((tcp_last[54] & 255) != 2 || (tcp_last[55] & 255) != 4 || tcp_g16(tcp_last, 56) != 1460) { return tcp_fail(12); }
     if (net_fold(net_sum(tcp_last, 34, 24, tcp_pseudo(tcp_last, 24))) != 0) { return tcp_fail(13); }
-    if (tcp_do_accept(2, 0, 0) != (0 - 11)) { return tcp_fail(14); }
+    if (tcp_do_accept(TCP_K0, 0, 0) != (0 - 11)) { return tcp_fail(14); }
     // Checksum malo: se cuenta y se descarta.
     let b0 = tcp_bad;
     if (tcp_inj(5000, 16, 1001, iss + 1, 0, 1) != 1) { return tcp_fail(15); }
     if (tcp_bad != b0 + 1) { return tcp_fail(16); }
-    if (tcp_do_accept(2, 0, 0) != (0 - 11)) { return tcp_fail(17); }
+    if (tcp_do_accept(TCP_K0, 0, 0) != (0 - 11)) { return tcp_fail(17); }
     tcp_inj(5000, 16, 1001, iss + 1, 0, 0);
-    let cfd = tcp_do_accept(2, 0, 0);
+    let cfd = tcp_do_accept(TCP_K0, 0, 0);
     if (cfd != 1) { return tcp_fail(18); }
     // Datos recibidos: 5 bytes, ACK 1006.
     tcp_inj(5000, 24, 1001, iss + 1, 5, 0);
@@ -2234,17 +2242,17 @@ fn tcp_selftest() -> i64 {
     tcp_inj(5000, 24, 1001, iss + 1, 5, 0);
     tcp_inj(5000, 24, 2000, iss + 1, 5, 0);
     if (tcp_dup != d0 + 2 || tcp_l_ack() != 1006) { return tcp_fail(20); }
-    let t = tcp_fd_t(2, 1);
+    let t = tcp_fd_t(TCP_K0, 1);
     if (tc_rxn[t] != 5) { return tcp_fail(21); }
     // Lee los 5 bytes (a un buffer del kernel).
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 16, 0) != 5) { return tcp_fail(22); }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 16, 0) != 5) { return tcp_fail(22); }
     if (udp_tmp[0] != 97 || udp_tmp[4] != 101) { return tcp_fail(23); }
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 16, 0) != (0 - 11)) { return tcp_fail(24); }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 16, 0) != (0 - 11)) { return tcp_fail(24); }
     // Envío: 3 bytes salen con seq iss+1 y se confirman.
     udp_tmp[0] = 120;
     udp_tmp[1] = 121;
     udp_tmp[2] = 122;
-    if (tcp_do_send(2, 1, udp_tmp as i64, 3, 0) != 3) { return tcp_fail(25); }
+    if (tcp_do_send(TCP_K0, 1, udp_tmp as i64, 3, 0) != 3) { return tcp_fail(25); }
     if (tcp_l_fl() != 0x18 || tcp_sub(tcp_l_seq(), iss + 1) != 0 || (tcp_last[54] & 255) != 120) { return tcp_fail(26); }
     if (tc_dl[t] == 0) { return tcp_fail(27); }
     // Sin ACK, el timer retransmite el mismo segmento y duplica el RTO.
@@ -2262,14 +2270,14 @@ fn tcp_selftest() -> i64 {
     // FIN del par: ACK, CLOSE_WAIT y recv devuelve 0.
     tcp_inj(5000, 17, 1006, iss + 4, 0, 0);
     if (tc_st[t] != 7 || tcp_l_ack() != 1007) { return tcp_fail(32); }
-    if (tcp_do_recv(2, 1, udp_tmp as i64, 16, 0) != 0) { return tcp_fail(33); }
+    if (tcp_do_recv(TCP_K0, 1, udp_tmp as i64, 16, 0) != 0) { return tcp_fail(33); }
     // close: sale el FIN con seq iss+4 y queda en LAST_ACK.
-    if (tcp_do_close(2, 1) != 0) { return tcp_fail(34); }
+    if (tcp_do_close(TCP_K0, 1) != 0) { return tcp_fail(34); }
     if (tc_st[t] != 9 || tcp_l_fl() != 0x11 || tcp_sub(tcp_l_seq(), iss + 4) != 0) { return tcp_fail(35); }
-    if (tcp_do_close(2, 1) != (0 - 9)) { return tcp_fail(36); }
+    if (tcp_do_close(TCP_K0, 1) != (0 - 9)) { return tcp_fail(36); }
     tcp_inj(5000, 16, 1007, iss + 5, 0, 0);
     if (tc_st[t] != 0) { return tcp_fail(37); }
-    if (tcp_do_close(2, 0) != 0) { return tcp_fail(38); }
+    if (tcp_do_close(TCP_K0, 0) != 0) { return tcp_fail(38); }
     if (tcp_used() != 0) { return tcp_fail(39); }
     // Puerto cerrado: SYN -> RST|ACK con ack = seq + 1; ACK -> RST con seq = ack.
     let o0 = tcp_rstout;
@@ -2282,9 +2290,9 @@ fn tcp_selftest() -> i64 {
     tcp_inj(5999, 4, 1, 0, 0, 0);
     if (tcp_rstout != o0 + 2) { return tcp_fail(43); }
     // Conexión activa: SYN, SYN|ACK, establecida; el par manda RST.
-    let afd = tcp_do_connect(2, (0x0A000202 << 16) | 4000, 0);
+    let afd = tcp_do_connect(TCP_K0, (0x0A000202 << 16) | 4000, 0);
     if (afd != (0 - 110)) { return tcp_fail(44); }
-    afd = tcp_do_connect(3, (0x0A000202 << 16) | 4000, 0);
+    afd = tcp_do_connect(TCP_K1, (0x0A000202 << 16) | 4000, 0);
     if (afd != (0 - 110)) { return tcp_fail(45); }
     if (tcp_used() != 0) { return tcp_fail(46); }
     // Como el plazo 0 aborta, se arma el TCB a mano para seguir el SYN.
@@ -2292,7 +2300,7 @@ fn tcp_selftest() -> i64 {
     tcp_init(at, 40000, 4000, 0x0A000202, NET_IP_GLOBAL);
     tc_own[at] = 2;
     tc_st[at] = 2;
-    tcp_fdmap[2 * 4 + 0] = at + 1;
+    tcp_fdmap[TCP_K0 * 4 + 0] = at + 1;
     tcp_seg(at, 2, tc_iss[at], 0, 0);
     if (tcp_l_fl() != 0x02 || tcp_l_ack() != 0) { return tcp_fail(47); }
     let aiss = tc_iss[at];
@@ -2300,27 +2308,27 @@ fn tcp_selftest() -> i64 {
     if (tc_st[at] != 4 || tcp_l_fl() != 0x10 || tcp_l_ack() != 9001) { return tcp_fail(48); }
     tcp_inj(40000, 4, 9001, 0, 0, 0);
     if (tc_st[at] != 11 || tc_err[at] != (0 - 104)) { return tcp_fail(49); }
-    if (tcp_do_recv(2, 0, udp_tmp as i64, 16, 0) != (0 - 104)) { return tcp_fail(50); }
-    if (tcp_do_send(2, 0, udp_tmp as i64, 1, 0) != (0 - 104)) { return tcp_fail(51); }
-    if (tcp_do_close(2, 0) != 0) { return tcp_fail(52); }
+    if (tcp_do_recv(TCP_K0, 0, udp_tmp as i64, 16, 0) != (0 - 104)) { return tcp_fail(50); }
+    if (tcp_do_send(TCP_K0, 0, udp_tmp as i64, 1, 0) != (0 - 104)) { return tcp_fail(51); }
+    if (tcp_do_close(TCP_K0, 0) != 0) { return tcp_fail(52); }
     if (tcp_used() != 0) { return tcp_fail(53); }
     // SYN rechazado: RST|ACK en SYN_SENT da -111.
     tcp_init(at, 40001, 4000, 0x0A000202, NET_IP_GLOBAL);
     tc_own[at] = 2;
     tc_st[at] = 2;
-    tcp_fdmap[2 * 4 + 0] = at + 1;
+    tcp_fdmap[TCP_K0 * 4 + 0] = at + 1;
     aiss = tc_iss[at];
     tcp_inj(40001, 20, 0, aiss + 1, 0, 0);
     if (tc_st[at] != 11 || tc_err[at] != (0 - 111)) { return tcp_fail(54); }
-    tcp_do_close(2, 0);
+    tcp_do_close(TCP_K0, 0);
     // Cierre activo: close -> FIN, ACK -> FIN_WAIT_2, FIN -> TIME_WAIT, 200 ticks.
     tcp_init(at, 40002, 4000, 0x0A000202, NET_IP_GLOBAL);
     tc_own[at] = 2;
     tc_st[at] = 2;
-    tcp_fdmap[2 * 4 + 0] = at + 1;
+    tcp_fdmap[TCP_K0 * 4 + 0] = at + 1;
     aiss = tc_iss[at];
     tcp_inj(40002, 18, 500, aiss + 1, 0, 0);
-    tcp_do_close(2, 0);
+    tcp_do_close(TCP_K0, 0);
     if (tc_st[at] != 5 || tcp_l_fl() != 0x11 || tcp_sub(tcp_l_seq(), aiss + 1) != 0) { return tcp_fail(55); }
     tcp_inj(40002, 16, 501, aiss + 2, 0, 0);
     if (tc_st[at] != 6) { return tcp_fail(56); }
@@ -2333,24 +2341,24 @@ fn tcp_selftest() -> i64 {
     tcp_tick();
     if (tc_st[at] != 0 || tcp_used() != 0) { return tcp_fail(59); }
     // Cierre con datos sin leer: RST y libera.
-    lfd = tcp_do_listen(2, 5001);
+    lfd = tcp_do_listen(TCP_K0, 5001);
     tcp_inj(5001, 2, 100, 0, 0, 0);
     iss = tcp_l_seq();
     tcp_inj(5001, 16, 101, iss + 1, 0, 0);
-    cfd = tcp_do_accept(2, lfd, 0);
+    cfd = tcp_do_accept(TCP_K0, lfd, 0);
     if (cfd < 0) { return tcp_fail(60); }
     tcp_inj(5001, 24, 101, iss + 1, 4, 0);
-    if (tcp_do_close(2, cfd) != 0) { return tcp_fail(61); }
+    if (tcp_do_close(TCP_K0, cfd) != 0) { return tcp_fail(61); }
     if (tcp_l_fl() != 0x14) { return tcp_fail(62); }
-    tcp_do_close(2, lfd);
+    tcp_do_close(TCP_K0, lfd);
     if (tcp_used() != 0) { return tcp_fail(63); }
     // Ventana: sin leer, la recepción se llena en 4096 y no pasa de ahí.
-    lfd = tcp_do_listen(2, 5002);
+    lfd = tcp_do_listen(TCP_K0, 5002);
     tcp_inj(5002, 2, 10, 0, 0, 0);
     iss = tcp_l_seq();
     tcp_inj(5002, 16, 11, iss + 1, 0, 0);
-    cfd = tcp_do_accept(2, lfd, 0);
-    t = tcp_fd_t(2, cfd);
+    cfd = tcp_do_accept(TCP_K0, lfd, 0);
+    t = tcp_fd_t(TCP_K0, cfd);
     let q = 0;
     let sq = 11;
     while (q < 100) {
@@ -2360,8 +2368,8 @@ fn tcp_selftest() -> i64 {
     }
     if (tc_rxn[t] > 4096 || tc_rxn[t] < 3800) { return tcp_fail(64); }
     if (tcp_g16(tcp_last, 48) != 4096 - tc_rxn[t]) { return tcp_fail(65); }
-    tcp_do_close(2, cfd);
-    tcp_do_close(2, lfd);
+    tcp_do_close(TCP_K0, cfd);
+    tcp_do_close(TCP_K0, lfd);
     if (tcp_used() != 0) { return tcp_fail(66); }
     tcp_inj_win = 2000;
     tcp_inj_sport = 4000;

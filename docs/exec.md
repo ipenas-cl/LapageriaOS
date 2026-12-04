@@ -379,7 +379,7 @@ se pisa con `-1` (la máscara de una zona lo niega), `-2` (escape) ni los de
 |---|---|---|
 | -39 | `SYS_E_CTX` | 29/30/31 fuera del planificador (la demo `user`) |
 | -40 | `FORK_E_NOMEM` | el PMM no tiene marcos |
-| -41 | `FORK_E_NOSLOT` | la otra ranura está ocupada (proceso vivo o zombi sin recoger) |
+| -41 | `FORK_E_NOSLOT` | la tabla de procesos está llena: las 8 ranuras ocupadas (vivos o zombis sin recoger; con 2 ranuras era «la otra ranura está ocupada») |
 | -42 | `FORK_E_QUOTA` | la zona llegó a su tope de páginas |
 | -43 | `FORK_E_NPROC` | la zona llegó a su tope de procesos |
 | -44 | `FORK_E_MAP` | el mapa del hijo falló por otra cosa (no debería pasar) |
@@ -393,7 +393,7 @@ se pisa con `-1` (la máscara de una zona lo niega), `-2` (escape) ni los de
 | -57 | `EXEC_E_QUOTA` | la zona llegó a su tope de páginas |
 | -58 | `EXEC_E_NAME` | nombre vacío o sin 0 en 16 bytes |
 | -60 | `WAIT_E_NOCHILD` | no hay hijos |
-| -61 | `WAIT_E_ALIVE` | el hijo vive (con `flags & 1`, o sin otro proceso a quien ceder) |
+| -61 | `WAIT_E_ALIVE` | el hijo vive, con `flags & 1` (SCHED: sin `flags & 1` wait duerme aunque no haya otro proceso listo) |
 | -62 | `WAIT_E_NOENT` | ningún proceso, vivo o zombi, tiene ese pid |
 | -63 | `WAIT_E_NOTCHILD` | el pid existe pero no es hijo |
 | -64 | (sin usar) | era `WAIT_E_FAULT`, el `ptr` de wait; se quitó en PIN24 |
@@ -408,16 +408,22 @@ registradas en `proc_pages` con sus páginas, y `release_proc` las devuelve
 PMM antes y después (`fork free`). Las dos tablas de la mitad compartida se toman
 una sola vez en el primer exec y se quedan.
 
-**Ranuras: siguen siendo 2.** Cada ranura tiene pilas fijas de anillo 0 y de
-syscall en la RAM baja (0x60000/0x68000 y 0x70000/0x78000), con una página de
-guarda sin mapa debajo de cada una (VM-01, `kguard_va`): de 0x58000 a 0x90000
-no queda lugar. Más ranuras piden mover esas pilas (y sus guardas, y la prueba
-`vm kguard`) y pasar a N los arreglos `[i64; 2]` de `sched.lap`, `udp.lap`,
-`tcp.lap` y `usermode.lap`. Con 2 conviven un padre y un hijo; el segundo fork
-con el hijo vivo o zombi da `FORK_E_NOSLOT`.
+**Ranuras: `NPROC` = 8 (SCHED).** Hasta SCHED eran 2, con las pilas de anillo
+0 y de syscall fijas en la RAM baja (0x60000/0x68000 y 0x70000/0x78000). Ahora
+cada ranura tiene 64 KiB en `kstk_area` (`fork.lap`, en la `.bss` de la imagen,
+la mitad alta que comparten todas las tablas): la pila de TSS.rsp0 y la de
+syscall, 32 KiB cada una con su página más baja como guarda sin hoja
+(`kguard_proc_va`, `nx_split`; `vm kguard` las comprueba). Todas las tablas por
+ranura son `[i64; NPROC]`. El mapa está en `docs/zonas.md`, «Ranuras y pilas».
+fork toma la primera ranura libre; con las 8 ocupadas (vivos o zombis sin
+recoger) da `FORK_E_NOSLOT` (-41): la tabla de procesos está llena. Es el mismo
+hecho que con 2 ranuras se decía «la otra ranura está ocupada»; no es el tope
+de procesos de la zona (`FORK_E_NPROC`, -43, que en una zona con manifiesto es
+la clave `procs=`, 2 si falta).
 
-**fork.** `sys_fork` toma la otra ranura, un pid nuevo (3, 4, ...; 1 y 2 son los
-de las ranuras que arma el shell), la zona del padre (cuenta en su tope de
+**fork.** `sys_fork` toma la primera ranura libre, un pid nuevo (9, 10, ...;
+1..8 son los de las ranuras que arma el shell, pid = ranura + 1; antes de SCHED
+fork empezaba en 3), la zona del padre (cuenta en su tope de
 procesos), tablas nuevas, y recorre la mitad baja del padre (`fork_space`): cada
 hoja con bit de usuario va a un marco nuevo, se copia por `fork_buf` (leída con
 el CR3 del padre, escrita con el del hijo) y toma los permisos de la hoja del
@@ -435,8 +441,14 @@ proceso muerto por una excepción guarda `256 + vector`, que no se confunde con
 un `exit` (8 bits). Si el padre sale antes, sus hijos quedan huérfanos y un
 zombi suyo se libera (`orphan_children`). `wait` bloqueante deja al padre en el
 estado 6 y le arma un marco que vuelve a ejecutar el `syscall` (como `recv` de
-UDP); si no hay otro proceso que pueda correr (el hijo duerme en `recv`),
-devuelve `WAIT_E_ALIVE` en vez de dormir. El pid va en `rax` y el código en
+UDP), con los demás GPR en 0 salvo `rbp`. **wait bloqueante (SCHED):** duerme
+aunque no haya otro proceso que pueda correr (el hijo duerme en `recv`): la CPU
+va al próximo proceso listo; si no hay, con zonas en segundo plano vuelve al
+shell (que sigue atendiendo), y si no, a la tarea ociosa (`idle_loop`, `hlt` en
+su propia pila; `timer_idle_switch` reanuda al primero que quede listo). Sin
+espera activa. Antes devolvía `WAIT_E_ALIVE` en ese caso; ahora -61 sale solo
+con `flags & 1`. Si al hijo lo retiran sin exit (halt, kill, `cputot`),
+`release_proc` también despierta al padre, y su wait da -62 o -60. El pid va en `rax` y el código en
 `rdx` (`sys_wait` devuelve un `WaitRes { pid, code }` y `sys_user` hace
 `return (w.pid, w.code)`); en todo error el código es `WAIT_NOCODE`.
 
@@ -449,11 +461,21 @@ pila nueva en cero, y el proceso arranca en la entrada del archivo. El kernel
 imprime `uexec pid=N old=K freed=K`. Mientras se arma, la imagen vieja y la nueva
 cuentan a la vez en la cuota de la zona.
 
-**Qué no hay.** COW (fork copia todo). Más de 2 ranuras. Herencia de sockets en
-fork. Un `wait` que duerma sin otro proceso listo.
+**Qué no hay.** COW (fork copia todo). Más de 8 ranuras. Herencia de sockets en
+fork. Prioridades (la ronda es pareja).
+
+**SCHED.** `tests/qemu_sched_test.sh` (ver `docs/zonas.md`, «Prueba de
+SCHED») prueba la tabla llena con `ptab` (`src/user/ptab.lap`: hijos que salen
+y quedan zombis; -41 con 7 hijos, -43 con `procs=3`, y liberar una ranura y
+volver a crear) y el wait bloqueante con `wblk` (`src/user/wblk.lap`: el hijo
+duerme en `recv` 200 ticks y sale con 42; el padre, sin nadie más listo,
+duerme en `wait(-1)` y despierta con `(pid, 42)`; y los bordes -60, -65 con pid
+0 y -5, -62, -63 y -61 con `flags & 1`, todos con `rdx=-1`). `fork` llena la
+tabla con 6 zombis antes de pedir el fork que da -41 (`fork again err=-41 n=6`)
+y los recoge (`fork reaped=6`).
 
 **Pruebas.** `tests/qemu_fork_test.sh` (`make qemu-fork-test`, también en
-`make qemu-test`), con `fork plant` (escribe `fork`, `fwait`, `fexec` y `fhijo`,
+`make qemu-test`), con `fork plant` (escribe `fork`, `fwait`, `fexec`, `fhijo`, `regs` y, desde SCHED, `gasta`, `ptab` y `wblk`,
 de `src/user/`), `fork nomem` (corre `fork` con el pool vacío: `pmm_edge_drain`)
 y `fork free` (imprime el pool). Desde PIN24 cada línea de wait imprime los
 dos valores de `syscall2`: `fork wait=<pid> rdx=7`, y en `fwait` cada borde

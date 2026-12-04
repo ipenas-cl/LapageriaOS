@@ -18,11 +18,11 @@ let user_ran: i64 = 0;
 // quieren la mezcla. Lo que quede sin
 // '\n' se vacía antes de cualquier mensaje del kernel sobre ese proceso
 // (falla, muerte, salida): uline_flush.
-let uline: [u8; 256];
-let uline_n: [i64; 2];
+let uline: [u8; NPROC * 128];
+let uline_n: [i64; NPROC];
 
 fn uline_flush(pi: i64) -> i64 {
-    if (pi < 0 || pi > 1) { return 0; }
+    if (pi < 0 || pi >= NPROC) { return 0; }
     let n = uline_n[pi];
     // ZONAS-IP: zona en segundo plano: en una línea propia (bg_nl, sched.lap).
     if (n > 0) { bg_nl(); }
@@ -37,7 +37,7 @@ fn uline_flush(pi: i64) -> i64 {
 
 fn uline_putc(ch: i64) -> i64 {
     let pi = cur_i;
-    if (pi < 0 || pi > 1 || proc_lbuf[pi] == 0) { putc(ch); return 0; }
+    if (pi < 0 || pi >= NPROC || proc_lbuf[pi] == 0) { putc(ch); return 0; }
     let n = uline_n[pi];
     uline[pi * 128 + n] = (ch & 255) as u8;
     uline_n[pi] = n + 1;

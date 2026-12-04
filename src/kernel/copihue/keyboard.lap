@@ -77,14 +77,16 @@ fn kbd_flush() -> i64 {
     return 0;
 }
 
-// ZONAS-IP: con zonas en segundo plano, la espera le presta la CPU a sus
-// procesos (bg_step, sched.lap). Si escribieron algo, el prompt y lo que ya
-// se tecleó vuelven a salir debajo (shell_reprompt).
+// ZONAS-IP: con zonas en segundo plano, la espera es una ventana del shell
+// (bg_wait, sched.lap): el PIT le da la CPU a los procesos. Si escribieron
+// algo, el prompt y lo que ya se tecleó vuelven a salir debajo
+// (shell_reprompt). Sin procesos vivos se termina el modo (bg_check_end).
 fn kbd_getc() -> i64 {
     while (kbd_head == kbd_tail) {
         if (bg_on != 0) {
             let o = con_nout;
-            bg_step();
+            bg_wait();
+            bg_check_end();
             if (con_nout != o) { shell_reprompt(); }
         } else {
             hlt();

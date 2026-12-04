@@ -9,11 +9,13 @@
 //
 // El padre pone val = 33 y llama a fork (syscall 29). El hijo ve 0, imprime el
 // val que heredó (33), lo cambia a 22, lo vuelve a leer, pide su pid
-// (syscall 3) y sale con el código 7. El padre ve el pid del hijo, pide otro
-// fork con el hijo todavía en la otra ranura (vivo o zombi: tiene que dar
-// FORK_E_NOSLOT), espera al hijo con wait (syscall 31, bloqueante; el pid y
-// el código llegan por rax y rdx con `let (w, code) = syscall2(31, c, 0);`), y
-// comprueba que su val sigue en 33: la página de datos del hijo era una copia.
+// (syscall 3) y sale con el código 7. El padre ve el pid del hijo, llena la
+// tabla de procesos con hijos que salen en el acto y quedan zombis hasta que
+// el fork siguiente da FORK_E_NOSLOT (SCHED: con NPROC ranuras; con 2 bastaba
+// un fork más), espera al hijo con wait (syscall 31, bloqueante; el pid y
+// el código llegan por rax y rdx con `let (w, code) = syscall2(31, c, 0);`),
+// recoge a los zombis y comprueba que su val sigue en 33: la página de datos
+// del hijo era una copia.
 //
 // Si el primer fork falla imprime `fork fail err=N` y `fork parent alive`, y
 // sale con 0: el padre sigue vivo (es lo que mira `fork nomem`).
@@ -143,8 +145,18 @@ fn parent_part(c: i64) {
     emit('=');
     put_num(c);
     emit(10);
-    // fork again err=N: la otra ranura la tiene el hijo (vivo o zombi).
-    let again: i64 = syscall(29);
+    // fork again err=N n=K: SCHED, con NPROC ranuras. Más hijos que salen en
+    // el acto (exit 100 + k) y quedan zombis hasta que se los recoge, así la
+    // tabla se llena sin depender del reparto de la CPU: K hijos más (NPROC - 2
+    // con el primero vivo o zombi) y el siguiente fork da FORK_E_NOSLOT (-41).
+    let again: i64 = 0;
+    let n: i64 = 0;
+    while (n < 64) {
+        again = syscall(29);
+        if (again == 0) { syscall(5, 100 + n); }
+        if (again < 0) { break; }
+        n = n + 1;
+    }
     w_fork();
     emit('a');
     emit('g');
@@ -154,6 +166,10 @@ fn parent_part(c: i64) {
     emit(' ');
     w_err();
     put_num(again);
+    emit(' ');
+    emit('n');
+    emit('=');
+    put_num(n);
     emit(10);
     // fork wait=N rdx=N: wait bloqueante por ese pid. Los dos valores de la
     // syscall: el pid en rax y el código de salida en rdx.
@@ -171,6 +187,24 @@ fn parent_part(c: i64) {
     emit('x');
     emit('=');
     put_num(code);
+    emit(10);
+    // fork reaped=K: los zombis de arriba, con wait(-1) hasta que no quede
+    // ninguno.
+    let k: i64 = 0;
+    while (k < 64) {
+        let (p, _) = syscall2(31, 0 - 1, 0);
+        if (p < 0) { break; }
+        k = k + 1;
+    }
+    w_fork();
+    emit('r');
+    emit('e');
+    emit('a');
+    emit('p');
+    emit('e');
+    emit('d');
+    emit('=');
+    put_num(k);
     emit(10);
     // fork parent val=N: la copia del hijo no tocó la del padre.
     w_fork();

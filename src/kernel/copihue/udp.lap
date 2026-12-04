@@ -58,8 +58,12 @@ let udp_lip: [i64; 8];
 let udp_owner: [i64; 8];
 let udp_head: [i64; 8];
 let udp_count: [i64; 8];
-// fd de un proceso -> socket + 1 (0 = libre). Índice: dueño * 4 + fd.
-let udp_fdmap: [i64; 16];
+// fd de un proceso -> socket + 1 (0 = libre). Índice: dueño * 4 + fd. Dueños:
+// las NPROC ranuras, y UDP_K0 y UDP_K1, los de las pruebas del kernel (`udp
+// test`, desde el shell; antes eran 2 y 3, que con SCHED son ranuras).
+const UDP_K0 = NPROC;
+const UDP_K1 = NPROC + 1;
+let udp_fdmap: [i64; (NPROC + 2) * 4];
 // Datagramas encolados: pool compartido de 96 slots de 512 bytes (48 KiB;
 // 8 colas de 64 a 512 bytes dejaban la .bss sobre 0x480000, que
 // stage2_big_test compara). Cada socket guarda hasta 64 índices de slot.
@@ -87,9 +91,9 @@ let udp_unr_win: i64 = 0;
 let udp_unr_cnt: i64 = 0;
 // Espera de recv por proceso: 1 si hay una llamada dormida, socket que
 // espera y plazo absoluto en ticks (0 = sin plazo).
-let udp_wait: [i64; 2];
-let udp_wsock: [i64; 2];
-let udp_wdl: [i64; 2];
+let udp_wait: [i64; NPROC];
+let udp_wsock: [i64; NPROC];
+let udp_wdl: [i64; NPROC];
 let udp_blk: i64 = 0;
 let udp_woke: i64 = 0;
 let udp_wtmo: i64 = 0;
@@ -120,7 +124,7 @@ fn udp_reset() -> i64 {
         i = i + 1;
     }
     i = 0;
-    while (i < 16) {
+    while (i < (NPROC + 2) * 4) {
         udp_fdmap[i] = 0;
         i = i + 1;
     }
@@ -149,7 +153,7 @@ fn udp_drop_queue(s: i64) -> i64 {
 
 // Socket del fd de un dueño, o -1.
 fn udp_fd_sock(owner: i64, fd: i64) -> i64 {
-    if (owner < 0 || owner > 3) { return 0 - 1; }
+    if (owner < 0 || owner > UDP_K1) { return 0 - 1; }
     if (fd < 0 || fd > 3) { return 0 - 1; }
     let m = udp_fdmap[owner * 4 + fd];
     if (m == 0) { return 0 - 1; }
@@ -184,7 +188,7 @@ fn udp_bind(owner: i64, port: i64) -> i64 {
 
 fn udp_bind_at(owner: i64, port: i64, lip: i64) -> i64 {
     if (port < 1 || port > 65535) { return 0 - 22; }
-    if (owner < 0 || owner > 3) { return 0 - 22; }
+    if (owner < 0 || owner > UDP_K1) { return 0 - 22; }
     if (udp_pinit == 0) { udp_reset(); }
     if (udp_sock_at(lip, port) >= 0) { return 0 - 98; }
     let fd = 0;
@@ -219,7 +223,7 @@ fn udp_release(owner: i64) -> i64 {
         udp_close(owner, fd);
         fd = fd + 1;
     }
-    if (owner >= 0 && owner < 2) {
+    if (owner >= 0 && owner < NPROC) {
         udp_wait[owner] = 0;
         udp_wsock[owner] = 0;
         udp_wdl[owner] = 0;
@@ -358,7 +362,7 @@ fn udp_rx(p: *u8, ihl: i64, total: i64) -> i64 {
     if (tr_en[13] != 0) { trace_hit(13, proc_pid[cur_i], dport, n); }
     // Despierta al dueño si está dormido en recv de este socket.
     let o = udp_owner[s];
-    if (o >= 0 && o < 2) {
+    if (o >= 0 && o < NPROC) {
         if (proc_state[o] == 4 && udp_wsock[o] == s) {
             proc_state[o] = 1;
             udp_woke = udp_woke + 1;
@@ -370,7 +374,7 @@ fn udp_rx(p: *u8, ihl: i64, total: i64) -> i64 {
 // Desde el PIT: pasa a listo al proceso dormido cuyo plazo venció.
 fn udp_tick() -> i64 {
     let i = 0;
-    while (i < 2) {
+    while (i < NPROC) {
         if (proc_state[i] == 4 && udp_wdl[i] != 0 && ticks >= udp_wdl[i]) {
             proc_state[i] = 1;
             udp_wtmo = udp_wtmo + 1;
@@ -515,7 +519,7 @@ fn uptr_range_ok(p: i64, n: i64, write: i64) -> i64 {
     let hi = 0x402000;
     let slo = 0;
     let pi = cur_i;
-    if (pi >= 0 && pi < 2 && proc_io[pi] != 0) {
+    if (pi >= 0 && pi < NPROC && proc_io[pi] != 0) {
         io = proc_io[pi];
         ihi = proc_ihi[pi];
         wlo = proc_wlo[pi];
@@ -523,11 +527,11 @@ fn uptr_range_ok(p: i64, n: i64, write: i64) -> i64 {
         hi = io + 0x3000;
     }
     uptr_stk = 0;
-    if (pi >= 0 && pi < 2 && proc_stk[pi] != 0) {
+    if (pi >= 0 && pi < NPROC && proc_stk[pi] != 0) {
         uptr_stk = proc_stk[pi];
         if (hi > uptr_stk - 0x1000) { hi = uptr_stk - 0x1000; }
     }
-    if (pi >= 0 && pi < 2 && proc_uva[pi] > hi) { hi = proc_uva[pi]; }
+    if (pi >= 0 && pi < NPROC && proc_uva[pi] > hi) { hi = proc_uva[pi]; }
     if (hi > 0x500000) { hi = 0x500000; }
     if (n < 0) { return 0; }
     let cur = p;
@@ -545,11 +549,13 @@ fn uptr_range_ok(p: i64, n: i64, write: i64) -> i64 {
 }
 
 // Otro proceso listo para correr (estado 1 con marco forjado), o -1.
+// En ronda desde la ranura que sigue a me (SCHED).
 fn udp_ready_other(me: i64) -> i64 {
-    let i = 0;
-    while (i < 2) {
+    let k = 1;
+    while (k <= NPROC) {
+        let i = (me + k) % NPROC;
         if (i != me && proc_state[i] == 1 && proc_ksp[i] != 0) { return i; }
-        i = i + 1;
+        k = k + 1;
     }
     return 0 - 1;
 }
@@ -635,9 +641,9 @@ fn udp_recv(me: i64, s: i64, fd: i64, buf: i64, max: i64, srcp: i64, tmo: i64) -
         udp_wsock[me] = s;
         let q = udp_ready_other(me);
         if (q >= 0) { udp_park(me, q); }
-        // ZONAS-IP: zonas en segundo plano: el shell espera teclas, se duerme
-        // y le vuelve la CPU (bg_step lo despierta como a los demás).
-        if (bg_on != 0 && shell_ctx.rip != 0) { udp_park(me, 0 - 1); }
+        // ZONAS-IP: zonas en segundo plano: se duerme y la CPU vuelve al
+        // shell (SCHED: el PIT lo despierta en la ronda, bg_tick).
+        if (bg_on != 0 && shell_ksp != 0) { udp_park(me, 0 - 1); }
         // Nadie más listo: se duerme aquí hasta la próxima interrupción
         // (PIT o e1000) y se vuelve a mirar.
         sti();
@@ -740,8 +746,8 @@ fn udp_selftest() -> i64 {
     if (net_layout() == 0 || udp_layout() == 0) { return udp_fail(1); }
     udp_reset();
     // Dos sockets de un mismo dueño, y el puerto ocupado por otro.
-    if (udp_bind(2, 7777) != 0) { return udp_fail(2); }
-    if (udp_bind(2, 7778) != 1) { return udp_fail(3); }
+    if (udp_bind(UDP_K0, 7777) != 0) { return udp_fail(2); }
+    if (udp_bind(UDP_K0, 7778) != 1) { return udp_fail(3); }
     if (udp_bind(1, 7777) != (0 - 98)) { return udp_fail(4); }
     // Suma de palabras: 0x0A00 0x0202 0x0A00 0x020F 0x0011 0x000A
     // 0x04D2 0x1E61 0x000A 0x6869 = 0xA3D2. ~ = 0x5C2D.
@@ -774,9 +780,9 @@ fn udp_selftest() -> i64 {
         k = k + 1;
     }
     if (udp_count[0] != 64 || udp_rx_full != full + 6) { return udp_fail(18); }
-    if (udp_close(2, 0) != 0) { return udp_fail(19); }
-    if (udp_close(2, 0) != (0 - 9)) { return udp_fail(20); }
-    if (udp_fd_sock(2, 1) != 1) { return udp_fail(38); }
+    if (udp_close(UDP_K0, 0) != 0) { return udp_fail(19); }
+    if (udp_close(UDP_K0, 0) != (0 - 9)) { return udp_fail(20); }
+    if (udp_fd_sock(UDP_K0, 1) != 1) { return udp_fail(38); }
     // Envío: mismas palabras que la entrada, así que el mismo 0x5C2D.
     udp_tmp[0] = 0x68;
     udp_tmp[1] = 0x69;
@@ -868,17 +874,17 @@ fn udp_selftest() -> i64 {
     udp_reset();
     k = 0;
     while (k < 4) {
-        if (udp_bind(3, 9000 + k) != k) { return udp_fail(39); }
+        if (udp_bind(UDP_K1, 9000 + k) != k) { return udp_fail(39); }
         k = k + 1;
     }
-    if (udp_bind(3, 9100) != (0 - 24)) { return udp_fail(40); }
+    if (udp_bind(UDP_K1, 9100) != (0 - 24)) { return udp_fail(40); }
     k = 0;
     while (k < 4) {
-        if (udp_bind(2, 9200 + k) != k) { return udp_fail(41); }
+        if (udp_bind(UDP_K0, 9200 + k) != k) { return udp_fail(41); }
         k = k + 1;
     }
     if (udp_bind(1, 9300) != (0 - 24)) { return udp_fail(42); }
-    if (udp_bind(2, 0) != (0 - 22) || udp_bind(2, 65536) != (0 - 22)) { return udp_fail(43); }
+    if (udp_bind(UDP_K0, 0) != (0 - 22) || udp_bind(UDP_K0, 65536) != (0 - 22)) { return udp_fail(43); }
     udp_reset();
     // ICMP port-unreachable: trama armada aparte, sin tocar el chip.
     udp_probe_frame(0, 10, 7000);

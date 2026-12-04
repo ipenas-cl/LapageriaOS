@@ -80,6 +80,8 @@ fn cmd_help() -> i64 {
     puts("  version         kernel and compiler version\n");
     puts("  ticks           PIT tick count\n");
     puts("  irqs            keyboard IRQ count\n");
+    puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
+    puts("  ps              tabla de procesos y cambios de contexto\n");
     puts("  cr3             CR3 and the bootloader page table\n");
     puts("  pf              read unmapped 0x200000\n");
     puts("  nx              bit NX, W^X y #PF de fetch\n");
@@ -385,15 +387,18 @@ fn cmd_fs() -> i64 {
     return fs_fail(11);
 }
 
-// ZONAS-IP: con zonas en segundo plano (bg_on) los procesos están quietos
-// mientras corre un comando, pero ocupan las ranuras de proceso, el
-// contexto del shell y la red. Solo pasan los comandos que no arman
+// ZONAS-IP: con zonas en segundo plano (bg_on) los procesos ocupan las
+// ranuras de proceso, el planificador y la red. Mientras corre un comando
+// están quietos (SCHED: el shell solo cede la CPU en sus ventanas, la espera
+// de una tecla y `spin`). Solo pasan los comandos que no arman
 // procesos ni tocan el planificador, el disco entero o la red: help, echo,
-// ticks, irqs; zone list, ls, halt, boot, cpu, create y destroy (boot sin bg
-// da 54); fs cat, ls y stat; net, udp y tcp stat. Lo demás:
+// ticks, irqs, spin, ps; zone list, ls, halt, boot, cpu, create y destroy (boot sin bg
+// da 67); fs cat, ls y stat; net, udp y tcp stat. Lo demás:
 // `shell busy: zonas en segundo plano`.
 fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
+    // SCHED: `spin` (el shell gasta ticks con los procesos corriendo) y `ps`.
+    if (cmd_is("spin") || cmd_is("ps")) { return 1; }
     if (cmd_is("zone")) {
         if (fs_scan(4, fs_sub) < 0) { return 0; }
         if (fs_is("list") || fs_is("ls") || fs_is("halt") || fs_is("boot")) { return 1; }
@@ -451,6 +456,13 @@ fn run_command() -> i64 {
         putc('\n');
         return 0;
     }
+    // SCHED (sched.lap): `spin <ticks>` y `ps`.
+    if (cmd_is("spin")) {
+        parse_pos = 4;
+        cmd_spin(parse_int());
+        return 0;
+    }
+    if (cmd_is("ps")) { cmd_ps(); return 0; }
     if (cmd_is("cr3")) {
         let cr3 = read_cr3();
         puts("cr3=");
