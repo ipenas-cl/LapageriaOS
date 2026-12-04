@@ -1,9 +1,9 @@
 // TCP sobre el e1000 de net.lap (RD-02, endurecido en RD-03). Ocho bloques de
 // control (TCB), cada uno con 4 KiB de envío y 4 KiB de recepción, y seis syscalls para anillo 3:
 //
-//   17 listen(puerto)              fd (0..3), o -22 -24 -98 -100
+//   17 listen(puerto | ip << 16)   fd (0..3), o -22 -24 -98 -99 -100 -101
 //   18 accept(fd, plazo)           fd nuevo, o -9 -22 -24 -11 -110
-//   19 connect(dst, plazo)         fd, o -22 -24 -100 -113 -111 -104 -110
+//   19 connect(dst, plazo)         fd, o -22 -24 -100 -101 -113 -111 -104 -110
 //   20 send(fd, buf, largo, plazo) bytes aceptados (>= 1), o -9 -14 -22 -32 -104 -11 -110
 //   21 recv(fd, buf, max, plazo)   bytes, 0 = fin del par, o -9 -14 -22 -104 -11 -110
 //   22 close(fd)                   0, o -9
@@ -27,7 +27,15 @@
 //
 // Lo que no hace: ventana escalada, SACK, reinicio tras inactividad
 // (RFC 5681 4.1), FIN fuera de orden (se ignora y el par lo reenvía), urgentes,
-// ni fragmentos. Un solo vecino (la puerta), IP fija 10.0.2.15.
+// ni fragmentos. Un solo vecino (la puerta).
+//
+// ZONAS-IP: cada TCB tiene su IP local (tc_lip): la de la zona del proceso
+// que hizo listen o connect (net_sock_lip, zone_local_ip), y la del
+// escuchador en un hijo. Un segmento se entrega por (IP destino, puerto
+// destino, IP y puerto del par); un SYN, al escuchador de (IP destino,
+// puerto). Lo que sale, también un RST, lleva de origen esa IP. listen lleva
+// la IP en los bits 16..47 del argumento, como bind de UDP (0 = la de mi
+// zona; otra, -99). Una zona sin IP recibe -101 en listen y connect.
 //
 // Estados: 0 libre, 1 LISTEN, 2 SYN_SENT, 3 SYN_RCVD, 4 ESTABLISHED,
 // 5 FIN_WAIT_1, 6 FIN_WAIT_2, 7 CLOSE_WAIT, 8 CLOSING, 9 LAST_ACK,
@@ -47,6 +55,9 @@ let tc_age: [i64; 8];
 let tc_lport: [i64; 8];
 let tc_rport: [i64; 8];
 let tc_rip: [i64; 8];
+// IP local del TCB (ZONAS-IP): origen de lo que sale y parte de la clave de
+// entrega (IP y puerto locales, IP y puerto del par).
+let tc_lip: [i64; 8];
 let tc_iss: [i64; 8];
 let tc_una: [i64; 8];
 let tc_nxt: [i64; 8];
@@ -437,7 +448,7 @@ fn tcp_emit() -> i64 {
 // Segmento del TCB t: flags, número de secuencia, y doff/dlen de carga.
 fn tcp_seg(t: i64, fl: i64, seq: i64, doff: i64, dlen: i64) -> i64 {
     tcp_o_rev = 0;
-    tcp_o_sip = 0x0A00020F;
+    tcp_o_sip = tc_lip[t];
     tcp_o_dip = tc_rip[t];
     tcp_o_sport = tc_lport[t];
     tcp_o_dport = tc_rport[t];
@@ -466,8 +477,8 @@ fn tcp_ack(t: i64) -> i64 {
     return tcp_seg(t, 16, tc_nxt[t], 0, 0);
 }
 
-// RST sin TCB. sport es nuestro puerto; dip/dport, los del par.
-fn tcp_rst_raw(dip: i64, sport: i64, dport: i64, seq: i64, ack: i64, fl: i64) -> i64 {
+// RST sin TCB. lip y sport son nuestra IP y puerto; dip/dport, los del par.
+fn tcp_rst_raw(lip: i64, dip: i64, sport: i64, dport: i64, seq: i64, ack: i64, fl: i64) -> i64 {
     if (ticks - tcp_rst_win >= 100) {
         tcp_rst_win = ticks;
         tcp_rst_cnt = 0;
@@ -478,7 +489,7 @@ fn tcp_rst_raw(dip: i64, sport: i64, dport: i64, seq: i64, ack: i64, fl: i64) ->
     }
     tcp_rst_cnt = tcp_rst_cnt + 1;
     tcp_o_rev = 0;
-    tcp_o_sip = 0x0A00020F;
+    tcp_o_sip = lip;
     tcp_o_dip = dip;
     tcp_o_sport = sport;
     tcp_o_dport = dport;
@@ -497,24 +508,27 @@ fn tcp_rst_raw(dip: i64, sport: i64, dport: i64, seq: i64, ack: i64, fl: i64) ->
 
 // RST de un TCB que se aborta.
 fn tcp_rst_tcb(t: i64) -> i64 {
-    return tcp_rst_raw(tc_rip[t], tc_lport[t], tc_rport[t], tc_nxt[t], tc_rnxt[t], 20);
+    return tcp_rst_raw(tc_lip[t], tc_rip[t], tc_lport[t], tc_rport[t], tc_nxt[t], tc_rnxt[t], 20);
 }
 
-fn tcp_find(sip: i64, sport: i64, dport: i64) -> i64 {
+// La conexión de (lip, dport) con el par (sip, sport), o -1.
+fn tcp_find(lip: i64, sip: i64, sport: i64, dport: i64) -> i64 {
     let i = 0;
     while (i < 8) {
         if (tc_st[i] >= 2 && tc_st[i] <= 10) {
-            if (tc_lport[i] == dport && tc_rport[i] == sport && tc_rip[i] == sip) { return i; }
+            if (tc_lport[i] == dport && tc_rport[i] == sport && tc_rip[i] == sip && tc_lip[i] == lip) { return i; }
         }
         i = i + 1;
     }
     return 0 - 1;
 }
 
-fn tcp_find_listen(dport: i64) -> i64 {
+// El escuchador de (lip, dport), o -1. Dos IP locales pueden escuchar el
+// mismo puerto; la misma IP, no (-98 en listen).
+fn tcp_find_listen(lip: i64, dport: i64) -> i64 {
     let i = 0;
     while (i < 8) {
-        if (tc_st[i] == 1 && tc_lport[i] == dport) { return i; }
+        if (tc_st[i] == 1 && tc_lport[i] == dport && tc_lip[i] == lip) { return i; }
         i = i + 1;
     }
     return 0 - 1;
@@ -565,7 +579,7 @@ fn tcp_arm(t: i64) -> i64 {
 }
 
 // Reinicia un TCB recién tomado.
-fn tcp_init(t: i64, lport: i64, rport: i64, rip: i64) -> i64 {
+fn tcp_init(t: i64, lport: i64, rport: i64, rip: i64, lip: i64) -> i64 {
     // Máximo de bloques ocupados a la vez (este incluido: aún está en 0).
     let u = 1;
     let q = 0;
@@ -579,6 +593,7 @@ fn tcp_init(t: i64, lport: i64, rport: i64, rip: i64) -> i64 {
     tc_lport[t] = lport;
     tc_rport[t] = rport;
     tc_rip[t] = rip;
+    tc_lip[t] = lip;
     tc_own[t] = 0 - 1;
     tc_par[t] = 0;
     tc_iss[t] = tcp_rand();
@@ -846,17 +861,18 @@ fn tcp_tick() -> i64 {
     return 0;
 }
 
-// Segmento a un puerto sin socket (RFC 793): RST, salvo a otro RST.
-fn tcp_closed(sip: i64, sport: i64, dport: i64, seq: i64, ack: i64, fl: i64, dlen: i64) -> i64 {
+// Segmento a un puerto sin socket (RFC 793): RST, salvo a otro RST. Sale de
+// lip, la IP local a la que iba el segmento.
+fn tcp_closed(lip: i64, sip: i64, sport: i64, dport: i64, seq: i64, ack: i64, fl: i64, dlen: i64) -> i64 {
     if ((fl & 4) != 0) { return 0; }
     if (sip == 0 || sip == 0xFFFFFFFF) { return 0; }
     if ((fl & 16) != 0) {
-        return tcp_rst_raw(sip, dport, sport, ack, 0, 4);
+        return tcp_rst_raw(lip, sip, dport, sport, ack, 0, 4);
     }
     let sl = dlen;
     if ((fl & 2) != 0) { sl = sl + 1; }
     if ((fl & 1) != 0) { sl = sl + 1; }
-    return tcp_rst_raw(sip, dport, sport, 0, seq + sl, 20);
+    return tcp_rst_raw(lip, sip, dport, sport, 0, seq + sl, 20);
 }
 
 // MSS de las opciones del segmento (offset de opciones y largo).
@@ -899,10 +915,10 @@ fn tcp_passive(l: i64, sip: i64, sport: i64, dport: i64, seq: i64, win: i64) -> 
         // Sin bloques: rechazo explícito (RST|ACK), no silencio. No queda
         // nada reservado.
         tcp_full = tcp_full + 1;
-        tcp_closed(sip, sport, dport, seq, 0, 2, 0);
+        tcp_closed(tc_lip[l], sip, sport, dport, seq, 0, 2, 0);
         return 0;
     }
-    tcp_init(t, dport, sport, sip);
+    tcp_init(t, dport, sport, sip, tc_lip[l]);
     tc_par[t] = l + 1;
     tc_irs[t] = seq;
     tc_rnxt[t] = (seq + 1) & 0xFFFFFFFF;
@@ -1020,7 +1036,7 @@ fn tcp_input(t: i64) -> i64 {
         let ackok = 0;
         if ((fl & 16) != 0) {
             if (ack != ((tc_iss[t] + 1) & 0xFFFFFFFF)) {
-                if ((fl & 4) == 0) { tcp_rst_raw(tc_rip[t], tc_lport[t], tc_rport[t], ack, 0, 4); }
+                if ((fl & 4) == 0) { tcp_rst_raw(tc_lip[t], tc_rip[t], tc_lport[t], tc_rport[t], ack, 0, 4); }
                 return 0;
             }
             ackok = 1;
@@ -1062,7 +1078,7 @@ fn tcp_input(t: i64) -> i64 {
         }
         if ((fl & 16) == 0) { return 0; }
         if (ack != ((tc_iss[t] + 1) & 0xFFFFFFFF)) {
-            tcp_rst_raw(tc_rip[t], tc_lport[t], tc_rport[t], ack, 0, 4);
+            tcp_rst_raw(tc_lip[t], tc_rip[t], tc_lport[t], tc_rport[t], ack, 0, 4);
             return 0;
         }
         tc_una[t] = ack;
@@ -1284,6 +1300,8 @@ fn tcp_rx_main(p: *u8, ihl: i64, total: i64) -> i64 {
     if (net_fold(net_sum(p, off, tl, tcp_pseudo(p, tl))) != 0) { tcp_bad = tcp_bad + 1; return 1; }
     let ip: *IpPkt = p as *IpPkt;
     let sip = (((ip.sip[0] & 255) as i64) << 24) | (((ip.sip[1] & 255) as i64) << 16) | (((ip.sip[2] & 255) as i64) << 8) | (ip.sip[3] & 255);
+    // La IP local a la que va (net_ip ya vio que es una de las vivas).
+    let dip = net_ip4(ip.dip[0], ip.dip[1], ip.dip[2], ip.dip[3]);
     let sport = tcp_g16(p, off);
     let dport = tcp_g16(p, off + 2);
     let seq = tcp_g32(p, off + 4);
@@ -1334,19 +1352,19 @@ fn tcp_rx_main(p: *u8, ihl: i64, total: i64) -> i64 {
             }
         }
     }
-    let t = tcp_find(sip, sport, dport);
+    let t = tcp_find(dip, sip, sport, dport);
     if (t >= 0) {
         tcp_input(t);
         return 0;
     }
     if ((fl & 18) == 2) {
-        let l = tcp_find_listen(dport);
+        let l = tcp_find_listen(dip, dport);
         if (l >= 0) {
             tcp_passive(l, sip, sport, dport, seq, win);
             return 0;
         }
     }
-    tcp_closed(sip, sport, dport, seq, ack, fl, dlen);
+    tcp_closed(dip, sip, sport, dport, seq, ack, fl, dlen);
     return 0;
 }
 
@@ -1421,15 +1439,21 @@ fn tcp_sleep(me: i64, tmo: i64) -> i64 {
     return 0;
 }
 
+// Escucha en la IP de la global (las pruebas sin dispositivo); los procesos
+// pasan por tcp_listen_at con la IP de su zona.
 fn tcp_do_listen(me: i64, port: i64) -> i64 {
+    return tcp_listen_at(me, port, NET_IP_GLOBAL);
+}
+
+fn tcp_listen_at(me: i64, port: i64, lip: i64) -> i64 {
     if (port < 1 || port > 65535) { return 0 - 22; }
     if (me < 0 || me > 3) { return 0 - 22; }
-    if (tcp_find_listen(port) >= 0) { return 0 - 98; }
+    if (tcp_find_listen(lip, port) >= 0) { return 0 - 98; }
     let fd = tcp_free_fd(me);
     if (fd < 0) { return 0 - 24; }
     let t = tcp_free_tcb();
     if (t < 0) { return 0 - 24; }
-    tcp_init(t, port, 0, 0);
+    tcp_init(t, port, 0, 0, lip);
     tcp_setst(t, 1);
     tc_own[t] = me;
     tcp_fdmap[me * 4 + fd] = t + 1;
@@ -1471,6 +1495,12 @@ fn tcp_do_accept(me: i64, fd: i64, tmo: i64) -> i64 {
 }
 
 fn tcp_do_connect(me: i64, dst: i64, tmo: i64) -> i64 {
+    return tcp_connect_at(me, dst, tmo, NET_IP_GLOBAL);
+}
+
+// connect desde la IP local lip (la de la zona del proceso). Al volver a
+// entrar tras dormir, el TCB pendiente ya tiene la suya.
+fn tcp_connect_at(me: i64, dst: i64, tmo: i64, lip: i64) -> i64 {
     if (me < 0 || me > 3) { return 0 - 22; }
     let t = 0 - 1;
     let fd = 0 - 1;
@@ -1502,7 +1532,7 @@ fn tcp_do_connect(me: i64, dst: i64, tmo: i64) -> i64 {
             tries = tries + 1;
         }
         if (lp == 0) { return 0 - 24; }
-        tcp_init(t, lp, dport, dip);
+        tcp_init(t, lp, dport, dip, lip);
         tc_own[t] = me;
         tcp_setst(t, 2);
         tcp_fdmap[me * 4 + fd] = t + 1;
@@ -1669,13 +1699,18 @@ fn tcp_syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
     tcp_a_5 = a5;
     let r = 0 - 22;
     if (nr == 17) {
-        if (net_on == 0) { return 0 - 100; }
-        return tcp_do_listen(me, a1);
+        // ZONAS-IP: IP local de la zona (net_sock_lip, net.lap).
+        let lip = net_sock_lip(a1);
+        if (lip < 0) { return lip; }
+        return tcp_listen_at(me, a1 & 65535, lip);
     }
     if (nr == 22) { return tcp_do_close(me, a1); }
     if (nr == 19) {
+        // Una zona sin IP no conecta: -101 antes de mirar los argumentos.
+        let zl = zone_local_ip(proc_zone[me]);
+        if (zl == 0) { return NET_E_NOIP; }
         if (a2 < 1 || a2 > 6000) { return 0 - 22; }
-        r = tcp_do_connect(me, a1, a2);
+        r = tcp_connect_at(me, a1, a2, zl);
         udp_wait[me] = 0;
         return r;
     }
@@ -2248,7 +2283,7 @@ fn tcp_selftest() -> i64 {
     if (tcp_used() != 0) { return tcp_fail(46); }
     // Como el plazo 0 aborta, se arma el TCB a mano para seguir el SYN.
     let at = 0;
-    tcp_init(at, 40000, 4000, 0x0A000202);
+    tcp_init(at, 40000, 4000, 0x0A000202, NET_IP_GLOBAL);
     tc_own[at] = 2;
     tc_st[at] = 2;
     tcp_fdmap[2 * 4 + 0] = at + 1;
@@ -2264,7 +2299,7 @@ fn tcp_selftest() -> i64 {
     if (tcp_do_close(2, 0) != 0) { return tcp_fail(52); }
     if (tcp_used() != 0) { return tcp_fail(53); }
     // SYN rechazado: RST|ACK en SYN_SENT da -111.
-    tcp_init(at, 40001, 4000, 0x0A000202);
+    tcp_init(at, 40001, 4000, 0x0A000202, NET_IP_GLOBAL);
     tc_own[at] = 2;
     tc_st[at] = 2;
     tcp_fdmap[2 * 4 + 0] = at + 1;
@@ -2273,7 +2308,7 @@ fn tcp_selftest() -> i64 {
     if (tc_st[at] != 11 || tc_err[at] != (0 - 111)) { return tcp_fail(54); }
     tcp_do_close(2, 0);
     // Cierre activo: close -> FIN, ACK -> FIN_WAIT_2, FIN -> TIME_WAIT, 200 ticks.
-    tcp_init(at, 40002, 4000, 0x0A000202);
+    tcp_init(at, 40002, 4000, 0x0A000202, NET_IP_GLOBAL);
     tc_own[at] = 2;
     tc_st[at] = 2;
     tcp_fdmap[2 * 4 + 0] = at + 1;
