@@ -24,6 +24,8 @@ let uline_n: [i64; 2];
 fn uline_flush(pi: i64) -> i64 {
     if (pi < 0 || pi > 1) { return 0; }
     let n = uline_n[pi];
+    // ZONAS-IP: zona en segundo plano: en una línea propia (bg_nl, sched.lap).
+    if (n > 0) { bg_nl(); }
     let i = 0;
     while (i < n) {
         putc(uline[pi * 128 + i]);

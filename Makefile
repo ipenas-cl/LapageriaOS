@@ -183,6 +183,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/par_img.lap \
                      $(KERNEL_SRC)/copihue/parcpu_img.lap \
                      $(KERNEL_SRC)/copihue/zctl_img.lap \
+                     $(KERNEL_SRC)/copihue/zred_img.lap \
                      $(KERNEL_SRC)/copihue/zone.lap \
                      $(KERNEL_SRC)/copihue/zman.lap \
                      $(KERNEL_SRC)/copihue/net.lap \
@@ -476,6 +477,17 @@ $(ZCTL_IMG): src/user/zctl.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZCTL_AXE) src/user/zctl.lap > $(BUILD_DIR)/zctl.sizes
 	scripts/chksizes.sh $(BUILD_DIR)/zctl.sizes entry=0x400000
 	scripts/mkaxe.sh -a $(ZCTL_AXE) $@ zctl_fill
+
+# ZONAS-IP: la red de una zona con IP propia (bind/listen a la IP de la zona,
+# a una ajena, zona sin IP). AXE2 del compilador; `zone red` lo escribe como
+# zred y tests/qemu_zoneip_test.sh lo corre como programa de un manifiesto.
+ZRED_AXE = $(BUILD_DIR)/zred.axe
+ZRED_IMG = $(KERNEL_SRC)/copihue/zred_img.lap
+
+$(ZRED_IMG): src/user/zred.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZRED_AXE) src/user/zred.lap > $(BUILD_DIR)/zred.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/zred.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(ZRED_AXE) $@ zred_fill
 
 # Programa de eco UDP de anillo 3 (RD-01). `udp plant` lo escribe como
 # udpeco. Ver docs/red.md.
@@ -829,7 +841,7 @@ debug: $(OS_IMAGE) $(DATA_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap
+	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap
 
 help:
 	@echo "LapageriaOS $(VERSION) — kernel y arranque en Copihue $(COPIHUE_COMMIT)"

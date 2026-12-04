@@ -40,6 +40,7 @@ import "atk_img.lap";
 import "par_img.lap";
 import "parcpu_img.lap";
 import "zctl_img.lap";
+import "zred_img.lap";
 import "zone.lap";
 import "zman.lap";
 import "net.lap";

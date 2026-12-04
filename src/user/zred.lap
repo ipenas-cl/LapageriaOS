@@ -1,0 +1,90 @@
+// zred: la red de una zona con IP propia (ZONAS-IP). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o zred.axe zred.lap
+//
+// `zone red` lo escribe en el disco y tests/qemu_zoneip_test.sh lo corre como
+// programa del manifiesto de varias zonas (con IP, sin IP, sin las syscalls
+// de red). Cada resultado sale en una línea `zred <etiqueta>=<n>`; la prueba
+// exige el valor según la zona:
+//
+//   b0  bind(9000), la IP de mi zona          0 | -101 sin IP | -100 red apagada | -1 sin la 12
+//   b1  bind(9000) otra vez                  -98 (mismo puerto, misma IP)
+//   b2  bind a 10.0.2.15:9001 (la global)    -99 (IP ajena)
+//   b3  bind a 10.0.2.17:9001 (otra zona)    -99
+//   b4  bind a mi IP, explícita: rdi bits 16..47 = 10.0.2.19, puerto 9002
+//   l0  listen(80), la IP de mi zona          0 (otra zona puede tener el 80 en su IP)
+//   l1  listen(80) otra vez                  -98
+//   l2  listen en 10.0.2.16:80 (otra zona)   -99
+//   c0  connect a 10.0.2.2:0                 -22 (puerto 0) | -101 sin IP (antes de mirar)
+//
+// Sale con exit 0.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn line(tag: *u8, n: i64) {
+    say("zred ");
+    say(tag);
+    emit('=');
+    put_num(n);
+    emit(10);
+}
+
+// (ip << 16) | puerto, la IP como a.b.c.d en orden de lectura.
+fn at(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    return (((a << 24) | (b << 16) | (c << 8) | d) << 16) | port;
+}
+
+fn zred_main() {
+    line("b0", syscall(12, 9000));
+    line("b1", syscall(12, 9000));
+    line("b2", syscall(12, at(10, 0, 2, 15, 9001)));
+    line("b3", syscall(12, at(10, 0, 2, 17, 9001)));
+    line("b4", syscall(12, at(10, 0, 2, 19, 9002)));
+    line("l0", syscall(17, 80));
+    line("l1", syscall(17, 80));
+    line("l2", syscall(17, at(10, 0, 2, 16, 80)));
+    line("c0", syscall(19, at(10, 0, 2, 2, 0), 100));
+}
+
+naked fn _start() {
+    zred_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

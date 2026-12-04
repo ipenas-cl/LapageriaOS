@@ -1097,5 +1097,6 @@ fn cmd_zone() -> i64 {
     if (fs_is("halt")) { return zm_halt_cmd(pos); }
     if (fs_is("list")) { return zm_list(); }
     if (fs_is("ctl")) { return zm_plant_ctl(); }
+    if (fs_is("red")) { return zm_plant_red(); }
     return zone_fail(11);
 }

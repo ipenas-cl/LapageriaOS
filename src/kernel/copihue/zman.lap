@@ -120,10 +120,23 @@ fn zm_clear(z: i64) -> i64 {
 // zone_release, cuando se va el último proceso de la zona z: si estaba
 // running, terminó sola (exited). halted y cpu-stopped ya se pusieron antes
 // de retirar los procesos y no cambian.
+// ZONAS-IP: una zona arrancada con `zone boot <nombre> bg` avisa al irse su
+// último proceso: `zone bg end <nombre> estado=<e> pag=<páginas>`.
 fn zm_last_gone(z: i64) -> i64 {
     if (z < 1 || z >= 8) { return 0; }
     if (zone_st[z] == ZS_RUNNING) { zone_st[z] = ZS_EXITED; }
     zone_kpend[z] = 0;
+    if (zone_bg[z] != 0) {
+        zone_bg[z] = 0;
+        bg_nl();
+        puts("zone bg end ");
+        zone_puts_name(z);
+        puts(" estado=");
+        puts(zm_state_name(z));
+        puts(" pag=");
+        put_int(zone_pages[z]);
+        putc('\n');
+    }
     return 0;
 }
 
@@ -477,6 +490,7 @@ fn zm_start(z: i64) -> i64 {
     zcpu_reset(z);
     zcpu_q[z] = zone_mcpu[z];
     zone_kpend[z] = 0;
+    zone_bg[z] = 0;
     zone_st[z] = ZS_RUNNING;
     puts("zone boot ");
     zone_puts_name(z);
@@ -484,15 +498,71 @@ fn zm_start(z: i64) -> i64 {
     return 0;
 }
 
-// zone boot <nombre>: arranca el programa del manifiesto en la zona. El shell
-// espera a que salgan los procesos de la corrida.
+// zone boot <nombre> bg (ZONAS-IP): arma el proceso en la ranura libre y
+// vuelve al prompt; la zona corre mientras el shell espera teclas (bg_step,
+// sched.lap). Imprime `zone boot bg <nombre> pid=<pid>`. Dos zonas a la vez,
+// una por ranura de proceso; sin ranura libre, 54.
+fn zm_boot_bg(z: i64) -> i64 {
+    let s = 0 - 1;
+    let i = 0;
+    while (i < 2) {
+        if (s < 0 && proc_state[i] == 0) { s = i; }
+        i = i + 1;
+    }
+    if (s < 0) { return zm_fail(ZE_NOPROC); }
+    let c = zm_load_prog(z);
+    if (c != 0) { return zm_fail(c); }
+    let iflags0: u64 = irq_save();
+    let si = shared_init();
+    irq_restore(iflags0);
+    if (si == 0) { return zm_fail(ZE_NOMEM); }
+    let iflags: u64 = irq_save();
+    if (bg_on == 0) { bg_before = pmm_free; }
+    zone_errno = 0;
+    build_zone = z;
+    if (exec_build(s, 0) == 0) {
+        write_cr3(0x1000);
+        release_proc(s);
+        irq_restore(iflags);
+        build_zone = 0;
+        return zm_fail(zm_build_err());
+    }
+    build_zone = 0;
+    write_cr3(0x1000);
+    zm_start(z);
+    zone_bg[z] = 1;
+    if (bg_on == 0) {
+        zcpu_window_start();
+        bg_on = 1;
+    }
+    irq_restore(iflags);
+    puts("zone boot bg ");
+    zone_puts_name(z);
+    puts(" pid=");
+    put_int(proc_pid[s]);
+    putc('\n');
+    return 0;
+}
+
+// zone boot <nombre> [bg]: arranca el programa del manifiesto en la zona. Sin
+// bg el shell espera a que salgan los procesos de la corrida (y necesita las
+// dos ranuras libres: con una zona en segundo plano da 54). Otra palabra en
+// lugar de bg: 63 modo-desconocido.
 fn zm_boot_cmd(pos: i64) -> i64 {
     let p = fs_scan(pos, fs_name);
     if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
     let z = zone_by_name(fs_name);
     if (z < 0) { return zm_fail(ZE_NOZONE); }
+    let q = fs_scan(p, fs_name2);
+    let bg = 0;
+    if (q < 0) { return zm_fail(ZE_MODE); }
+    if (fs_name2[0] != 0) {
+        if ((fs_name2[0] & 255) != 98 || (fs_name2[1] & 255) != 103 || fs_name2[2] != 0) { return zm_fail(ZE_MODE); }
+        bg = 1;
+    }
     let c = zm_boot_check(z);
     if (c != 0) { return zm_fail(c); }
+    if (bg != 0) { return zm_boot_bg(z); }
     if (proc_state[0] != 0 || proc_state[1] != 0) { return zm_fail(ZE_NOPROC); }
     c = zm_load_prog(z);
     if (c != 0) { return zm_fail(c); }
@@ -556,7 +626,12 @@ fn zm_halt_cmd(pos: i64) -> i64 {
     if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
     let z = zone_by_name(fs_name);
     if (z < 0) { return zm_fail(ZE_NOZONE); }
+    // ZONAS-IP: con la zona en segundo plano sus procesos están quietos (el
+    // shell corre), pero la IRQ de red toca los mismos sockets que
+    // release_proc cierra: con IF en 0, como en la syscall 32.
+    let iflags: u64 = irq_save();
     let r = zm_halt(z);
+    irq_restore(iflags);
     if (r != 0) { return zm_fail(r); }
     return 0;
 }
@@ -757,5 +832,16 @@ fn zm_plant_ctl() -> i64 {
     let r = fs_write("zctl", exec_buf, n);
     if (r != 0) { return exec_fail(r); }
     puts("zone ctl plant ok\n");
+    return 0;
+}
+
+// `zone red` (ZONAS-IP): escribe en el disco el programa de prueba zred
+// (src/user/zred.lap).
+fn zm_plant_red() -> i64 {
+    let n = zred_fill(exec_buf);
+    if (n < 32 || n > 65568) { return exec_fail(9); }
+    let r = fs_write("zred", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    puts("zone red plant ok\n");
     return 0;
 }

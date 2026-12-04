@@ -1412,6 +1412,11 @@ fn tcp_park(me: i64, q: i64) -> i64 {
     fr[5] = tcp_a_4;
     fr[7] = tcp_a_5;
     fr[10] = urbp;
+    // ZONAS-IP: q = -1 con zonas en segundo plano: duerme y vuelve al shell.
+    if (q < 0) {
+        proc_state[me] = 4;
+        bg_shell();
+    }
     switch_to(q);
     proc_state[me] = 4;
     resume_frame();
@@ -1433,6 +1438,7 @@ fn tcp_sleep(me: i64, tmo: i64) -> i64 {
     }
     let q = udp_ready_other(me);
     if (q >= 0) { tcp_park(me, q); }
+    if (bg_on != 0 && shell_ctx.rip != 0) { tcp_park(me, 0 - 1); }
     sti();
     hlt();
     cli();
