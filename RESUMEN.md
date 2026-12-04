@@ -1,3 +1,110 @@
+# PIN28: pin de Copihue v0.45.28 y fin del rodeo de fwait
+
+Rama `pin-v0.45.28`, empezada desde `97379fc` (PR 77 / PIN27: pin de Copihue
+v0.45.27) y rebasada sobre `4a9a663` (main, PR 78 / ZONAS-IP).
+
+## Línea base (`97379fc`, pin v0.45.27; tras el rebase, `4a9a663` con ZONAS-IP: `kernel.bin` 715405 B, `.bss` 468648 B, fin `0x521135`, 298 `ok`)
+
+`kernel.bin` 690507 B, `.bss` 468392 B, fin de imagen `0x51aef3` (tope
+`0x800000`), `stage2.bin` 2521 B. `make qemu-test`: 286 `ok`.
+
+## Pin v0.45.27 → v0.45.28
+
+`COPIHUE_COMMIT ?= v0.45.28`. `build/copihue` se borró y se creó de cero;
+`git -C build/copihue rev-parse HEAD` =
+`0979d384be46e1f5e8b991bf7bd313d5e5ef4176` (`Copihue 0.45.28`).
+
+Con el pin solo, antes de tocar `fwait`: `kernel.bin` (690507 B), `stage2.bin`
+(2521 B), `boot.bin` y los 26 `.axe` (y sus `--sizes`) son idénticos byte a
+byte a los de v0.45.27. Ningún error de compilación.
+
+### El bug AXE2, cerrado
+
+Ejemplo mínimo (sin `.data` ni `.bss`, `--flat 0x400000 --axe2 --sizes`):
+
+| | v0.45.27 | v0.45.28 |
+|---|---|---|
+| `--sizes` | `text=14 ... text_bytes=4096 image=14 memsize=4096` | `text=14 ... text_bytes=4096 image=4096 memsize=4096` |
+| archivo | 46 B | 4128 B |
+| cabecera | imagen `0e 00 00 00`, texto `00 10 00 00` | imagen `00 10 00 00`, texto `00 10 00 00` |
+| `mkaxe.sh -a` | `mkaxe: n-cc27.axe: texto de 4096 con imagen de 14` | aceptada (1 página) |
+
+`fwait` sin el rodeo (`src/user/fwait.lap` sin `let child: i64 = 0;`):
+
+- v0.45.27: `text=1652 data=0 bss=0 text_bytes=4096 image=1652`, archivo 1684 B.
+  `make` se detiene en `mkaxe.sh -a`:
+  `mkaxe: build/fwait.axe: texto de 4096 con imagen de 1652`.
+- v0.45.28: `text=1652 data=0 bss=0 text_bytes=4096 image=4096 memsize=4096`,
+  archivo 4128 B. `mkaxe.sh -a`: `AXE2, 4128 bytes, texto 4096, imagen 4096,
+  memoria 4096, 1 paginas`.
+
+### Falla antes y pasa después, en QEMU
+
+Para que el kernel viera la imagen de v0.45.27 hubo que saltarse `mkaxe.sh -a`:
+en un worktree aparte (`pin28-before`, desde `97379fc`, compilador v0.45.27,
+`fwait` sin el rodeo) se generó `src/kernel/copihue/fwait_img.lap` con un
+script de scratch que copia el emisor de `mkaxe.sh` sin validar (comprobado:
+con el `fwait` de v0.45.28 da el mismo `.lap` que `mkaxe.sh -a`). `fork plant`
+escribe ese `fwait` en el disco y `tests/qemu_fork_test.sh` lo corre:
+
+```
+FAIL: getpid por syscall2: rdx no es 0: falta [fwait getpid=1 rdx=0]: exec bad size
+...
+lapageria> exec fwait
+exec bad size
+```
+
+Con v0.45.28 y el mismo `fwait` sin rodeo, `tests/qemu_fork_test.sh` pasa
+entero: `ok   wait: sin hijos -60, inexistente -62, no hijo -63, pid malo -65,
+vivo -61, todos con rdx=-1; wait(-1) da 4 y rdx=7; después -60 con rdx=-1;
+getpid rdx=0`.
+
+### Qué se quitó y qué se agregó
+
+- `src/user/fwait.lap`: fuera el global `let child: i64 = 0;` y `child = c;`;
+  `syscall2(31, c, 1)` y `line(..., c)` usan la local `c` de `fwait_main`.
+- `Makefile`: `chksizes.sh` de `fwait` exige `entry=0x400000 data=0 bss=0
+  text_bytes=4096 image=4096 memsize=4096`.
+- `tests/mkaxe_test.sh`: `build/fwait.axe` pasa `-a`, es AXE2, imagen = texto =
+  4096, 4128 bytes, relleno desde `text=` de `--sizes` hasta la página en cero;
+  y el mismo archivo con la imagen puesta en 1652 (la cabecera de v0.45.27)
+  sigue rechazado con `texto de 4096 con imagen de 1652`.
+
+### Validación de lo malformado
+
+`mkaxe.sh -a` y `exec_hdr` no cambian: siguen exigiendo `texto <= imagen`.
+`tests/mkaxe_test.sh` (texto mayor que la imagen, memoria corta, reservado,
+más de 16 páginas, archivo corto) y `exec hdrcheck` en QEMU (`cabeceras AXE2
+malas: ... texto > imagen ... rechazados`) pasan. El límite de 16 páginas
+cuenta la imagen rellenada, pero el relleno solo completa la última página de
+texto, así que no agrega páginas.
+
+`image=` de `--sizes` cambia solo para programas sin datos. Los `chksizes.sh`
+que comparan `image=` son `pag2` (8204), `atk2` (4116) y `chk` (4104), todos
+con datos, y `fwait`, actualizado.
+
+### `make qemu-test` rebasado
+
+Sobre `4a9a663` (ZONAS-IP), `make qemu-test` completo: **300 `ok`**, ningún
+`FAIL` (UEFI incluido). Son los 298 de la base más 2 de `mkaxe_test.sh` sobre
+`fwait`. `PASS: qemu_zoneip_test`.
+
+## Tamaños
+
+| | main (`4a9a663`, v0.45.27, con ZONAS-IP) | PIN28 (v0.45.28, sin rodeo) |
+|---|---|---|
+| `kernel.bin` | 715405 | 715405 |
+| `.bss` | 468648 | 468648 |
+| fin de imagen | `0x521135` | `0x521135` |
+| `stage2.bin` | 2521 | 2521 (idéntico) |
+| `fwait.axe` | 4136 (con página de datos) | 4128 (sin datos, texto rellenado a 4096) |
+
+`kernel.bin` mide lo mismo pero no es idéntico: el `fwait` embebido pierde los
+8 bytes de datos del rodeo y el contenido de después se corre.
+
+---
+# Resumen anterior en main: ZONAS-IP (PR 78)
+
 # ZONAS-IP: una IP por zona y `zone halt` desde el shell con la zona en marcha
 
 Rama `zonas-ip`, desde `7299fbb` (main, PR 76: ZONAS-01 + pin de Copihue
