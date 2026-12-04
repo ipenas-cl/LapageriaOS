@@ -43,7 +43,33 @@ directo a una `syscall fn`.
 
 Se cierra el pedido de la etapa 4 (**dos valores de vuelta de una syscall**):
 v0.45.24 trae `let (a, b) = syscall2(nr, ...)` en anillo 3 y `syscall fn ... ->
-(i64, i64)` con `return (a, b);` en el kernel.
+(i64, i64)` con `return (a, b);` en el kernel. La syscall 31 (wait) lo usa
+desde PIN24 (`docs/exec.md`): `sys_user` devuelve `(rax, rdx)` y `fork`/`fwait`
+leen `let (pid, code) = syscall2(31, pid, flags);`. El epílogo de `sys_user`
+sigue siendo `leave` / `pop r11` / `pop rcx` / `pop rsp` / `sysret`, con `rdx`
+puesto antes.
+
+Pedido nuevo (no es de v0.45.24; v0.45.19 hace lo mismo):
+
+- **`--axe2` sin `.data` ni `.bss` escribe una cabecera con el texto más largo
+  que la imagen.** Ejemplo mínimo:
+
+      naked fn _start() {
+          rax = 5;
+          rdi = 0;
+          syscall();
+          hlt();
+      }
+
+  `copihue --flat 0x400000 --axe2 --sizes -o n.axe n.lap` da `text=14 data=0
+  bss=0 text_bytes=4096 image=14 memsize=4096`, y la cabecera dice imagen 14
+  (`0e 00 00 00`) y texto 4096 (`00 10 00 00`). El kernel (`exec_hdr`) y
+  `mkaxe.sh -a` rechazan un texto más largo que la imagen (`mkaxe: texto de
+  4096 con imagen de 14`). Lo esperado: texto = imagen redondeada a página y
+  la imagen rellenada con ceros hasta ahí (como hace el kernel con `atk2w`), o
+  un error de compilación que lo diga. Rodeo en `src/user/fwait.lap`: el pid
+  del hijo va en un global con valor (`let child: i64 = 0;`), que pone una
+  página de datos.
 
 ## Etapa 4 (pin v0.45.19: lecturas angostas al ancho del tipo)
 

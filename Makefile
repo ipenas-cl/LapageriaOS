@@ -388,7 +388,7 @@ FHIJO_IMG = $(KERNEL_SRC)/copihue/fhijo_img.lap
 
 $(FORK_IMG): src/user/fork.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FORK_AXE) src/user/fork.lap > $(BUILD_DIR)/fork.sizes
-	scripts/chksizes.sh $(BUILD_DIR)/fork.sizes entry=0x400000 data_at=0x401000 data=16
+	scripts/chksizes.sh $(BUILD_DIR)/fork.sizes entry=0x400000 data_at=0x401000 data=8
 	scripts/mkaxe.sh -a $(FORK_AXE) $@ fork_fill
 
 $(FWAIT_IMG): src/user/fwait.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)

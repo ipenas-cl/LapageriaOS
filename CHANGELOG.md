@@ -8,6 +8,21 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+PIN24, wait (syscall 31) devuelve dos valores: el pid en `rax` y el código de
+salida en `rdx` (`let (pid, code) = syscall2(31, pid, flags);`). `sys_user` es
+`syscall fn ... -> (i64, i64)`; `sys_wait` devuelve `WaitRes { pid, code }`.
+En todo error (`WAIT_E_*`, `SYS_E_CTX`, -1 de una zona que niega la 31) `rdx`
+es `WAIT_NOCODE` = -1, que nunca es un código (>= 0). Las demás syscalls dan
+en `rax` lo mismo y 0 en `rdx` (antes, lo que dejara el kernel). Se quita
+`ptr`: la ABI es `wait(pid, flags)`, el kernel no escribe en memoria del
+proceso para wait, se van `user_w8_ok` y `WAIT_E_FAULT` (el -64 queda sin
+usar). `fork` y `fwait` imprimen `rdx=`; `tests/qemu_fork_test.sh` lo exige en
+cada borde y prueba una zona que niega la 31 (`zone exec zf fwait`); falla
+contra el pin (`f5bbb97`) con `falta [fork wait=3 rdx=7]`. `make qemu-test`
+272 `ok` (271 antes). Tamaños sin cambio (`kernel.bin` 656800, `.bss` 467540,
+fin `0x5127f4`, `stage2.bin` 2521). Pedido nuevo a Copihue: `--axe2` sin datos
+escribe texto > imagen (`docs/PEDIDOS_COPIHUE.md`).
+
 PIN24, pin de Copihue v0.45.24 (`40b815e`), desde v0.45.19 (salta v0.45.20 a
 v0.45.23). El árbol compila sin errores ni cambios: el `-S` de `boot`, `stage2`,
 el kernel y los 24 programas de usuario es igual con las dos versiones salvo la

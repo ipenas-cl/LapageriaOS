@@ -3,7 +3,8 @@
 // Syscalls nuevas (las viejas no cambian de número):
 //   29 fork()                 hijo: 0; padre: pid del hijo; o FORK_E_*
 //   30 exec(nombre)           no vuelve si sale bien; o EXEC_E_*
-//   31 wait(pid, ptr, flags)  pid del hijo recogido; o WAIT_E_*
+//   31 wait(pid, flags)       (pid, código) del hijo recogido, en rax y rdx;
+//                             o (WAIT_E_*, WAIT_NOCODE)
 // y la 5 (exit) ahora guarda rdi & 255 como código de salida.
 //
 // Ranuras: sigue habiendo 2 (sched.lap). Las pilas de anillo 0 de cada ranura
@@ -62,10 +63,26 @@ const WAIT_E_ALIVE = -61;
 const WAIT_E_NOENT = -62;
 // wait: el pid existe pero no es hijo del que llama.
 const WAIT_E_NOTCHILD = -63;
-// wait: ptr no es memoria escribible del proceso.
-const WAIT_E_FAULT = -64;
+// -64 era WAIT_E_FAULT (el puntero `ptr` de wait, quitado en PIN24). Queda
+// sin usar para que no signifique otra cosa.
 // wait: pid 0 o menor que -1.
 const WAIT_E_ARG = -65;
+
+// wait devuelve dos valores (syscall fn -> (i64, i64), usermode.lap): el pid
+// en rax y el código de salida en rdx. El código solo vale si el pid es > 0.
+// En todo error (WAIT_E_*, SYS_E_CTX, y -1 si la zona niega la 31) rdx trae
+// WAIT_NOCODE. Un código de verdad es >= 0 (exit: 0..255; muerto por una
+// excepción: 256 + vector), así que -1 en rdx nunca es un código.
+const WAIT_NOCODE = -1;
+
+struct WaitRes {
+    pid: i64,
+    code: i64,
+}
+
+fn wait_err(e: i64) -> WaitRes {
+    return WaitRes { pid: e, code: WAIT_NOCODE };
+}
 
 // Código de salida de un proceso muerto por una excepción: 256 + vector. Un
 // exit normal guarda solo los 8 bits bajos, así que no se confunden.
@@ -89,12 +106,6 @@ fn user_page_ok(va: i64, write: i64) -> i64 {
     let e = nx_leaf(proc_pml4[cur_i], va);
     if ((e & 1) == 0 || (e & 4) == 0) { return 0; }
     if (write != 0 && (e & 2) == 0) { return 0; }
-    return 1;
-}
-
-fn user_w8_ok(p: i64) -> i64 {
-    if (uptr_range_ok(p, 8, 1) == 0) { return 0; }
-    if (user_page_ok(p, 1) == 0 || user_page_ok(p + 7, 1) == 0) { return 0; }
     return 1;
 }
 
@@ -339,16 +350,16 @@ fn sys_fork() -> i64 {
 // ---- wait ----
 
 // Duerme a me (estado 6) y pasa a q. Al despertar, el proceso vuelve a
-// ejecutar el `syscall` de wait con los mismos argumentos (como udp_park).
-fn wait_park(me: i64, q: i64, pid: i64, ptr: i64, flags: i64) -> i64 {
+// ejecutar el `syscall` de wait con los mismos argumentos (como udp_park):
+// rax = 31, rdi = pid, rsi = flags; rdx en 0. No vuelve.
+fn wait_park(me: i64, q: i64, pid: i64, flags: i64) -> i64 {
     read_user_ctx();
     let urbp = user_rbp();
     forge(me, uctx_rip - 2, uctx_rsp, uctx_rfl | 0x202);
     let fr: *u64 = proc_ksp[me] as *u64;
     fr[14] = 31;
     fr[8] = pid;
-    fr[9] = ptr;
-    fr[12] = flags;
+    fr[9] = flags;
     fr[10] = urbp;
     switch_to(q);
     proc_state[me] = 6;
@@ -357,39 +368,37 @@ fn wait_park(me: i64, q: i64, pid: i64, ptr: i64, flags: i64) -> i64 {
 }
 
 // Syscall 31. pid > 0 es ese hijo; -1 es cualquiera (un zombi primero). Con
-// un zombi: escribe su código en *ptr (si ptr no es 0), libera la ranura y
-// devuelve su pid. Con el hijo vivo: WAIT_E_ALIVE si flags & 1; si no, duerme
-// hasta que un hijo salga y vuelve a mirar.
-fn sys_wait(pid: i64, ptr: i64, flags: i64) -> i64 {
-    if (sched_on == 0) { return SYS_E_CTX; }
-    if (pid == 0 || pid < 0 - 1) { return WAIT_E_ARG; }
-    if (ptr != 0 && user_w8_ok(ptr) == 0) { return WAIT_E_FAULT; }
+// un zombi: libera la ranura y da (su pid, su código). Con el hijo vivo:
+// WAIT_E_ALIVE si flags & 1; si no, duerme hasta que un hijo salga y vuelve a
+// mirar. Todo error da WAIT_NOCODE como código. No escribe en memoria del
+// proceso: el código va por rdx (sys_user).
+fn sys_wait(pid: i64, flags: i64) -> WaitRes {
+    if (sched_on == 0) { return wait_err(SYS_E_CTX); }
+    if (pid == 0 || pid < 0 - 1) { return wait_err(WAIT_E_ARG); }
     let me = cur_i;
     let s = 0 - 1;
     if (pid > 0) {
         s = pid_slot(pid);
-        if (s < 0) { return WAIT_E_NOENT; }
-        if (s == me || proc_ppid[s] != proc_pid[me]) { return WAIT_E_NOTCHILD; }
+        if (s < 0) { return wait_err(WAIT_E_NOENT); }
+        if (s == me || proc_ppid[s] != proc_pid[me]) { return wait_err(WAIT_E_NOTCHILD); }
     } else {
         s = child_slot(me, 1);
         if (s < 0) { s = child_slot(me, 0); }
-        if (s < 0) { return WAIT_E_NOCHILD; }
+        if (s < 0) { return wait_err(WAIT_E_NOCHILD); }
     }
     if (proc_state[s] == 5) {
         let cp = proc_pid[s];
-        if (ptr != 0) {
-            let q: *i64 = ptr as *i64;
-            q[0] = proc_xcode[s];
-        }
+        let code = proc_xcode[s];
         proc_state[s] = 0;
         proc_ppid[s] = 0;
-        return cp;
+        return WaitRes { pid: cp, code: code };
     }
-    if ((flags & 1) != 0) { return WAIT_E_ALIVE; }
+    if ((flags & 1) != 0) { return wait_err(WAIT_E_ALIVE); }
     let q = other_runnable(me);
     // Nadie más puede correr (el hijo duerme en recv): no hay a quién ceder.
-    if (q < 0 || proc_ksp[q] == 0) { return WAIT_E_ALIVE; }
-    return wait_park(me, q, pid, ptr, flags);
+    if (q < 0 || proc_ksp[q] == 0) { return wait_err(WAIT_E_ALIVE); }
+    wait_park(me, q, pid, flags);
+    return wait_err(WAIT_E_ALIVE);
 }
 
 // ---- exec desde anillo 3 ----
