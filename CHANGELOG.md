@@ -8,6 +8,21 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+ZONAS-01, zonas tipo contenedor (estilo Solaris Zones). Manifiesto de texto,
+`zone create`/`boot`/`halt`/`list`, raíz por zona, cuota de memoria, tope
+total de CPU (`cputot`, estado `cpu-stopped`) y syscall 32 (`zone_ctl`,
+`zctl`) para boot, halt y estado desde la zona global. `sys_user` devuelve
+`(r, 0)` en la 32 (con el pin v0.45.24, `sys_user` es `-> (i64, i64)`; wait
+sigue siendo la 31). Códigos propios -13 (`ZONE_E_ESCAPE`, ruta fuera de la
+raíz) y -42 (`ZONE_E_QUOTA`); los de manifiesto y boot van del 30 al 59 con
+nombre. `fs append` en el shell y `fs_clone_dir` (clon de directorio barato,
+mismo inode). Prueba nueva `tests/qemu_zones_test.sh`. Rebasada sobre `main`
+`89efed9` (PIN24, Copihue v0.45.24). `make qemu-test` 285 `ok` (272 de PIN24
++ 13). `kernel.bin` 656800 → 682310 bytes; `.bss` 467540 → 468392; fin de
+imagen `0x5127f4` → `0x518eee`; `stage2.bin` 2521 sin cambio. Falla contra
+el código de antes en `FAIL: fs append /m/mq name=mq: fs fail 11|`. Detalle
+en `docs/zonas.md` y `RESUMEN.md`. No hay IP por zona.
+
 PIN24, wait (syscall 31) devuelve dos valores: el pid en `rax` y el código de
 salida en `rdx` (`let (pid, code) = syscall2(31, pid, flags);`). `sys_user` es
 `syscall fn ... -> (i64, i64)`; `sys_wait` devuelve `WaitRes { pid, code }`.

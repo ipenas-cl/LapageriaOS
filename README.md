@@ -99,6 +99,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - `ud2` levanta `#UD` en anillo 0 con una sonda (EX-15, `ud_run` en `idt.lap`): el manejador imprime `exception: vector 6 #UD invalid opcode rip=0x...` (el RIP del `ud2`, en 64 bits), vuelve al comando, que repite `ud2 ok vec=6 rip=...`, y el shell sigue. Un `#UD` de anillo 0 sin la sonda sigue en `cpu_fault` (imprime y detiene). De anillo 3, la misma línea va justo antes de `user killed ... vec=6` y muere solo el proceso;
 - Procesos (etapa 4, `make qemu-fork-test`, `tests/qemu_fork_test.sh`; también en `make qemu-test`): fork con copia de las páginas de usuario (syscall 29, sin COW), exec desde anillo 3 (30), wait (31) y exit con código, con zombis. `fork plant` escribe `fork`, `fwait`, `fexec` y `fhijo`; la prueba exige que el hijo vea 0 y una copia, que el padre vea el pid del hijo y su página sin cambios, el código 7 por `wait` (en `rdx`: `let (pid, code) = syscall2(31, pid, flags)`, desde PIN24; en todo error `rdx` = -1), cada error con su código (`FORK_E_*`, `EXEC_E_*`, `WAIT_E_*`), fork con el pool vacío (`fork nomem`) y con la cuota de zona llena, y el pool del PMM igual antes y después. Dos ranuras de proceso. Ver [docs/exec.md](docs/exec.md);
 - `zone`: después de soltar `malo`, `gordo` y `hola`, planta `ztest` y crea las zonas `a` (prefijo `za`, 12 páginas) y `b` (prefijo `zb`). `zone exec a ztest` imprime `zone fs ok`, `zone fs denied`, `zone fs denied create`, `zone syscall denied`, `zone syscall flood denied`, `zone quota ok`, `zone quota hold` y `zone escape denied`. El archivo queda como `zan`. Las dos líneas `zone mem` coinciden. `niega=64`, `fuga=5` y `max=12`. Además `zone create` inválidos y una zona de 1 página (`zone fail 6`) sin filtrar memoria (SG-01 parte 1). Ver [docs/zonas.md](docs/zonas.md);
+- ZONAS-01 (`tests/qemu_zones_test.sh`, en `make qemu-test`): manifiesto, `zone create`/`boot`/`halt`/`list`, tope total de CPU (`cputot`), syscall 32 (`zctl`), códigos 30–59, -13 (ruta fuera de la raíz) y -42 (cuota), y `fs append`. 13 `ok` más (285 en total sobre PIN24). Ver [docs/zonas.md](docs/zonas.md);
 - `net`: con `-nic none -netdev user,id=n0 -device e1000,netdev=n0`, el kernel pide ARP a `10.0.2.2` (`net arp ok`), manda ICMP echo a esa puerta (`net ping ok`) y descarta una trama cuyo largo IP no cabe en el buffer (`net drop ok`). Si QEMU no tiene esa red, el script falla al tiro y no espera el ping. Ver [docs/red.md](docs/red.md);
 - `trace`: los contadores de `#PF` y de `switch` coinciden con lo que imprimió `sched` (`trace counters ok`); `exec hola` con `sys-enter` y `sys-exit` deja las syscalls de «desde disco» en orden y con pid 1 (`trace syscall ok`); apagadas, otro `exec hola` no graba (`trace off ok`); `pit` llena el anillo, cuenta perdidos y el shell sigue (`trace overflow ok`). Ver [docs/trace.md](docs/trace.md).
 
@@ -286,6 +287,14 @@ echo. Polling del bit DD. Sin TCP ni UDP. El detalle está en
 `zone` aísla procesos con tope de páginas, máscara de syscalls (niega por defecto), prefijo de archivos y tope de procesos. La zona 0 es la global. Un proceso de una zona no ve, no señala ni traza a los de otra (`tests/qemu_iso_test.sh`), y el cambio de zona en cada cambio de contexto tiene su prueba (`tests/qemu_zswitch_test.sh`). El detalle está en [docs/zonas.md](docs/zonas.md).
 
 Cuota de CPU por zona con tope duro (`zone cpu`, tarea ociosa cuando la zona acotada queda sola), `zone ls` con `cpu=<cuota>/20 tot=<ticks>`, `zone trace` para que una zona lea su propia traza y administración completa de zonas documentada (`docs/zonas.md`, «Administración de zonas»). Prueba: `tests/qemu_cpu_test.sh`.
+
+ZONAS-01: un manifiesto de texto crea, arranca, detiene y lista zonas
+(`zone create`/`boot`/`halt`/`list`), con raíz propia, cuota de memoria y
+tope total de CPU (`cputot`). La syscall 32 (`zone_ctl`) hace boot, halt y
+consulta de estado desde la zona global (`zctl`). Ruta fuera de la raíz es
+-13 y cuota -42, no el -1 genérico. `fs append` y `fs_clone_dir` (clon de
+directorio sin copiar datos). Prueba: `tests/qemu_zones_test.sh`. Falta IP
+por zona. Detalle en `docs/zonas.md`.
 
 Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en la imagen):
 

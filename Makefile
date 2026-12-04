@@ -181,7 +181,9 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/atk_img.lap \
                      $(KERNEL_SRC)/copihue/par_img.lap \
                      $(KERNEL_SRC)/copihue/parcpu_img.lap \
+                     $(KERNEL_SRC)/copihue/zctl_img.lap \
                      $(KERNEL_SRC)/copihue/zone.lap \
+                     $(KERNEL_SRC)/copihue/zman.lap \
                      $(KERNEL_SRC)/copihue/net.lap \
                      $(KERNEL_SRC)/copihue/udpeco_img.lap \
                      $(KERNEL_SRC)/copihue/udpdos_img.lap \
@@ -452,6 +454,17 @@ $(PARCPU_IMG): src/user/parcpu.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(PARCPU_BIN) src/user/parcpu.lap
 	scripts/mkaxe.sh $(PARCPU_BIN) $(PARCPU_AXE) $@ parcpu_fill
 
+# Programa de control de zonas con manifiesto (ZONAS-01): la syscall 32
+# zone_ctl desde la zona global. AXE2 del compilador; `zone ctl` lo escribe
+# como zctl y tests/qemu_zones_test.sh lo corre con `exec zctl`.
+ZCTL_AXE = $(BUILD_DIR)/zctl.axe
+ZCTL_IMG = $(KERNEL_SRC)/copihue/zctl_img.lap
+
+$(ZCTL_IMG): src/user/zctl.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZCTL_AXE) src/user/zctl.lap > $(BUILD_DIR)/zctl.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/zctl.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(ZCTL_AXE) $@ zctl_fill
+
 # Programa de eco UDP de anillo 3 (RD-01). `udp plant` lo escribe como
 # udpeco. Ver docs/red.md.
 UDPECO_BIN = $(BUILD_DIR)/udpeco.bin
@@ -661,6 +674,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -803,7 +817,7 @@ debug: $(OS_IMAGE) $(DATA_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap
+	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap
 
 help:
 	@echo "LapageriaOS $(VERSION) — kernel y arranque en Copihue $(COPIHUE_COMMIT)"

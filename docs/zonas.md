@@ -25,8 +25,9 @@ El programa no elige la raíz ni la zona. Las syscalls 6 y 7 reciben un
 nombre relativo (hasta 15 bytes en `0x401800`, con NUL) y el kernel arma
 `/zonas/<nombre>/<relativo>`. El relativo puede tener subdirectorios
 (`d/n`) si el directorio ya existe: la zona no tiene syscall para crearlos
-(`fs mkdir /zonas/a/d` desde el shell). Se niega con **-1**, suma `niega`
-y deja `zone-deny` (sonda 19, `b` = 3):
+(`fs mkdir /zonas/a/d` desde el shell). Se niega con **-13**
+(`ZONE_E_ESCAPE`; hasta ZONAS-01 era -1, el mismo código que una syscall
+fuera de la máscara), suma `niega` y deja `zone-deny` (sonda 19, `b` = 3):
 
 - cualquier `..`, y cualquier `.`;
 - una ruta absoluta (empieza con `/`), aunque nombre algo que sí existe
@@ -60,8 +61,8 @@ La máscara de una zona nueva deja pasar solo estas:
 | 1 | escribe un carácter |
 | 5 | `exit` |
 | 6 | escribe un archivo en la raíz de la zona. El nombre está en `0x401800` y los datos en `0x401C00`. `rdi` es el largo |
-| 7 | lee con el mismo convenio. El nombre `@estado` no es un archivo: en una zona da -1 (ver `docs/red.md`, «Servidor HTTP») |
-| 8 | pide una página. Si pasa el tope, devuelve -1 y no toma el marco |
+| 7 | lee con el mismo convenio. El nombre `@estado` no es un archivo: en una zona da -13 (ver `docs/red.md`, «Servidor HTTP») |
+| 8 | pide una página. Si pasa el tope, devuelve -42 (`ZONE_E_QUOTA`, el mismo valor que `FORK_E_QUOTA`; antes de ZONAS-01, -1) y no toma el marco |
 
 Además, solo la zona 0 tiene la **27** `zone_destroy` (ver abajo).
 
@@ -291,12 +292,18 @@ la zona desde que se creó. Nunca pasa de `cap`; si pasara, la cuota falló.
 
 | Código | Qué pasó |
 |---|---|
-| -1 | syscall fuera de la máscara, página sobre el tope, o ruta que sale de la raíz de la zona |
+| -1 | syscall fuera de la máscara (denegación) |
 | -2 | quiso cambiar de zona |
-| -7 | el archivo no existe en la raíz de la zona |
+| -7 | el archivo no existe en la raíz de la zona (inexistente) |
 | -9 | largo fuera de 1..64 |
-| -12 | el nombre no termina en NUL, para la zona 0 (una zona recibe -1) |
+| -12 | el nombre no termina en NUL, para la zona 0 (una zona recibe -13) |
+| -13 | ruta que sale de la raíz de la zona (denegación de ruta, `ZONE_E_ESCAPE`) |
 | -16 | `zone_destroy`: la zona tiene procesos vivos |
+| -42 | página sobre el tope de la zona (cuota, `ZONE_E_QUOTA`) |
+
+Hasta ZONAS-01, -1 decía tres cosas (máscara, cuota y ruta): un programa
+no podía distinguir «no te dejo» de «no te queda». Ahora cada hecho tiene
+su código.
 
 ## Prueba
 
@@ -321,10 +328,10 @@ líneas solas no prueban nada.)
 | Ataque | Cómo se niega | Lo que revisa el script |
 |---|---|---|
 | (a) `c` (archivo de la zona 0): no existe en `/zonas/a` | -7 | `fs cat c` sigue vacío |
-| (a) `..`, `../`, `../c`, `a/../b`, `.`, `c/`, `x//y`, `/x`, `/zonas/zb/x`, vacío, byte alto, espacio, 16 sin NUL (13 nombres, dos syscalls cada uno) | -1 y `niega` | `niega=91` (64 + 26 + 1); `fs ls` de la raíz antes y después: igual; `fs cat zbx` y `fs cat x` dan `fs fail 7` |
+| (a) `..`, `../`, `../c`, `a/../b`, `.`, `c/`, `x//y`, `/x`, `/zonas/zb/x`, vacío, byte alto, espacio, 16 sin NUL (13 nombres, dos syscalls cada uno) | -13 y `niega` | `niega=91` (64 + 26 + 1); `fs ls` de la raíz antes y después: igual; `fs cat zbx` y `fs cat x` dan `fs fail 7` |
 | (a) largo 0, 65, -1 (escritura) y -1 (lectura) | -9 | igual |
 | (a) `zone create` con la forma vieja de prefijo (`c za 5`), tope 0, 5000 o -5, nombre repetido | `zone fail 11` | siete `zone fail 11` y solo tres `zone created` |
-| (b) pedir páginas pasado el tope, 40 veces más | -1 | `zone ls`: `max=12` (llegó al tope, no lo pasó), `pag=0` al salir |
+| (b) pedir páginas pasado el tope, 40 veces más | -42 | `zone ls`: `max=12` (llegó al tope, no lo pasó), `pag=0` al salir |
 | (b) zona de 1 página: no cabe ni armar el proceso | `zone fail 6` | `max=1`, `pag=0`, `proc=0/`; la memoria libre es la misma antes y después de cada intento (7 líneas `zone mem` iguales) |
 | (b) la zona `b` | no se toca | `pag=0 niega=0 fuga=0 max=0` |
 | (c) las 58 syscalls del 0 al 63 fuera de la máscara (la 27 incluida), más 64, 1000, 2^32+1, 2^32+2 y -1 | -1 | 64 de las 91 de `niega` (con el `rax=2` de la prueba vieja); sin `user leak`, `getpid`, `nx ok sched`, `hh ok sched` ni `X` en la salida |
@@ -440,3 +447,248 @@ bits. Probado en `tests/qemu_udp_test.sh`: la zona sin red imprime
 `udp denied` (el `bind` dio -1) y su `niega` queda en 1 o más; la zona con
 `zone net` hace el eco UDP. Lo mismo para TCP en `tests/qemu_tcp_test.sh`
 (`tcp denied`, y con `zone net` el eco TCP).
+
+## Zonas con manifiesto (ZONAS-01)
+
+Al estilo de las zonas de Solaris: una zona se describe en un archivo, se
+crea, se arranca, se detiene y se vuelve a arrancar, con estado visible y
+límites que el kernel hace cumplir. Va encima de las zonas de arriba (las
+mismas 8 ranuras, la misma raíz, cuota y máscara); el código está en
+`src/kernel/copihue/zman.lap`.
+
+### Manifiesto
+
+Un archivo de texto del disco de datos, una clave por línea, `clave=valor`
+sin espacios alrededor del `=`. Las líneas vacías y las que empiezan con
+`#` no cuentan. Hasta **256 bytes** el archivo y **80 bytes** una línea; una
+clave de hasta 15 bytes.
+
+| Clave | Valor | Si falta |
+|---|---|---|
+| `name` | 1 a 8 letras o dígitos (como `zone create`) | obligatoria |
+| `program` | AXE de la raíz global, 1 a 15 bytes de 33..126, sin `/` | obligatoria |
+| `mem` | tope de páginas, 1..4096 | 16 |
+| `cpu` | cuota en ticks por ventana de 20, 1..20 (la de `zone cpu`) | sin cuota |
+| `cputot` | tope total de ticks desde el arranque, 1..100000 | sin tope |
+| `syscalls` | lista `n,n,...` de syscalls permitidas | `1,5,6,7,8` |
+| `base` | directorio del que la raíz nace como clon | raíz vacía |
+| `ip` | se reconoce y se rechaza (`zone fail 48`, ver «Lo que queda fuera») | — |
+
+`syscalls` admite 1, 3..8, 12..26 y 28..31. No admite las que son de la
+global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 27
+(`zone_destroy`), 32 (`zone_ctl`) ni ninguna desde 33. Una lista reemplaza
+la máscara por defecto: si no lleva 5, el programa no puede hacer `exit` y
+termina cuando lo retira el kernel (tope total) o un `halt`.
+
+Un valor numérico son solo cifras (`-1` es «no numérico»); 0 es «límite
+cero» y pasar el máximo es «límite enorme», aunque tenga 20 cifras (no
+desborda: a las 9 cifras ya es enorme).
+
+Para escribir un manifiesto desde el shell, `fs append <ruta> <texto>`
+agrega el texto y un salto de línea (crea el archivo si falta; hasta 1024
+bytes):
+
+```
+fs mkdir /m
+fs append /m/web name=web
+fs append /m/web program=parcpu
+fs append /m/web mem=16
+fs append /m/web cpu=10
+fs append /m/web cputot=30
+fs append /m/web base=/img
+zone create /m/web
+```
+
+### Comandos
+
+Del shell de la zona 0, como los demás `zone`.
+
+```
+zone create <manifiesto>   lee y valida; la zona queda defined
+zone boot <nombre>         corre el programa del manifiesto; running
+zone halt <nombre>         retira sus procesos; halted
+zone list                  estado, memoria y ticks de cada zona viva
+zone ctl                   escribe el programa de prueba zctl
+```
+
+`zone create` con un solo argumento es la forma de manifiesto; con dos
+(`zone create nombre paginas`) sigue siendo la de siempre, sin manifiesto.
+Una zona sin manifiesto no se arranca con `zone boot` (`zone fail 50`), y a
+una zona con manifiesto no se le aplican `zone exec`, `zone net`,
+`zone sched`, `zone fork`, `zone trace` ni `zone pair` (`zone fail 59`): su
+máscara y su programa son los del manifiesto.
+
+`zone boot` hace lo de `zone exec`: arma el proceso en la zona y el shell
+espera hasta que se van todos los procesos de la corrida. Termina con
+
+```
+zone boot end <nombre> estado=<estado> pag=<páginas que le quedan>
+```
+
+(`pag` tiene que ser 0; si la memoria libre no vuelve al valor de antes,
+sale `zone leak`). Antes de arrancar, los contadores de CPU de la zona
+vuelven a 0: el tope total cuenta desde cada arranque.
+
+`zone list` da una línea por zona viva:
+
+```
+zone list <id> <nombre> estado=<e> mem=<usadas>/<tope> max=<marca> cpu=<cuota>/20 ticks=<cobrados>/<tope total o -> prog=<programa o ->
+```
+
+**El shell no es un proceso.** Mientras una zona corre, el shell está
+dentro de `zone boot` esperando, así que `zone halt` desde el shell solo
+alcanza zonas que no corren (y responde `zone fail 45`). Para detener una
+zona en marcha, o ver el error de arrancar una zona activa, está la
+**syscall 32 `zone_ctl(op)`**, que solo tiene la zona global (ningún
+manifiesto la puede pedir). El nombre va en la página de E/S + 0x800, como
+en la 27:
+
+| op | Qué hace | Devuelve |
+|---|---|---|
+| 1 boot | arma el programa del manifiesto en la ranura de proceso libre; la zona pasa a running | 0, -30, -50, -44 (ya running), -54 (sin ranura de proceso), -51/-52/-53 (programa), -55 (no cabe) |
+| 2 halt | retira los procesos de la zona; halted | 0, -30, -50, -45 (no corre) |
+| 3 estado | `zone_st`: 0 sin manifiesto, 1 defined, 2 running, 3 exited, 4 halted, 5 cpu-stopped | ≥ 0, o -30 |
+
+Otra op: -22. Nombre sin NUL: -12. Desde una zona que no es la global (o
+sin planificador): -2. `src/user/zctl.lap` (`zone ctl`, `exec zctl`) la
+usa.
+
+### Estados
+
+| Estado | Cómo se llega | Qué se puede hacer |
+|---|---|---|
+| `defined` | `zone create <manifiesto>`; sigue así si un `boot` no llegó a armar el proceso | `boot`, `destroy` |
+| `running` | `boot` | `halt` (syscall 32); `destroy` da `zone busy` |
+| `exited` | el último proceso salió solo, o murió por un fallo de CPU | `boot`, `destroy` |
+| `halted` | `halt` | `boot`, `destroy` |
+| `cpu-stopped` | el kernel la detuvo por pasar `cputot` | `boot` (contador en 0), `destroy` |
+
+`halt` no es `destroy`: la zona sigue con su nombre, su raíz, su manifiesto
+y su ranura; sus procesos se van y sus páginas, tablas y cupo de procesos
+vuelven (`zone halted <nombre> pag=0`). `zone destroy` libera la ranura.
+En `zone list` la global sale como `global` y una zona sin manifiesto como
+`sin-manifiesto`.
+
+### Límites
+
+**Memoria.** `mem` es el tope de páginas de la zona (`zone_cap`), el de
+siempre: cuenta todos los marcos de la zona, también los del programa
+armado. Una syscall 8 sobre el tope da **-42**; si el tope no alcanza ni
+para armar el proceso, `zone boot` da `zone fail 55` y la zona sigue
+`defined`.
+
+**CPU, cuota por ventana.** `cpu` es la cuota de `zone cpu` (ver «Cuota de
+CPU»): con la cuota agotada la zona sale de la CPU hasta la ventana
+siguiente. Eso frena, no detiene.
+
+**CPU, tope total.** `cputot` es explícito y aparte: los ticks que el PIT
+le cobra a la zona desde que arrancó. En el tick en que `zcpu_tot` llega a
+`cputot` (`zm_cpu_charge`, desde `zcpu_tick`) la zona pasa a `cpu-stopped`
+y sus procesos se retiran (`zm_cpu_reap`, desde `timer_should_switch`): los
+que no corren, en ese mismo tick; el que corre, en el primer tick en que
+está en anillo 3 (dentro de una syscall sigue hasta salir, y esos ticks
+también se cobran: por eso la prueba admite de 30 a 35 con `cputot=30`), o
+en el acto si esperaba en la tarea ociosa con la cuota de la ventana
+agotada. Cada proceso retirado imprime
+
+```
+zone cpu-stopped <nombre> pid=<pid> ticks=<cobrados>/<cputot>
+```
+
+y sale con código 300 (`EXIT_CPUSTOP`, fuera de los 256..287 de un fallo).
+Se reanuda con `zone boot`, que pone el contador en 0.
+
+### Raíz
+
+Sin `base`, la raíz es `/zonas/<nombre>`, igual que en `zone create` (si el
+directorio ya existe, sirve). Con `base=<directorio>`, `/zonas/<nombre>` no
+puede existir y nace como **clon** del directorio base (`fs_clone_dir` en
+`fs.lap`): una entrada nueva que apunta al mismo inodo que la base. No se
+copia ningún bloque de datos; solo se reescriben los directorios de la
+cadena del destino. Sirve porque el fs nunca escribe en su lugar: un cambio
+bajo cualquiera de los dos nombres arma bloques nuevos hasta la raíz y el
+otro sigue viendo los viejos; `fs_gc` libera por alcanzabilidad, así que un
+bloque compartido vive mientras alguno lo alcance. La prueba lo ve con
+`fs stat`: el archivo de la base y el de la raíz clonada tienen el mismo
+`ino`, y escribir en la zona no cambia la base.
+
+La raíz no se puede escapar: ver «Raíz propia» (ruta afuera -13, archivo
+inexistente dentro -7). El programa del manifiesto se lee de la raíz
+global, como en `zone exec`.
+
+### Códigos
+
+`zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
+signo menos. Son 30..59 y no se cruzan con los `zone fail` viejos (4, 6, 11,
+16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
+compañía. Son el canal del shell y de la 32: no se confunden con los
+códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42), que son otro
+camino (la 32 nunca devuelve -42 ni -13).
+
+| n | nombre | cuándo |
+|---|---|---|
+| 30 | `zona-inexistente` | boot/halt de un nombre que no es una zona (o sin nombre) |
+| 31 | `manifiesto-inexistente` | el archivo no existe (o falta la ruta) |
+| 32 | `manifiesto-ilegible` | el fs no lo pudo leer (p. ej. es un directorio) |
+| 33 | `manifiesto-largo` | más de 256 bytes, o una línea de más de 80 |
+| 34 | `linea-sin-igual` | una línea sin `=` |
+| 35 | `clave-desconocida` | clave que no es de la tabla, o de más de 15 bytes |
+| 36 | `clave-repetida` | la misma clave dos veces |
+| 37 | `valor-no-numerico` | `mem`/`cpu`/`cputot` con algo que no es cifra; `syscalls` vacía o con un elemento vacío |
+| 38 | `falta-name` | sin `name` |
+| 39 | `falta-program` | sin `program` |
+| 40 | `nombre-invalido` | `name` de 9 o más, o con algo que no es letra o dígito |
+| 41 | `nombre-duplicado` | ya hay una zona con ese nombre |
+| 42 | `limite-cero` | `mem`, `cpu` o `cputot` en 0 |
+| 43 | `limite-enorme` | `mem` > 4096, `cpu` > 20, `cputot` > 100000 |
+| 44 | `zona-activa` | boot de una zona running (syscall 32) |
+| 45 | `zona-no-corre` | halt de una zona que no está running |
+| 46 | `sin-ranuras` | las 8 ranuras están ocupadas |
+| 47 | `programa-invalido` | `program` vacío, de más de 15 bytes, con `/` o bytes fuera de 33..126 |
+| 48 | `ip-no-soportada` | la clave `ip` |
+| 49 | `syscall-no-permitida` | `syscalls` con un número que un manifiesto no puede pedir |
+| 50 | `zona-sin-manifiesto` | boot/halt de la global o de una zona sin manifiesto |
+| 51 | `programa-inexistente` | el AXE de `program` no está en el disco |
+| 52 | `programa-ilegible` | el fs no lo pudo leer |
+| 53 | `programa-mal-formado` | la cabecera AXE no es válida |
+| 54 | `sin-proceso-libre` | no hay ranura de proceso, o el tope de procesos de la zona |
+| 55 | `sin-memoria` | el proceso no cabe en `mem` (o en la memoria del sistema) |
+| 56 | `base-invalida` | `base` vacía, de más de 63 bytes, `/`, o algo que no es un directorio |
+| 57 | `raiz-existe` | con `base`, `/zonas/<nombre>` ya existe |
+| 58 | `raiz-error-fs` | el fs falló al crear la raíz |
+| 59 | `zona-con-manifiesto` | `zone exec/net/sched/fork/trace/pair` sobre una zona con manifiesto |
+
+Sin prueba propia: 52, 53, 54 (desde el shell), 57 y 58.
+
+### Prueba
+
+`tests/qemu_zones_test.sh` (en `make qemu-test`): manifiesto con
+`fs append`, `zone create`/`boot`/`list` con ztest (raíz, -13, -7, -42 y
+`hold`), la raíz clonada de `/img` (mismo inodo, copy-on-write), parcpu con
+`cpu=10 cputot=30` detenido en `cpu-stopped` entre 30 y 35 ticks y
+reanudado con `zone boot`, `zctl` (syscall 32: boot, -44, halt, -45, -30,
+-50, -22, reboot) y un borde por cada código de la tabla salvo los cinco de
+arriba (nombre de 8 y 9, mem 0 / 4096 / 4097 / 20 cifras, cpu 0 y 21,
+cputot 0 y 100001, ranuras llenas).
+
+### Lo que queda fuera
+
+- **IP por zona.** La pila tiene la IP 10.0.2.15 escrita a mano: `net_ip`
+  descarta todo destino que no sea esa, ARP contesta solo por ella, y cada
+  trama que arman `udp.lap` y `tcp.lap` pone esa IP de origen y la usa en la
+  pseudo-cabecera del checksum. Para que una zona conteste solo en su IP
+  haría falta: una tabla de IP locales (la global y una por zona) que miren
+  `net_arp` y `net_ip`; que cada socket UDP/TCP guarde la IP local a la que
+  se ató y la zona dueña, y que la entrega filtre por (IP destino, puerto) y
+  no solo por puerto; que el armado de tramas tome la IP de origen del
+  socket; y en QEMU, un `hostfwd` hacia esa IP de invitado (slirp lo
+  permite). Es tocar cada camino de envío de la pila, así que `ip=` se
+  rechaza con 48 en vez de aceptarse y no cumplirse.
+- Un solo programa por manifiesto, que se lee de la raíz global (no de la
+  raíz de la zona); hasta 2 procesos por zona, como siempre.
+- `halt` desde el shell solo ve zonas paradas (el shell espera dentro de
+  `zone boot`); detener una zona en marcha es de la syscall 32.
+- El manifiesto se lee una vez en `zone create`; cambiar el archivo después
+  no cambia la zona (hay que `destroy` y `create`).
+- El estado no sobrevive a un reinicio: las zonas viven en memoria; la raíz
+  sí queda en el disco.
