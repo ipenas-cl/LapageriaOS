@@ -1,0 +1,34 @@
+// gasta: un proceso que solo gasta CPU (SCHED). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o gasta.axe gasta.lap
+//
+// `fork plant` lo escribe en la raíz como gasta. Imprime `gasta` y da vueltas
+// en anillo 3 para siempre, sin syscalls: solo el PIT lo saca de la CPU. Lo
+// retiran `zone halt` o el tope `cputot` de su zona (tests/qemu_sched_test.sh).
+// Cuánto corrió lo dice el kernel (`ps`, ticks por proceso), no el programa.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn gasta_main() {
+    emit('g');
+    emit('a');
+    emit('s');
+    emit('t');
+    emit('a');
+    emit(10);
+    let n: i64 = 0;
+    while (1) {
+        n = n + 1;
+    }
+}
+
+naked fn _start() {
+    gasta_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

@@ -1,0 +1,147 @@
+// wblk: wait bloqueante (SCHED, docs/exec.md). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o wblk.axe wblk.lap
+//
+// `fork plant` lo escribe en la raíz como wblk. Necesita la red prendida
+// (`net up`) y una IP para su zona: el hijo duerme en recv.
+//
+// Primero los bordes de wait (syscall 31), sin hijos; cada línea trae los dos
+// valores (rax, y rdx = WAIT_NOCODE = -1 en todo error):
+//
+//   wblk nochild=-60 rdx=-1    wait(-1) sin hijos              WAIT_E_NOCHILD
+//   wblk zero=-65 rdx=-1       pid 0                           WAIT_E_ARG
+//   wblk neg=-65 rdx=-1        pid -5                          WAIT_E_ARG
+//   wblk noent=-62 rdx=-1      pid 99, que no existe           WAIT_E_NOENT
+//   wblk notchild=-63 rdx=-1   el propio pid: no es hijo       WAIT_E_NOTCHILD
+//
+// Después fork. El hijo abre un socket UDP y duerme en recv con un plazo de
+// 200 ticks (2 s); al vencer (-110) sale con 42. El padre cede la CPU hasta que el
+// hijo duerme (proc_stat, syscall 25: estado 4), y entonces:
+//
+//   wblk nohang=-61 rdx=-1     wait(hijo, 1): vivo y sin bloquear WAIT_E_ALIVE
+//   wblk got=P rdx=42 child=C  wait(-1, 0): duerme (estado 6) aunque ningún
+//                              otro proceso esté listo, y despierta cuando el
+//                              hijo sale: P = C y su código 42
+//   wblk after=-60 rdx=-1      ya no quedan hijos
+//
+// Antes de SCHED el wait bloqueante daba -61 si nadie más podía correr.
+// Si el socket falla: `wblk bind=E` y el hijo sale con 43.
+// Syscalls: 1, 3, 4, 5, 12, 14, 25, 29 y 31.
+
+const IO_DATA = 0x410C00;
+const PORT = 7001;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+// `wblk <tag>R rdx=D`
+fn line2(tag: *u8, r: i64, d: i64) {
+    say("wblk ");
+    say(tag);
+    put_num(r);
+    say(" rdx=");
+    put_num(d);
+    emit(10);
+}
+
+fn child_part() {
+    let fd: i64 = syscall(12, PORT);
+    if (fd < 0) {
+        say("wblk bind=");
+        put_num(fd);
+        emit(10);
+        syscall(5, 43);
+    }
+    let r: i64 = syscall(14, fd, IO_DATA, 8, 0, 200);
+    if (r == 0 - 110) { syscall(5, 42); }
+    say("wblk recv=");
+    put_num(r);
+    emit(10);
+    syscall(5, 44);
+}
+
+fn wblk_main() {
+    let (r1, d1) = syscall2(31, 0 - 1, 0);
+    line2("nochild=", r1, d1);
+    let (r2, d2) = syscall2(31, 0, 0);
+    line2("zero=", r2, d2);
+    let (r3, d3) = syscall2(31, 0 - 5, 0);
+    line2("neg=", r3, d3);
+    let (r4, d4) = syscall2(31, 99, 0);
+    line2("noent=", r4, d4);
+    let me: i64 = (syscall(25, 0) >> 8) & 255;
+    let (r5, d5) = syscall2(31, me, 0);
+    line2("notchild=", r5, d5);
+    let c: i64 = syscall(29);
+    if (c == 0) {
+        child_part();
+        return;
+    }
+    if (c < 0) {
+        say("wblk forkfail=");
+        put_num(c);
+        emit(10);
+        return;
+    }
+    // El hijo tiene que estar dormido en recv (estado 4) antes del wait: así
+    // nadie más está listo cuando el padre espera.
+    let tries: i64 = 0;
+    while ((syscall(25, c) & 15) != 4 && tries < 100000) {
+        syscall(4);
+        tries = tries + 1;
+    }
+    let (r6, d6) = syscall2(31, c, 1);
+    line2("nohang=", r6, d6);
+    let (g, code) = syscall2(31, 0 - 1, 0);
+    say("wblk got=");
+    put_num(g);
+    say(" rdx=");
+    put_num(code);
+    say(" child=");
+    put_num(c);
+    emit(10);
+    let (r7, d7) = syscall2(31, 0 - 1, 0);
+    line2("after=", r7, d7);
+}
+
+naked fn _start() {
+    wblk_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
