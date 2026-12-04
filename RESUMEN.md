@@ -1,4 +1,130 @@
-# ZONAS-01: zonas tipo contenedor (estilo Solaris Zones)
+# PIN25: pin de Copihue v0.45.26 y prueba de registros limpios tras una syscall
+
+Rama `pin-v0.45.25`, desde `89efed9` (main, PR 74 / PIN24); rebasada sobre `b55894d` (main, PR 75 / ZONAS-01).
+
+## Línea base (`89efed9`, pin v0.45.24)
+
+`kernel.bin` 656800 B, `.bss` 467540 B, fin de imagen `0x5127f4` (tope
+`0x800000`), `stage2.bin` 2521 B. `make qemu-test`: 272 `ok`.
+
+## Pin v0.45.24 → v0.45.25
+
+`COPIHUE_COMMIT ?= v0.45.25`. `git -C build/copihue rev-parse HEAD` =
+`d18750515ebfe87b8832cd8395c38ee05e6d136c`.
+
+### Qué rompió
+
+**Nada que no compilara.** Los cinco cambios anunciados de v0.45.25:
+
+1. Llamada suelta que devuelve un enum: ninguna en el árbol.
+2. Sentencia que solo calcula un valor: ninguna.
+3. Dirección de una función que devuelve enum, struct o slice: ninguna.
+4. Slots del marco en qwords enteros: cambia el `-S` del kernel en dos
+   funciones, `gdt_load` y `idt_init`. El local `gdtr`/`idtr: DescPtr`
+   (packed, 10 bytes) pasa de `rbp-26` a `rbp-32`. Cada función escribe
+   `limit` y `base` y ejecuta `lgdt`/`lidt` por la dirección de ese mismo
+   local, y no hay locales después de él: lo que se carga es lo mismo. El
+   `-S` de `boot`, `stage2`, el cargador UEFI y los 24 programas de usuario
+   es igual salvo la línea de versión.
+5. Epílogo de `syscall fn`: seis `xor` (`rbx`, `rsi`, `rdi`, `r8`, `r9`,
+   `r10`) antes de `sysret`. `sys_user` devuelve dos valores, así que `rdx`
+   no lo pone en cero el compilador: lo pone el kernel (0, o en wait el
+   código / `WAIT_NOCODE`).
+
+## Prueba nueva: `regs`
+
+`src/user/regs.lap` (AXE1, sin datos), embebido en el kernel y escrito en el
+disco por `fork plant` como `regs`. Reserva 128 bytes de su pila, guarda la
+base en `r12`, pone un centinela distinto en `rbx`, `rsi`, `rdx`, `r10`, `r8`,
+`r9` y `rdi`, hace la syscall y guarda los registros justo después (por
+`r12`, antes de cualquier otra instrucción). Cuatro casos:
+
+- `t28`: cpu_ticks (28).
+- `t0`: syscall 0, sin manejador; vuelve por el final de `sys_user`.
+- `w31`: wait(99, 1), sin bloquear: `(-62, -1)` = (WAIT_E_NOENT, WAIT_NOCODE).
+  Aquí `rdi` = 99 y `rsi` = 1 son argumentos, no centinelas.
+- `t32`: zone_ctl (32, ZONAS-01) con op = el centinela de `rdi`, fuera de 1..3:
+  operación desconocida, `rax` = -22 y `rdx` = 0. No toca ninguna zona.
+
+`tests/qemu_fork_test.sh` (sección 7) exige 0 en `rbx rsi rdx r10 r8 r9 rdi`
+en `t28`, `t0` y `t32`, y en `w31` 0 en `rbx rsi r10 r8 r9 rdi` con `rax` = -62 y
+`rdx` = -1.
+
+Salida con v0.45.25 (pasa):
+
+    regs t28 rbx=0000000000000000 rsi=0000000000000000 rdx=0000000000000000 r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=000000000000000c
+    regs t0 rbx=0000000000000000 rsi=0000000000000000 rdx=0000000000000000 r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=0000000000000000
+    regs w31 rbx=0000000000000000 rsi=0000000000000000 rdx=ffffffffffffffff r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=ffffffffffffffc2
+    regs t32 rbx=0000000000000000 rsi=0000000000000000 rdx=0000000000000000 r10=0000000000000000 r8=0000000000000000 r9=0000000000000000 rdi=0000000000000000 rax=ffffffffffffffea
+
+Salida del mismo árbol compilado con v0.45.24 (falla):
+
+    regs t28 rbx=0000000000000000 rsi=5f5f000000005f07 rdx=0000000000000000 r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=000000000000001c rax=000000000000000d
+    regs t0 rbx=0000000000000000 rsi=5f5f000000005f07 rdx=0000000000000000 r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=0000000000000000 rax=0000000000000000
+    regs w31 rbx=0000000000000000 rsi=ffffffffffffffc2 rdx=ffffffffffffffff r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=000000000006ff20 rax=ffffffffffffffc2
+    regs t32 rbx=0000000000000000 rsi=5f5f000000005f07 rdx=0000000000000000 r10=5a5a000000005a06 r8=5a5a000000005a06 r9=5858000000005804 rdi=5f5f000000005f07 rax=ffffffffffffffea
+
+    FAIL: regs t28: rsi volvió con 5f5f000000005f07 a anillo 3, no 0 (fuga de registros tras la syscall)
+
+Con v0.45.24: `rsi` trae el centinela que el programa puso en `rdi`
+(`0x5f5f…5f07`; el prólogo de `sys_user` mueve los argumentos), `r10` y `r8`
+traen el centinela de `r10`, `r9` el de `r8`; `rdi` trae 0x1c = 28, el número
+de syscall; en wait, `rsi` trae -62 (el resultado) y `rdi` `0x6ff20`, una
+dirección de la pila de syscall. `rbx` volvió en 0 en las dos versiones y
+`rdx` también en `t28`/`t0` (lo pone el kernel): la prueba los revisa igual.
+
+Centinelas: ninguno es 0, ni un código de error, ni -1. Un registro que
+vuelve con su centinela (el kernel no lo tocó) y uno que vuelve con un dato
+del kernel son los dos fuga, y se imprimen tal cual.
+
+## Subida a v0.45.26 (mismo PR, antes de mergear)
+
+`COPIHUE_COMMIT ?= v0.45.26`. Se borró `build/copihue`; `git -C build/copihue
+rev-parse HEAD` = `6dec2a9aa6d54ea7f6042b7315b4ee7af55de033`.
+
+**Qué rompió: nada.** Compila el árbol entero, incluida la syscall 32 y el
+código de zonas. De los cambios de v0.45.26: ningún local pide más de 16 de
+alineación; ningún `let` guarda un enum que nunca se lee; ningún método
+devuelve un enum; las direcciones de `interrupt fn` y `syscall fn` se usan
+solo como número (`set_gate`, `wrmsr`). El `-S` del kernel, `boot`, `stage2`,
+el cargador UEFI y los programas de usuario es igual con v0.45.25 y v0.45.26
+salvo la línea `; Generated by Copihue`.
+
+**`xmm`: no se extiende la prueba.** v0.45.26 evita que una `syscall fn` o
+`interrupt fn` escriba `xmm` cuando se compila hosted `-O2`; en `--flat` no
+los escribía, y `build/kernel.asm` no tiene ninguna instrucción `xmm`. No los
+pone en cero: anillo 3 recibe sus propios `xmm` intactos, igual con las dos
+versiones, así que no hay un FAIL contra v0.45.25 que mostrar. Además el
+arranque no prende SSE (`CR4` solo prende PAE, bit 5; falta `OSFXSR`, bit 9):
+una instrucción `xmm` en anillo 3 daría `#UD`. Para probar `xmm` habría que
+prender SSE, que es otro cambio.
+
+## Cuenta de `ok` y tamaños
+
+| | antes de zonas (`89efed9`, v0.45.24) | PIN25 antes del rebase | main con zonas (`b55894d`, v0.45.24) | PIN25 rebasado (v0.45.25) | PIN25 con v0.45.26 |
+|---|---|---|---|---|---|
+| `make qemu-test` | 272 `ok` | 273 `ok` | 285 `ok` | 286 `ok`, exit 0, ningún `FAIL` | 286 `ok`, exit 0, ningún `FAIL` |
+| `kernel.bin` | 656800 | 664997 (+8197) | 682310 | 690507 (+8197) | 690507 (igual) |
+| `.bss` | 467540 | 467540 | 468392 | 468392 | 468392 |
+| fin de imagen | `0x5127f4` | `0x5147f9` | `0x518eee` | `0x51aef3` | `0x51aef3` |
+| `stage2.bin` | 2521 | 2521 | 2521 | 2521 | 2521 |
+
+El kernel crece por la imagen `regs` embebida (AXE1 de 1418 B con el caso t32; el `.lap` que
+la embebe son ~8 KB de escrituras).
+
+## Límites
+
+- Solo se prueba la vuelta por `sysret`. Un proceso que vuelve por
+  `resume_frame` (yield, hijo de fork, wait que durmió) recibe el marco de
+  `forge`, con los GPR en 0, o el marco que guardó el timer.
+- `rbp` y `r12`–`r15` no se revisan: Copihue dice que el cuerpo los conserva.
+  Los `xmm` no se ponen en cero (Copihue lo dice).
+- `regs` usa `asm("...")` en funciones `naked` y `r12` como base de la foto.
+
+---
+
+# Resumen anterior en main: ZONAS-01 (PR 75)
+
 
 Rama `zonas-contenedor`, rebasada sobre `89efed9` (main, PR 74 / PIN24: pin
 de Copihue v0.45.24 y wait con retorno doble). La base original del trabajo

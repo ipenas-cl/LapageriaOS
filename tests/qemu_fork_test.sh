@@ -24,6 +24,8 @@
 #                sigue.
 #   zone exec    en una zona sin la syscall 29 en la máscara, fork da -1 (la
 #                negación de la zona), que no es ninguno de los de arriba.
+#   exec regs    PIN25: los registros que vuelven a anillo 3 tras las syscalls
+#                28, 0 y wait(99) (sección 7).
 #
 # Después de cada corrida, `fork free` tiene que dar lo mismo que antes: las
 # páginas copiadas, las de la imagen vieja y las tablas vuelven al PMM.
@@ -257,3 +259,40 @@ need "zone exec ok" "zone exec zq fork dejó páginas tomadas"
 typewait "zone ls" 100
 tr -d '\r' < "$SERIAL" | grep -E '^zone [0-9]+ zq root=' | tail -1 | grep -q "pag=0 " || fail "la zona zq quedó con páginas: $(since 'zone ls')"
 echo "ok   zone fork: en una zona con cupo el hijo $zchild corre y sale con 7; con 9 páginas FORK_E_QUOTA (-42), el padre sigue y la zona queda en pag=0"
+
+# 7. PIN25 (Copihue v0.45.25): los registros que una syscall devuelve a anillo
+# 3. `regs` (AXE1, src/user/regs.lap, lo escribe `fork plant`) pone un
+# centinela distinto en rbx, rsi, rdx, r10, r8, r9 y rdi, hace la syscall y
+# guarda los registros justo después. Tres caminos de sys_user:
+#   t28  cpu_ticks (28)
+#   t0   syscall 0, sin manejador: vuelve por el final de sys_user
+#   w31  wait(99, 1) sin bloquear: rax = WAIT_E_NOENT (-62), rdx = WAIT_NOCODE (-1)
+#   t32  zone_ctl (32, ZONAS-01) con op = el centinela de rdi: op desconocida,
+#        rax = -22 y rdx = 0
+# Salvo rax, y rdx en wait (sys_user devuelve dos valores), todos tienen que
+# volver en 0. Con v0.45.24 volvían centinelas del usuario (el rdi que el
+# prólogo pasa a rsi) y datos del kernel (en w31, rdi = 0x6ff20, una dirección
+# de la pila de syscall, y rsi = -62).
+typewait "exec regs" 600
+out=$(since "exec regs")
+printf '%s\n' "$out" | grep -q "user killed" && fail "exec regs: lo mataron: $out"
+reg() { printf '%s\n' "$out" | awk -v t="$1" -v r="$2" '$1=="regs" && $2==t {for(i=3;i<=NF;i++){split($i,a,"="); if(a[1]==r) print a[2]}}' | tail -1; }
+Z=0000000000000000
+for t in t28 t0 t32; do
+    printf '%s\n' "$out" | grep -q "^regs $t " || fail "regs $t no salió: $out"
+    for r in rbx rsi rdx r10 r8 r9 rdi; do
+        v=$(reg "$t" "$r")
+        [ "$v" = "$Z" ] || fail "regs $t: $r volvió con $v a anillo 3, no 0 (fuga de registros tras la syscall)"
+    done
+done
+printf '%s\n' "$out" | grep -q "^regs w31 " || fail "regs w31 no salió: $out"
+[ "$(reg w31 rax)" = ffffffffffffffc2 ] || fail "regs w31: wait(99) no dio WAIT_E_NOENT (-62) en rax: $(reg w31 rax)"
+[ "$(reg w31 rdx)" = ffffffffffffffff ] || fail "regs w31: rdx no es WAIT_NOCODE (-1): $(reg w31 rdx)"
+for r in rbx rsi r10 r8 r9 rdi; do
+    v=$(reg w31 "$r")
+    [ "$v" = "$Z" ] || fail "regs w31: $r volvió con $v a anillo 3, no 0 (fuga de registros tras la syscall)"
+done
+need "exec ok" "exec regs no terminó"
+printf "%s\n" "$out" | grep -q "^regs t32 " || fail "regs t32 no salió: $out"
+[ "$(reg t32 rax)" = ffffffffffffffea ] || fail "regs t32: zone_ctl con op desconocida no dio -22 en rax: $(reg t32 rax)"
+echo "ok   regs: tras las syscalls 28, 0, 32 y wait(99), rbx rsi r10 r8 r9 rdi (y rdx salvo en wait) vuelven en 0; wait da (-62, -1)"

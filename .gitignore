@@ -28,6 +28,7 @@ src/kernel/copihue/fwait_img.lap
 src/kernel/copihue/fexec_img.lap
 src/kernel/copihue/fhijo_img.lap
 src/kernel/copihue/zctl_img.lap
+src/kernel/copihue/regs_img.lap
 
 *.o
 *.img

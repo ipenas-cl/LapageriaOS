@@ -8,6 +8,37 @@ para ese commit es `legacy-tempo`.
 
 ## 0.8
 
+PIN25, subida de v0.45.25 a v0.45.26 (`6dec2a9`) en el mismo PR. El árbol
+compila sin cambios de código: ningún local pide más de 16 de alineación,
+ningún `let` guarda un enum que nunca lee, ningún método devuelve un enum, y
+las direcciones de `interrupt fn` y `syscall fn` se usan solo como número
+(`set_gate`, `wrmsr`). El `-S` del kernel, `boot`, `stage2`, el cargador UEFI
+y los programas de usuario es igual con v0.45.25 y v0.45.26 salvo la línea de
+versión. Los `xmm`: v0.45.26 evita que una `syscall fn` o `interrupt fn`
+escriba `xmm` en hosted `-O2`; en `--flat` no los escribía, y el kernel no
+tiene ninguna instrucción `xmm`. No los pone en cero, así que anillo 3 recibe
+sus propios `xmm` intactos: la prueba `regs` no se extiende a `xmm` (no hay
+diferencia entre v0.45.25 y v0.45.26 que pueda fallar antes y pasar después).
+Además el arranque no prende SSE (`CR4.OSFXSR`, bit 9): una instrucción `xmm`
+en anillo 3 daría `#UD`.
+
+PIN25, pin de Copihue v0.45.25 (`d187505`), desde v0.45.24. El árbol compila
+sin cambios de código: ninguna llamada suelta que devuelva un enum, ninguna
+sentencia que solo calcule un valor y ninguna dirección de función que
+devuelva enum, struct o slice. En el código generado cambian dos cosas. (1)
+Slots del marco en qwords enteros: en `gdt_load` y en `idt_init` el
+`DescPtr` local (10 bytes) pasa de `rbp-26` a `rbp-32`; las dos funciones
+escriben y leen el mismo struct por esa dirección y no hay otro local
+después, así que el GDTR y el IDTR cargados son los mismos. (2) El epílogo de
+`syscall fn` pone en cero `rbx`, `rsi`, `rdi`, `r8`, `r9` y `r10` antes de
+`sysret`. `sys_user` devuelve dos valores, así que `rdx` no lo pone en cero el
+compilador: lo pone el kernel, 0 salvo en wait, donde es el código o
+`WAIT_NOCODE`. Prueba nueva `regs` (AXE1, `src/user/regs.lap`, lo escribe
+`fork plant`): pone un centinela distinto en cada uno de esos registros, hace
+las syscalls 28, 0, 32 (zone_ctl de ZONAS-01, con op desconocida: rax = -22) y wait(99, 1), y los imprime. `tests/qemu_fork_test.sh`
+exige 0 en todos salvo `rax`, y en wait `(-62, -1)`. Contra v0.45.24:
+`FAIL: regs t28: rsi volvió con 5f5f000000005f07 a anillo 3, no 0 (fuga de registros tras la syscall)`.
+
 ZONAS-01, zonas tipo contenedor (estilo Solaris Zones). Manifiesto de texto,
 `zone create`/`boot`/`halt`/`list`, raíz por zona, cuota de memoria, tope
 total de CPU (`cputot`, estado `cpu-stopped`) y syscall 32 (`zone_ctl`,

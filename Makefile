@@ -145,7 +145,7 @@ QEMU_CPU = -cpu qemu64
 # existir antes de esas reglas: si no, la etapa 1 y la etapa 2 no esperan
 # al compilador (el CI de la etapa 2 falló así la primera vez).
 COPIHUE_REPO   ?= https://github.com/ipenas-cl/copihue.git
-COPIHUE_COMMIT ?= v0.45.24
+COPIHUE_COMMIT ?= v0.45.26
 COPIHUE_DIR     = $(BUILD_DIR)/copihue
 COPIHUE       ?= $(COPIHUE_DIR)/copihue
 
@@ -176,6 +176,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/fwait_img.lap \
                      $(KERNEL_SRC)/copihue/fexec_img.lap \
                      $(KERNEL_SRC)/copihue/fhijo_img.lap \
+                     $(KERNEL_SRC)/copihue/regs_img.lap \
                      $(KERNEL_SRC)/copihue/fork.lap \
                      $(KERNEL_SRC)/copihue/zone_img.lap \
                      $(KERNEL_SRC)/copihue/atk_img.lap \
@@ -407,6 +408,17 @@ $(FHIJO_IMG): src/user/fhijo.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FHIJO_AXE) src/user/fhijo.lap > $(BUILD_DIR)/fhijo.sizes
 	scripts/chksizes.sh $(BUILD_DIR)/fhijo.sizes entry=0x400000 data_at=0x401000 data=8
 	scripts/mkaxe.sh -a $(FHIJO_AXE) $@ fhijo_fill
+
+# PIN25: regs, los registros que una syscall devuelve a anillo 3. AXE1 del
+# compilador (sin datos: el espacio de la foto está en la pila). `fork plant`
+# lo escribe como regs; tests/qemu_fork_test.sh lo corre.
+REGS_AXE = $(BUILD_DIR)/regs.axe
+REGS_IMG = $(KERNEL_SRC)/copihue/regs_img.lap
+
+$(REGS_IMG): src/user/regs.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe1 --sizes -o $(REGS_AXE) src/user/regs.lap > $(BUILD_DIR)/regs.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/regs.sizes data=0 bss=0 entry=0x400000
+	scripts/mkaxe.sh -a $(REGS_AXE) $@ regs_fill
 
 # Programa de la zona. Misma cabecera AXE1; zone plant lo escribe como ztest.
 ZONE_BIN = $(BUILD_DIR)/zona.bin
