@@ -27,7 +27,7 @@ incluido. `kernel.bin` 715405 B, `.bss` 468648 B, fin de imagen `0x521135`,
 
 
 SCHED, planificador apropiativo, desde `171a717` (PR 79, pin de Copihue
-v0.45.28; el pin no cambia). docs/zonas.md «Planificador apropiativo» y
+v0.45.28), rebasada sobre `0c9636e` (PR 80, pin de Copihue v0.45.29). docs/zonas.md «Planificador apropiativo» y
 «Ranuras y pilas»; docs/exec.md.
 
 - Con zonas en segundo plano, `irq_timer` llama a `bg_tick` (`sched.lap`): el

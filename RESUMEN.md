@@ -1,7 +1,10 @@
 # SCHED: planificador apropiativo (el shell y las zonas en segundo plano avanzan a la vez)
 
 Rama `sched-apropiativo`, desde `171a717` (main, PR 79: pin de Copihue
-v0.45.28). Copihue v0.45.28 sin cambios (`build/copihue`). Sin push ni PR.
+v0.45.28), y rebasada sobre `0c9636e` (main, PR 80: pin de Copihue
+v0.45.29). Recompilada con v0.45.29: sin errores de compilación (ningún
+`.lap` de `src/` usa `enum`, así que la regla nueva no aplica) y `make
+qemu-test` completo en verde: 307 `ok`, sin FAIL. Sin push ni PR.
 
 Commits, en orden:
 
