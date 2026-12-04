@@ -2,9 +2,10 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.25, commit
-`d18750515ebfe87b8832cd8395c38ee05e6d136c` (PIN25). `git -C build/copihue
-rev-parse HEAD` después del `make` devolvió ese commit. Hasta PIN24 el pin era
+Compilador fijado en el Makefile: v0.45.26, commit
+`6dec2a9aa6d54ea7f6042b7315b4ee7af55de033` (PIN25, mismo PR). `git -C build/copihue
+rev-parse HEAD` después del `make` devolvió ese commit. Antes, en este mismo PR, el pin
+fue v0.45.25 (`d18750515ebfe87b8832cd8395c38ee05e6d136c`). Hasta PIN24 el pin era
 v0.45.24 (`40b815ea3513a5e2b1d4dc5f33441557d4142a10`). Hasta la etapa 4 el pin
 era v0.45.19 (`b5b3dcc87a3f8e30d468533b4e7ea682f9238947`; PIN24 salta
 v0.45.20–v0.45.23). Hasta EX-15 el pin era
@@ -32,6 +33,22 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## PIN25 (subida a v0.45.26)
+
+PIN25, subida de v0.45.25 a v0.45.26 (`6dec2a9`) en el mismo PR. El árbol
+compila sin cambios de código: ningún local pide más de 16 de alineación,
+ningún `let` guarda un enum que nunca lee, ningún método devuelve un enum, y
+las direcciones de `interrupt fn` y `syscall fn` se usan solo como número
+(`set_gate`, `wrmsr`). El `-S` del kernel, `boot`, `stage2`, el cargador UEFI
+y los programas de usuario es igual con v0.45.25 y v0.45.26 salvo la línea de
+versión. Los `xmm`: v0.45.26 evita que una `syscall fn` o `interrupt fn`
+escriba `xmm` en hosted `-O2`; en `--flat` no los escribía, y el kernel no
+tiene ninguna instrucción `xmm`. No los pone en cero, así que anillo 3 recibe
+sus propios `xmm` intactos: la prueba `regs` no se extiende a `xmm` (no hay
+diferencia entre v0.45.25 y v0.45.26 que pueda fallar antes y pasar después).
+Además el arranque no prende SSE (`CR4.OSFXSR`, bit 9): una instrucción `xmm`
+en anillo 3 daría `#UD`.
 
 ## PIN25 (pin v0.45.25: registros limpios al volver de una syscall)
 
