@@ -459,6 +459,117 @@ se intentó. El único corte «de red» de las pruebas sigue siendo `set_link`.
   `tcp fault`. El reordenamiento también es inyectado.
 - No se probó `exec2` dentro de una zona, ni más de dos procesos.
 
+## Servidor HTTP (WEB)
+
+`src/user/httpd.lap` es un servidor HTTP/1.0 mínimo de anillo 3, sobre las
+syscalls TCP 17, 18, 20, 21 y 22. No agrega syscalls. Es un AXE2 del
+compilador (`--flat 0x400000 --axe2 --checked`): las cadenas van en la página
+de datos y los búferes (petición de 2048, cabecera de 512, cuerpo de 1024) en
+la bss. Con `--checked`, un índice fuera de un arreglo global es un `ud2` y
+muere solo httpd. `tcp plant` lo escribe en la raíz como `httpd`.
+
+```
+fs format
+tcp plant
+net up
+exec httpd            # o: zone create w 16 / zone net w / zone exec w httpd
+```
+
+Escucha en el 80 y atiende una conexión a la vez (las que llegan mientras
+tanto esperan en la cola del escuchador). Lee hasta la línea en blanco
+(`\r\n\r\n` o `\n\n`), con 5 s de plazo por `recv`; contesta con `HTTP/1.0`,
+`Server`, `Content-Type`, `Content-Length` y `Connection: close`, y cierra él
+(el FIN sale del invitado; los TCB quedan en TIME_WAIT del lado del invitado).
+
+| Petición | Respuesta |
+|---|---|
+| `GET` o `HEAD` `/` | 200, `text/html; charset=utf-8`, una página con el lema `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` y un enlace a `/estado` |
+| `GET` o `HEAD` `/estado` | 200, `text/plain` (abajo); 503 si la syscall 7 no da los datos (en una zona) |
+| otra ruta | 404 |
+| método que no es `GET` ni `HEAD` | 501, con `Allow: GET, HEAD` |
+| sin dos espacios, ruta sin `/` inicial, versión que no es `HTTP/1.0` ni `HTTP/1.1`, o más de 2048 bytes sin línea en blanco | 400 |
+| el par cierra o pasan 5 s antes de la línea en blanco | nada: cierra |
+
+`HEAD` lleva la misma cabecera que `GET` (con el `Content-Length` del cuerpo)
+y no manda el cuerpo. La consulta (`?...`) no cuenta para la ruta. No hay
+HTTP/0.9 (una línea sin versión es 400), ni keep-alive, ni cuerpo de petición
+(se ignora). Por cada respuesta httpd imprime `httpd <código> <método>
+<ruta>` (`httpd 400 -` si la línea no se entendió; la ruta, hasta 48
+caracteres, con `?` en lo que no es imprimible).
+
+**El shell mientras corre.** `exec` llama a `sched_go`, que no vuelve hasta
+que salen todos los procesos: el shell no responde mientras httpd corre. No
+hay en el árbol una forma de tener el shell y un proceso vivos a la vez (el
+shell no es un proceso; `exec2` solo corre dos programas). Por eso httpd sale
+solo: si `accept` pasa 60 s sin conexiones (6000 ticks, el plazo máximo de la
+syscall 18) cierra el escuchador, imprime `httpd fin peticiones=N` y hace
+`exit`; `exec` imprime `exec ok` y vuelve el shell. Cada conexión reinicia
+esos 60 s.
+
+### `/estado`
+
+```
+ticks 12345
+hz 100
+segundos 123
+mem_libre_paginas 30290
+mem_libre_kib 121160
+zona_ticks_cobrados 456
+peticiones 7
+```
+
+- `ticks`: la variable `ticks` del kernel (`idt.lap`), que sube 1 en cada IRQ
+  del PIT a 100 Hz desde `pit_init` en el arranque. Leída **en el momento de
+  la petición**, no es una foto.
+- `segundos`: `ticks / 100`, truncado. Es tiempo desde el arranque del kernel
+  medido por el PIT, no la hora.
+- `mem_libre_paginas`: `pmm_free` (`pmm.lap`), marcos de 4 KiB libres en el
+  pool del PMM (los primeros 128 MiB que cubre el bitmap, sin lo que está
+  bajo 1 MiB ni la imagen del kernel). Leído en el mismo instante que
+  `ticks`. Ya descuenta las páginas del propio httpd. `mem_libre_kib` es ese
+  número por 4.
+- `zona_ticks_cobrados`: la syscall 28 (`zcpu_sys_ticks`), `zcpu_tot` de la
+  zona de httpd: cuántos ticks del PIT encontraron como proceso actual, en
+  estado 2, a uno de esa zona (`zcpu_tick`, `sched.lap`). **No es CPU usada.**
+  Un proceso solo que espera en `accept` o `recv` (`tcp_sleep`) hace `sti;
+  hlt` dentro de la syscall sin dejar el estado 2 (solo pasa a 4 si hay otro
+  proceso al que cambiar), así que esos ticks también se cobran: con httpd
+  solo, el número sube casi lo mismo que `ticks` (la prueba vio 202 en 2 s,
+  todo ese tiempo esperando conexiones). Con `exec` la zona es la global (0),
+  que nunca se reinicia: suma lo cobrado a todos los procesos de la zona
+  global desde el arranque, no solo a httpd. En una zona se reinicia al
+  crearla y al hacer `zone cpu`, y la 28 solo está si la zona tiene `zone
+  sched`; si la 28 da error la línea no sale.
+- `peticiones`: respuestas que mandó este httpd desde que arrancó, contando
+  esta.
+
+**De dónde salen `ticks` y `pmm_free`: el nombre `@estado` de la syscall 7.**
+No había syscall para leerlos desde anillo 3, y no se agregan (la etapa 4 usa
+los números desde el 29). Las opciones eran:
+
+1. Una página de datos al final de la imagen, escrita al grabar el programa.
+   El formato lo permite (AXE2 trae datos; `exec_fill` / `httpd_fill` podrían
+   parcharlos antes de `fs_write`), pero es una foto del momento de `tcp
+   plant`: los ticks no avanzarían entre peticiones y la memoria libre no
+   sería la de ahora. Para un `/estado` eso es un valor inventado.
+2. Un servicio del kernel sin número nuevo: la syscall 7 (leer un archivo)
+   con un nombre reservado. Es lo que se hizo.
+
+`zone_sys_read` (`zone.lap`) mira el nombre antes de resolver la ruta: si es
+`@estado`, no toca el disco; copia en los datos de E/S (`uio_base() + 0xC00`,
+`0x410C00` en un AXE2) dos u64, `ticks` y `pmm_free`, y devuelve 16. La
+syscall entra con IF en 0 (`FMASK` = `0x200`), así que los dos valores son del
+mismo instante. Reglas:
+
+- Solo la zona global. En una zona devuelve -1 por la negación de ruta (cuenta
+  en `niega`, sonda 19 con b = 3), como un nombre fuera de su raíz: la memoria
+  libre de todo el sistema y el reloj global no son de la zona. httpd en una
+  zona contesta `/estado` con 503 y `estado no disponible: syscall 7 = -1`.
+- `max` menor que 16: -9.
+- La syscall 6 con `@estado`: -12 en la global, -1 en una zona (no se puede
+  crear un archivo que la 7 no dejaría leer). Un archivo `@estado` creado
+  desde el shell (`fs`) sigue existiendo, pero la 7 no lo lee.
+
 ## Prueba
 
 `make qemu-test` arranca con `-nic none -netdev user,id=n0 -device
@@ -635,3 +746,22 @@ Se verificó con una mutación: con la condición `tc_dupn[t] == 3` cambiada a
 `== 99` la prueba falla con `fast 0 -> 0 (rtos 0 -> 1, retx 0 -> 1)`. Corridas
 reales: ver `patches/RESUMEN.md` (6 con `-icount shift=7` y 6 sin icount).
 `make qemu-stab-test` la repite junto con las baterías de ataques.
+
+### WEB: servidor HTTP, `tests/qemu_http_test.sh`
+
+QEMU propio, `hostfwd` de un puerto del host al 80. `fs format`, `tcp plant`,
+`net up`, `exec httpd`; después todo lo hace el host con `curl -0` y `socat`:
+
+| Paso | Qué se exige |
+|---|---|
+| (a) `GET /` | 200, `text/html; charset=utf-8`, `Content-Length` igual a los bytes del cuerpo, `<h1>LapageriaOS</h1>` y el lema exacto `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` |
+| (b) bordes | `HEAD /` con el mismo `Content-Length` y 0 bytes de cuerpo; `/nada` 404; `POST` 501 con `Allow: GET, HEAD`; 400 para `HOLA`, `HTTP/2.0`, ruta sin `/` y 3000 bytes sin línea en blanco; `/?a=1` con `\n\n` da 200; una conexión que no manda nada no recibe respuesta, se cierra a los 5 s y el `GET` que esperaba en la cola se atiende |
+| (c) `/estado` | dos lecturas con 2 s del host: `ticks` avanza entre 100 y 600 (se vio 202), `segundos` = `ticks / 100`, `mem_libre_kib` = 4 × páginas, la memoria libre es igual en las dos, `zona_ticks_cobrados` no baja ni pasa de `ticks`, `peticiones` = respuestas que vio el host |
+| (d) carga y salida | 20 `GET /estado?i=N` seguidos dan 200; a los 60 s sin conexiones `httpd fin peticiones=32` (las que contó el host), `exec ok`, `exit ... freed=10`, `tcp stat` con `used 0 lst 0 bad 0` |
+| (e) zona | `zone create w 16`, `zone net w`, `zone exec w httpd`: `/` da 200, `/estado` 503 con `syscall 7 = -1`, la zona termina con `niega` > 0 y `pag=0` |
+
+La memoria libre se cruza con la del arranque (`pmm free=` del registro):
+arranque 31456 = `/estado` 31420 + 10 de httpd + 26 que tomaron `fs format`,
+`tcp plant` y `net up`. Ese 26 salió igual en dos corridas; la prueba lo
+imprime pero solo exige que no sea negativo. Dura unos 2 min 15 s (dos esperas
+de 60 s).

@@ -324,11 +324,41 @@ fn zone_write_data(n: i64) -> i64 {
     return 0;
 }
 
+// WEB: el nombre `@estado` está reservado en las syscalls 6 y 7. No es un
+// archivo: la 7 copia en los datos de E/S dos u64, `ticks` (PIT a 100 Hz desde
+// el arranque) y `pmm_free` (marcos de 4 KiB libres en el PMM), leídos en ese
+// momento (la syscall entra con IF en 0: los dos son del mismo instante), y
+// devuelve 16. Solo la zona global; una zona recibe la negación de ruta (-1,
+// cuenta en `niega`): la memoria libre de todo el sistema no es de la zona.
+// Con max < 16, -9. La 6 con ese nombre: -12 en la global, -1 en una zona.
+fn zone_is_estado() -> i64 {
+    let s: *u8 = "@estado";
+    let i = 0;
+    while (i < 8) {
+        if ((zone_raw[i] & 255) != (s[i] & 255)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn zone_estado(z: i64, m: i64) -> i64 {
+    if (z > 0) { return zone_path_denied(z); }
+    if (m < 16) { return 0 - 9; }
+    let p: *i64 = (uio_base() + 0xC00) as *i64;
+    p[0] = ticks;
+    p[1] = pmm_free;
+    return 16;
+}
+
 fn zone_sys_write(len: i64) -> i64 {
     if (len < 1 || len > 64) { return 0 - 9; }
     let z = 0;
     if (sched_on != 0) { z = proc_zone[cur_i]; }
     if (zone_read_name() != 0) {
+        if (z > 0) { return zone_path_denied(z); }
+        return 0 - 12;
+    }
+    if (zone_is_estado() != 0) {
         if (z > 0) { return zone_path_denied(z); }
         return 0 - 12;
     }
@@ -350,6 +380,7 @@ fn zone_sys_read(max: i64) -> i64 {
         if (z > 0) { return zone_path_denied(z); }
         return 0 - 12;
     }
+    if (zone_is_estado() != 0) { return zone_estado(z, m); }
     let g = zone_resolve(z);
     if (g != 0) { return g; }
     let n = fs_read(zone_path, zone_io, m);

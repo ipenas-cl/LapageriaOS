@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # ovmf explícito: antes solo llegaba como paquete recomendado de qemu-system-x86.
-      - run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86 socat ovmf
+      - run: sudo apt-get update && sudo apt-get install -y nasm qemu-system-x86 socat curl ovmf
       - name: Firmware UEFI (qué instaló el paquete ovmf y cuál elige el Makefile)
         run: |
           qemu-system-x86_64 --version | head -1
