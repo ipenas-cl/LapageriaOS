@@ -1,0 +1,681 @@
+// ZONAS-01: zonas con manifiesto, al estilo de las zonas de Solaris, sobre las
+// zonas ligeras de zone.lap. docs/zonas.md, «Zonas con manifiesto».
+//
+// Un manifiesto es un archivo de texto del disco de datos, una clave por línea
+// (`clave=valor`, sin espacios). Las líneas vacías y las que empiezan con '#'
+// no cuentan. Hasta 256 bytes y 80 por línea. Claves:
+//
+//   name=<1 a 8 letras o dígitos>        obligatoria
+//   program=<archivo AXE de la raíz>     obligatoria (1 a 15 bytes, sin '/')
+//   mem=<páginas, 1..4096>               16 si falta
+//   cpu=<ticks por ventana de 20, 1..20> sin límite si falta
+//   cputot=<ticks en total, 1..100000>   sin tope si falta
+//   syscalls=<n,n,...>                   1,5,6,7,8 si falta
+//   base=<directorio>                    la raíz nace como clon de ese directorio
+//   ip=...                               reconocida y rechazada (ZE_IP)
+//
+// Estados (zone_st): defined (creada, nunca arrancada), running (con
+// procesos), exited (el programa terminó solo, o murió por un fallo), halted
+// (detenida con halt) y cpu-stopped (el kernel la detuvo por el tope total de
+// CPU). `zone boot` arranca una zona que no está running; `halt` solo detiene
+// una running.
+//
+// El shell no es un proceso: mientras corre una zona arrancada con `zone boot`
+// el shell espera (sched_go). Por eso detener una zona en marcha, y ver el
+// error de arrancar una zona ya activa, es cosa de la syscall 32 (zone_ctl),
+// que solo tiene la zona global.
+
+let zm_buf: [u8; 260];
+let zm_key: [u8; 16];
+let zm_val: [u8; 96];
+let zm_vlen: i64 = 0;
+let zm_have: i64 = 0;
+let zm_name: [u8; 16];
+let zm_prog: [u8; 16];
+let zm_base: [u8; 64];
+let zm_mem: i64 = 0;
+let zm_cpu: i64 = 0;
+let zm_cputot: i64 = 0;
+let zm_mask: i64 = 0;
+// Alguna zona tiene un retiro por tope total pendiente (zone_kpend).
+let volatile zm_pend: i64 = 0;
+
+fn zm_slug(c: i64) -> *u8 {
+    if (c == ZE_NOZONE) { return "zona-inexistente"; }
+    if (c == ZE_NOMANIF) { return "manifiesto-inexistente"; }
+    if (c == ZE_MANIO) { return "manifiesto-ilegible"; }
+    if (c == ZE_TOOBIG) { return "manifiesto-largo"; }
+    if (c == ZE_SYNTAX) { return "linea-sin-igual"; }
+    if (c == ZE_KEY) { return "clave-desconocida"; }
+    if (c == ZE_DUPKEY) { return "clave-repetida"; }
+    if (c == ZE_NUM) { return "valor-no-numerico"; }
+    if (c == ZE_NONAME) { return "falta-name"; }
+    if (c == ZE_NOPROG) { return "falta-program"; }
+    if (c == ZE_NAME) { return "nombre-invalido"; }
+    if (c == ZE_DUPNAME) { return "nombre-duplicado"; }
+    if (c == ZE_ZERO) { return "limite-cero"; }
+    if (c == ZE_HUGE) { return "limite-enorme"; }
+    if (c == ZE_ACTIVE) { return "zona-activa"; }
+    if (c == ZE_NOTRUN) { return "zona-no-corre"; }
+    if (c == ZE_NOSLOT) { return "sin-ranuras"; }
+    if (c == ZE_PROG) { return "programa-invalido"; }
+    if (c == ZE_IP) { return "ip-no-soportada"; }
+    if (c == ZE_BADSYS) { return "syscall-no-permitida"; }
+    if (c == ZE_NOMAN) { return "zona-sin-manifiesto"; }
+    if (c == ZE_PROGNOENT) { return "programa-inexistente"; }
+    if (c == ZE_PROGIO) { return "programa-ilegible"; }
+    if (c == ZE_PROGFMT) { return "programa-mal-formado"; }
+    if (c == ZE_NOPROC) { return "sin-proceso-libre"; }
+    if (c == ZE_NOMEM) { return "sin-memoria"; }
+    if (c == ZE_BASE) { return "base-invalida"; }
+    if (c == ZE_ROOTEX) { return "raiz-existe"; }
+    if (c == ZE_ROOTFS) { return "raiz-error-fs"; }
+    if (c == ZE_HASMAN) { return "zona-con-manifiesto"; }
+    return "?";
+}
+
+fn zm_fail(c: i64) -> i64 {
+    puts("zone fail ");
+    put_int(c);
+    putc(' ');
+    puts(zm_slug(c));
+    putc('\n');
+    return 0;
+}
+
+fn zm_state_name(z: i64) -> *u8 {
+    if (z == 0) { return "global"; }
+    let s = zone_st[z];
+    if (s == ZS_DEFINED) { return "defined"; }
+    if (s == ZS_RUNNING) { return "running"; }
+    if (s == ZS_EXITED) { return "exited"; }
+    if (s == ZS_HALTED) { return "halted"; }
+    if (s == ZS_CPUSTOP) { return "cpu-stopped"; }
+    return "sin-manifiesto";
+}
+
+// zone_destroy_z: la ranura queda sin manifiesto.
+fn zm_clear(z: i64) -> i64 {
+    if (z < 1 || z >= 8) { return 0; }
+    zone_st[z] = 0;
+    zone_mcpu[z] = 0;
+    zone_cputot[z] = 0;
+    zone_kpend[z] = 0;
+    let i = 0;
+    while (i < 16) {
+        zone_prog[z].b[i] = 0;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// zone_release, cuando se va el último proceso de la zona z: si estaba
+// running, terminó sola (exited). halted y cpu-stopped ya se pusieron antes
+// de retirar los procesos y no cambian.
+fn zm_last_gone(z: i64) -> i64 {
+    if (z < 1 || z >= 8) { return 0; }
+    if (zone_st[z] == ZS_RUNNING) { zone_st[z] = ZS_EXITED; }
+    zone_kpend[z] = 0;
+    return 0;
+}
+
+// ---- manifiesto ----
+
+fn zm_key_is(k: *u8) -> i64 {
+    let i = 0;
+    while (i < 16) {
+        let a = zm_key[i] & 255;
+        let b = k[i] & 255;
+        if (a != b) { return 0; }
+        if (a == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn zm_key_bit() -> i64 {
+    if (zm_key_is("name")) { return 1; }
+    if (zm_key_is("program")) { return 2; }
+    if (zm_key_is("mem")) { return 4; }
+    if (zm_key_is("cpu")) { return 8; }
+    if (zm_key_is("cputot")) { return 16; }
+    if (zm_key_is("syscalls")) { return 32; }
+    if (zm_key_is("ip")) { return 64; }
+    if (zm_key_is("base")) { return 128; }
+    return 0;
+}
+
+// Valor numérico de zm_val entre 1 y hi, o -(código): ZE_NUM si no son solo
+// cifras (un '-' tampoco), ZE_ZERO si vale 0 y ZE_HUGE si pasa de hi. No
+// desborda: pasadas las 9 cifras ya es ZE_HUGE (el mayor tope es 100000).
+fn zm_num(hi: i64) -> i64 {
+    if (zm_vlen == 0) { return 0 - ZE_NUM; }
+    let i = 0;
+    while (i < zm_vlen) {
+        let c = zm_val[i] & 255;
+        if (c < 48 || c > 57) { return 0 - ZE_NUM; }
+        i = i + 1;
+    }
+    let v = 0;
+    i = 0;
+    while (i < zm_vlen) {
+        if (v > 99999999) { return 0 - ZE_HUGE; }
+        v = v * 10 + ((zm_val[i] & 255) - 48);
+        i = i + 1;
+    }
+    if (v == 0) { return 0 - ZE_ZERO; }
+    if (v > hi) { return 0 - ZE_HUGE; }
+    return v;
+}
+
+// Syscalls que un manifiesto puede pedir. Fuera quedan 0, 2 (`user leak`),
+// 9 (cambiar de zona), 10 y 11 (avisos de las demos), 27 (zone_destroy) y
+// 32 (zone_ctl), que son de la zona global, y todo número desde 33.
+fn zm_sys_allowed(n: i64) -> i64 {
+    if (n == 1) { return 1; }
+    if (n >= 3 && n <= 8) { return 1; }
+    if (n >= 12 && n <= 26) { return 1; }
+    if (n >= 28 && n <= 31) { return 1; }
+    return 0;
+}
+
+// syscalls=<n,n,...>: deja la máscara en zm_mask. 0, ZE_NUM (vacío, un
+// elemento vacío o con algo que no es cifra) o ZE_BADSYS.
+fn zm_syscalls() -> i64 {
+    if (zm_vlen == 0) { return ZE_NUM; }
+    let m = 0;
+    let start = 0;
+    let i = 0;
+    while (i <= zm_vlen) {
+        let c = 44;
+        if (i < zm_vlen) { c = zm_val[i] & 255; }
+        if (c == 44) {
+            if (i == start) { return ZE_NUM; }
+            let v = 0;
+            let j = start;
+            while (j < i) {
+                let d = zm_val[j] & 255;
+                if (d < 48 || d > 57) { return ZE_NUM; }
+                if (v < 1000) { v = v * 10 + (d - 48); }
+                j = j + 1;
+            }
+            if (zm_sys_allowed(v) == 0) { return ZE_BADSYS; }
+            m = m | (1 << v);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    zm_mask = m;
+    return 0;
+}
+
+fn zm_value(bit: i64) -> i64 {
+    if (bit == 1) {
+        if (zm_vlen > 8 || zone_ident_ok(zm_val) == 0) { return ZE_NAME; }
+        fs_zero(zm_name, 16);
+        fs_copy(zm_name, zm_val, zm_vlen);
+        return 0;
+    }
+    if (bit == 2) {
+        if (zm_vlen < 1 || zm_vlen > 15) { return ZE_PROG; }
+        let i = 0;
+        while (i < zm_vlen) {
+            let c = zm_val[i] & 255;
+            if (c < 33 || c > 126 || c == 47) { return ZE_PROG; }
+            i = i + 1;
+        }
+        fs_zero(zm_prog, 16);
+        fs_copy(zm_prog, zm_val, zm_vlen);
+        return 0;
+    }
+    if (bit == 4) {
+        let v = zm_num(4096);
+        if (v < 0) { return 0 - v; }
+        zm_mem = v;
+        return 0;
+    }
+    if (bit == 8) {
+        let v = zm_num(20);
+        if (v < 0) { return 0 - v; }
+        zm_cpu = v;
+        return 0;
+    }
+    if (bit == 16) {
+        let v = zm_num(100000);
+        if (v < 0) { return 0 - v; }
+        zm_cputot = v;
+        return 0;
+    }
+    if (bit == 32) { return zm_syscalls(); }
+    if (bit == 64) { return ZE_IP; }
+    // base: una ruta de 1 a 63 bytes; que sea un directorio lo ve zm_mkroot.
+    if (zm_vlen < 1 || zm_vlen > 63) { return ZE_BASE; }
+    fs_zero(zm_base, 64);
+    fs_copy(zm_base, zm_val, zm_vlen);
+    return 0;
+}
+
+// Una línea de zm_buf, de s a e (sin el '\n'). 0 o un código.
+fn zm_line(s: i64, e: i64) -> i64 {
+    if (e <= s) { return 0; }
+    if ((zm_buf[s] & 255) == 35) { return 0; }
+    if (e - s > 80) { return ZE_TOOBIG; }
+    let k = s;
+    while (k < e && (zm_buf[k] & 255) != 61) { k = k + 1; }
+    if (k >= e) { return ZE_SYNTAX; }
+    let kl = k - s;
+    if (kl < 1 || kl > 15) { return ZE_KEY; }
+    fs_zero(zm_key, 16);
+    fs_copy(zm_key, (zm_buf as i64 + s) as *u8, kl);
+    zm_vlen = e - k - 1;
+    fs_zero(zm_val, 96);
+    fs_copy(zm_val, (zm_buf as i64 + k + 1) as *u8, zm_vlen);
+    let bit = zm_key_bit();
+    if (bit == 0) { return ZE_KEY; }
+    if ((zm_have & bit) != 0) { return ZE_DUPKEY; }
+    zm_have = zm_have | bit;
+    return zm_value(bit);
+}
+
+// Lee y valida el manifiesto `path`. 0 o un código; los campos quedan en zm_*.
+fn zm_parse(path: *u8) -> i64 {
+    zm_have = 0;
+    zm_mem = 16;
+    zm_cpu = 0;
+    zm_cputot = 0;
+    zm_mask = zone_user_mask();
+    fs_zero(zm_name, 16);
+    fs_zero(zm_prog, 16);
+    fs_zero(zm_base, 64);
+    let n = fs_read(path, zm_buf, 257);
+    if (n == 0 - 7) { return ZE_NOMANIF; }
+    if (n < 0) { return ZE_MANIO; }
+    if (n > 256) { return ZE_TOOBIG; }
+    let s = 0;
+    let i = 0;
+    while (i < n) {
+        if ((zm_buf[i] & 255) == 10) {
+            let r = zm_line(s, i);
+            if (r != 0) { return r; }
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    if (s < n) {
+        let r2 = zm_line(s, n);
+        if (r2 != 0) { return r2; }
+    }
+    if ((zm_have & 1) == 0) { return ZE_NONAME; }
+    if ((zm_have & 2) == 0) { return ZE_NOPROG; }
+    return 0;
+}
+
+// Raíz de la zona nueva. Sin base: /zonas/<nombre>, como `zone create`
+// (sirve un directorio que ya existe). Con base: /zonas/<nombre> no puede
+// existir y nace como clon copy-on-write del directorio base (fs_clone_dir).
+fn zm_mkroot(slot: i64) -> i64 {
+    if ((zm_have & 128) == 0) {
+        if (zone_mkroot(slot) != 0) { return ZE_ROOTFS; }
+        return 0;
+    }
+    if ((zm_base[0] & 255) == 47 && (zm_base[1] & 255) == 0) { return ZE_BASE; }
+    if (fs_isdir(zm_base) == 0) { return ZE_BASE; }
+    if (fs_ensure_dir("/zonas") != 0) { return ZE_ROOTFS; }
+    zone_root_path(slot);
+    if (fs_isdir(zone_path) != 0) { return ZE_ROOTEX; }
+    let r = fs_clone_dir(zm_base, zone_path);
+    if (r == 11) { return ZE_ROOTEX; }
+    if (r != 0) { return ZE_ROOTFS; }
+    return 0;
+}
+
+// zone create <manifiesto>
+fn zm_create(pos: i64) -> i64 {
+    let p = fs_scanp(pos, fs_path);
+    if (p < 0 || fs_path[0] == 0) { return zm_fail(ZE_NOMANIF); }
+    let r = zm_parse(fs_path);
+    if (r != 0) { return zm_fail(r); }
+    if (zone_by_name(zm_name) >= 0) { return zm_fail(ZE_DUPNAME); }
+    let slot = 0 - 1;
+    let z = 1;
+    while (z < 8) {
+        if (slot < 0 && zone_live[z] == 0) { slot = z; }
+        z = z + 1;
+    }
+    if (slot < 0) { return zm_fail(ZE_NOSLOT); }
+    zone_set_name(slot, zm_name);
+    r = zm_mkroot(slot);
+    if (r != 0) {
+        zone_set_name(slot, "");
+        return zm_fail(r);
+    }
+    zone_live[slot] = 1;
+    zone_cap[slot] = zm_mem;
+    zone_pages[slot] = 0;
+    zone_hi[slot] = 0;
+    zone_mask[slot] = zm_mask;
+    zone_nproc[slot] = 0;
+    zone_maxproc[slot] = 2;
+    zone_niega[slot] = 0;
+    zone_fuga[slot] = 0;
+    zcpu_reset(slot);
+    zcpu_q[slot] = zm_cpu;
+    zone_mcpu[slot] = zm_cpu;
+    zone_cputot[slot] = zm_cputot;
+    zone_kpend[slot] = 0;
+    let i = 0;
+    while (i < 16) {
+        zone_prog[slot].b[i] = zm_prog[i];
+        i = i + 1;
+    }
+    zone_st[slot] = ZS_DEFINED;
+    puts("zone created ");
+    put_int(slot);
+    putc(' ');
+    zone_puts_name(slot);
+    puts(" defined\n");
+    return 0;
+}
+
+// ---- arranque y alto ----
+
+// 0 si la zona z se puede arrancar, o un código.
+fn zm_boot_check(z: i64) -> i64 {
+    if (z <= 0 || z >= 8) { return ZE_NOMAN; }
+    if (zone_st[z] == 0) { return ZE_NOMAN; }
+    if (zone_st[z] == ZS_RUNNING) { return ZE_ACTIVE; }
+    return 0;
+}
+
+// Lee el programa del manifiesto de z (raíz global, como `zone exec`) y lo
+// deja en la ranura 0 de exec (exec_take). 0 o un código. No imprime.
+fn zm_load_prog(z: i64) -> i64 {
+    let i = 0;
+    while (i < 16) {
+        fs_name[i] = zone_prog[z].b[i];
+        i = i + 1;
+    }
+    let n = fs_read(fs_name, exec_buf, 65568);
+    if (n == 0 - 7) { return ZE_PROGNOENT; }
+    if (n < 0) { return ZE_PROGIO; }
+    if (exec_hdr(n) != 0) { return ZE_PROGFMT; }
+    exec_take();
+    return 0;
+}
+
+fn zm_build_err() -> i64 {
+    if (zone_errno == 4) { return ZE_NOPROC; }
+    return ZE_NOMEM;
+}
+
+// La zona z pasa a running: contadores de CPU en cero (el tope total cuenta
+// desde este arranque) y la cuota por ventana del manifiesto.
+fn zm_start(z: i64) -> i64 {
+    zcpu_reset(z);
+    zcpu_q[z] = zone_mcpu[z];
+    zone_kpend[z] = 0;
+    zone_st[z] = ZS_RUNNING;
+    puts("zone boot ");
+    zone_puts_name(z);
+    puts(" running\n");
+    return 0;
+}
+
+// zone boot <nombre>: arranca el programa del manifiesto en la zona. El shell
+// espera a que salgan los procesos de la corrida.
+fn zm_boot_cmd(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_name);
+    if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
+    let z = zone_by_name(fs_name);
+    if (z < 0) { return zm_fail(ZE_NOZONE); }
+    let c = zm_boot_check(z);
+    if (c != 0) { return zm_fail(c); }
+    if (proc_state[0] != 0 || proc_state[1] != 0) { return zm_fail(ZE_NOPROC); }
+    c = zm_load_prog(z);
+    if (c != 0) { return zm_fail(c); }
+    // shared_init toma 2 páginas la primera vez: antes de medir `before`.
+    let iflags0: u64 = irq_save();
+    let si = shared_init();
+    irq_restore(iflags0);
+    if (si == 0) { return zm_fail(ZE_NOMEM); }
+    let before = pmm_free;
+    zone_errno = 0;
+    let iflags: u64 = irq_save();
+    build_zone = z;
+    if (exec_build(0, 0) == 0) {
+        write_cr3(0x1000);
+        release_proc(0);
+        irq_restore(iflags);
+        build_zone = 0;
+        return zm_fail(zm_build_err());
+    }
+    build_zone = 0;
+    zm_start(z);
+    zcpu_window_start();
+    sched_go();
+    irq_restore(iflags);
+    puts("zone boot end ");
+    zone_puts_name(z);
+    puts(" estado=");
+    puts(zm_state_name(z));
+    puts(" pag=");
+    put_int(zone_pages[z]);
+    putc('\n');
+    if (pmm_free != before || zone_pages[z] != 0) { puts("zone leak\n"); }
+    return 0;
+}
+
+// Detiene la zona z: queda halted y se retiran sus procesos (páginas, tablas
+// y cupo vuelven, como proc_kill). 0 o un código. Quien llama es el shell
+// (sin procesos) o un proceso de la zona global: nunca uno de z.
+fn zm_halt(z: i64) -> i64 {
+    if (z <= 0 || z >= 8) { return ZE_NOMAN; }
+    if (zone_st[z] == 0) { return ZE_NOMAN; }
+    if (zone_st[z] != ZS_RUNNING) { return ZE_NOTRUN; }
+    zone_st[z] = ZS_HALTED;
+    let i = 0;
+    while (i < 2) {
+        if (proc_state[i] != 0 && proc_zone[i] == z) { release_proc(i); }
+        i = i + 1;
+    }
+    zone_kpend[z] = 0;
+    puts("zone halted ");
+    zone_puts_name(z);
+    puts(" pag=");
+    put_int(zone_pages[z]);
+    putc('\n');
+    return 0;
+}
+
+// zone halt <nombre>
+fn zm_halt_cmd(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_name);
+    if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
+    let z = zone_by_name(fs_name);
+    if (z < 0) { return zm_fail(ZE_NOZONE); }
+    let r = zm_halt(z);
+    if (r != 0) { return zm_fail(r); }
+    return 0;
+}
+
+fn zm_puts_prog(z: i64) -> i64 {
+    let i = 0;
+    while (i < 16) {
+        let c = zone_prog[z].b[i] & 255;
+        if (c == 0) { return 0; }
+        putc(c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// zone list: una línea por zona viva.
+//   zone list <id> <nombre> estado=<e> mem=<usadas>/<tope> max=<marca>
+//     cpu=<cuota>/20 ticks=<cobrados>/<tope total o -> prog=<programa o ->
+fn zm_list() -> i64 {
+    let z = 0;
+    while (z < 8) {
+        if (zone_live[z] != 0) {
+            puts("zone list ");
+            put_int(z);
+            putc(' ');
+            zone_puts_name(z);
+            puts(" estado=");
+            puts(zm_state_name(z));
+            puts(" mem=");
+            put_int(zone_pages[z]);
+            putc('/');
+            put_int(zone_cap[z]);
+            puts(" max=");
+            put_int(zone_hi[z]);
+            puts(" cpu=");
+            put_int(zcpu_q[z]);
+            puts("/20 ticks=");
+            put_int(zcpu_tot[z]);
+            putc('/');
+            if (zone_cputot[z] > 0) { put_int(zone_cputot[z]); } else { putc('-'); }
+            puts(" prog=");
+            if (zone_st[z] != 0) { zm_puts_prog(z); } else { putc('-'); }
+            putc('\n');
+        }
+        z = z + 1;
+    }
+    return 0;
+}
+
+// ---- syscall 32 zone_ctl(op) ----
+// Solo la zona global (ninguna máscara de zona la lleva: zm_sys_allowed). El
+// nombre de la zona va en la página de E/S + 0x800, como en la 27.
+//   op 1 boot: arranca el programa del manifiesto en la ranura de proceso
+//        libre. 0, o -30, -50, -44 (ya running), -54 (sin ranura de proceso),
+//        -51/-52/-53 (programa) o -55 (no cabe en el tope de la zona).
+//   op 2 halt: 0, o -30, -50, -45 (no está running).
+//   op 3 estado: zone_st (0 sin manifiesto, 1 defined, 2 running, 3 exited,
+//        4 halted, 5 cpu-stopped), o -30.
+//   otra op: -22. Nombre sin NUL: -12. Fuera de la global: -2.
+fn zm_sys_boot(z: i64) -> i64 {
+    let c = zm_boot_check(z);
+    if (c != 0) { return 0 - c; }
+    let s = 0 - 1;
+    let i = 0;
+    while (i < 2) {
+        if (s < 0 && proc_state[i] == 0) { s = i; }
+        i = i + 1;
+    }
+    if (s < 0) { return 0 - ZE_NOPROC; }
+    c = zm_load_prog(z);
+    if (c != 0) { return 0 - c; }
+    zone_errno = 0;
+    build_zone = z;
+    let ok = exec_build(s, 0);
+    build_zone = 0;
+    if (ok == 0) {
+        release_proc(s);
+        write_cr3(proc_pml4[cur_i]);
+        return 0 - zm_build_err();
+    }
+    // exec_build deja CR3 en 0x1000: vuelve el del proceso que llamó.
+    write_cr3(proc_pml4[cur_i]);
+    zm_start(z);
+    return 0;
+}
+
+fn zm_sys_ctl(op: i64) -> i64 {
+    if (sched_on == 0) { return 0 - 2; }
+    if (proc_zone[cur_i] != 0) { return 0 - 2; }
+    if (op < 1 || op > 3) { return 0 - 22; }
+    if (zone_read_name() != 0) { return 0 - 12; }
+    let z = zone_by_name(zone_raw);
+    if (z < 0) { return 0 - ZE_NOZONE; }
+    if (op == 3) { return zone_st[z]; }
+    if (op == 2) {
+        let r = zm_halt(z);
+        if (r != 0) { return 0 - r; }
+        return 0;
+    }
+    return zm_sys_boot(z);
+}
+
+// ---- tope total de CPU ----
+// La zona puede gastar `cputot` ticks desde que arrancó. En el tick que llega
+// a ese número pasa a cpu-stopped y sus procesos se retiran: los que no
+// corren, en ese mismo tick; el que corre, en el primer tick en que esté en
+// anillo 3 (dentro de una syscall sigue hasta salir de ella, y esos ticks
+// también se cobran). Se reanuda con `zone boot`, que pone el contador en 0.
+
+// zcpu_tick, después de cobrarle un tick a la zona z.
+fn zm_cpu_charge(z: i64) -> i64 {
+    if (z < 1 || z >= 8) { return 0; }
+    if (zone_cputot[z] <= 0 || zone_st[z] != ZS_RUNNING) { return 0; }
+    if (zcpu_tot[z] < zone_cputot[z]) { return 0; }
+    zone_st[z] = ZS_CPUSTOP;
+    zone_kpend[z] = 1;
+    zm_pend = 1;
+    return 1;
+}
+
+fn zm_stop_msg(z: i64, pi: i64) -> i64 {
+    uline_flush(pi);
+    putc('\n');
+    puts("zone cpu-stopped ");
+    zone_puts_name(z);
+    puts(" pid=");
+    put_int(proc_pid[pi]);
+    puts(" ticks=");
+    put_int(zcpu_tot[z]);
+    putc('/');
+    put_int(zone_cputot[z]);
+    putc('\n');
+    return 0;
+}
+
+// En cada tick del PIT con el planificador prendido (timer_should_switch).
+// Si retira al proceso que corre no vuelve (exit_current).
+fn zm_cpu_reap() -> i64 {
+    if (zm_pend == 0) { return 0; }
+    let i = 0;
+    while (i < 2) {
+        if (i != cur_i) {
+            let zi = proc_zone[i];
+            let st = proc_state[i];
+            if (st != 0 && st != 3 && st != 5 && zi > 0 && zi < 8 && zone_kpend[zi] != 0) {
+                zm_stop_msg(zi, i);
+                release_proc(i);
+            }
+        }
+        i = i + 1;
+    }
+    let z = proc_zone[cur_i];
+    if (z > 0 && z < 8 && zone_kpend[z] != 0) {
+        if (idle_on != 0) {
+            // La zona esperaba en la tarea ociosa con la cuota de la ventana
+            // agotada: su marco está guardado, se la retira igual.
+            idle_on = 0;
+            zm_stop_msg(z, cur_i);
+            exit_current(EXIT_CPUSTOP);
+        }
+        if (proc_state[cur_i] == 2 && (saved_cs & 3) == 3) {
+            zm_stop_msg(z, cur_i);
+            exit_current(EXIT_CPUSTOP);
+        }
+        return 0;
+    }
+    let p = 0;
+    let k = 1;
+    while (k < 8) {
+        if (zone_kpend[k] != 0) { p = 1; }
+        k = k + 1;
+    }
+    zm_pend = p;
+    return 0;
+}
+
+// `zone ctl`: escribe en el disco el programa de prueba zctl (src/user/zctl.lap).
+fn zm_plant_ctl() -> i64 {
+    let n = zctl_fill(exec_buf);
+    if (n < 32 || n > 65568) { return exec_fail(9); }
+    let r = fs_write("zctl", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    puts("zone ctl plant ok\n");
+    return 0;
+}

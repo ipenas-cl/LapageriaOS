@@ -263,6 +263,8 @@ fn zcpu_tick() -> i64 {
         if (z >= 0 && z < 8) {
             zcpu_use[z] = zcpu_use[z] + 1;
             zcpu_tot[z] = zcpu_tot[z] + 1;
+            // ZONAS-01: tope total de CPU de una zona con manifiesto (zman.lap).
+            zm_cpu_charge(z);
             if (other_runnable(cur_i) >= 0) {
                 zcpu_cont[z] = zcpu_cont[z] + 1;
             } else {
@@ -359,6 +361,9 @@ fn timer_idle_switch() -> i64 {
 
 fn timer_should_switch() -> i64 {
     if (sched_on == 0) { return 0; }
+    // ZONAS-01: retira los procesos de una zona que pasó su tope total de
+    // CPU (zman.lap). Si retira al que corre, no vuelve.
+    zm_cpu_reap();
     if (idle_on != 0) { return timer_idle_switch(); }
     if ((saved_cs & 3) != 3) { return 0; }
     // Cuota agotada: otro proceso con cuota o tarea ociosa, aunque nadie

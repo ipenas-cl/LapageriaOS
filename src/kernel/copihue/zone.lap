@@ -11,6 +11,54 @@
 // zona (el mismo valor que FORK_E_QUOTA: es el mismo hecho).
 const ZONE_E_ESCAPE = -13;
 const ZONE_E_QUOTA = -42;
+
+// ZONAS-01 (zman.lap, docs/zonas.md «Zonas con manifiesto»). Estado de una
+// zona con manifiesto. 0 = sin manifiesto: la global, las de
+// `zone create <nombre> <páginas>` y las ranuras libres.
+const ZS_DEFINED = 1;
+const ZS_RUNNING = 2;
+const ZS_EXITED = 3;
+const ZS_HALTED = 4;
+const ZS_CPUSTOP = 5;
+
+// Códigos de los comandos de zonas con manifiesto: `zone fail <n> <nombre>`
+// (zm_fail). La syscall 32 devuelve los mismos con signo menos. Ninguno se
+// repite con otro significado; los viejos (`zone fail 4`, 6, 11, 16) siguen
+// siendo de `zone create <nombre> <páginas>`, `zone exec` y compañía.
+const ZE_NOZONE = 30;
+const ZE_NOMANIF = 31;
+const ZE_MANIO = 32;
+const ZE_TOOBIG = 33;
+const ZE_SYNTAX = 34;
+const ZE_KEY = 35;
+const ZE_DUPKEY = 36;
+const ZE_NUM = 37;
+const ZE_NONAME = 38;
+const ZE_NOPROG = 39;
+const ZE_NAME = 40;
+const ZE_DUPNAME = 41;
+const ZE_ZERO = 42;
+const ZE_HUGE = 43;
+const ZE_ACTIVE = 44;
+const ZE_NOTRUN = 45;
+const ZE_NOSLOT = 46;
+const ZE_PROG = 47;
+const ZE_IP = 48;
+const ZE_BADSYS = 49;
+const ZE_NOMAN = 50;
+const ZE_PROGNOENT = 51;
+const ZE_PROGIO = 52;
+const ZE_PROGFMT = 53;
+const ZE_NOPROC = 54;
+const ZE_NOMEM = 55;
+const ZE_BASE = 56;
+const ZE_ROOTEX = 57;
+const ZE_ROOTFS = 58;
+const ZE_HASMAN = 59;
+
+// Código de salida de un proceso retirado por el tope total de CPU de su
+// zona (EXIT_KILLED + vector va de 256 a 287).
+const EXIT_CPUSTOP = 300;
 //
 // El nombre es de 16 bytes por zona. ZoneStr lo mide; zone_layout lo
 // chequea. El programa deja el nombre en la página de E/S + 0x800 y los
@@ -36,6 +84,13 @@ let zone_path: [u8; 64];
 let zone_io: [u8; 64];
 let zone_errno: i64 = 0;
 let build_zone: i64 = 0;
+// ZONAS-01: estado (ZS_*), programa, cuota de CPU por ventana y tope total
+// del manifiesto, y el retiro pendiente por tope total (zman.lap).
+let zone_st: [i64; 8];
+let zone_prog: [ZoneStr; 8];
+let zone_mcpu: [i64; 8];
+let zone_cputot: [i64; 8];
+let zone_kpend: [i64; 8];
 
 fn zone_fail(n: i64) -> i64 {
     puts("zone fail ");
@@ -165,6 +220,8 @@ fn zone_acquire(z: i64) -> i64 {
 fn zone_release(z: i64) -> i64 {
     if (z < 0 || z >= 8) { return 0; }
     if (zone_nproc[z] > 0) { zone_nproc[z] = zone_nproc[z] - 1; }
+    // ZONAS-01: el último proceso de una zona `running` se fue solo.
+    if (zone_nproc[z] == 0) { zm_last_gone(z); }
     return zone_nproc[z];
 }
 
@@ -462,6 +519,7 @@ fn zone_destroy_z(z: i64) -> i64 {
     zone_niega[z] = 0;
     zcpu_reset(z);
     zone_fuga[z] = 0;
+    zm_clear(z);
     i = 0;
     while (i < 16) {
         zone_name[z].b[i] = 0;
@@ -566,7 +624,14 @@ fn zone_mkroot(z: i64) -> i64 {
 }
 
 // zone create <nombre> <páginas>: la zona queda con raíz /zonas/<nombre>.
+// ZONAS-01: con un solo argumento, el argumento es la ruta de un manifiesto
+// (zman.lap, zm_create).
 fn zone_create(pos: i64) -> i64 {
+    let q = pos;
+    while (q < line_len && line[q] == ' ') { q = q + 1; }
+    while (q < line_len && line[q] != ' ') { q = q + 1; }
+    while (q < line_len && line[q] == ' ') { q = q + 1; }
+    if (q >= line_len) { return zm_create(pos); }
     let p = fs_scan(pos, fs_name);
     if (p < 0) { return zone_fail(11); }
     if (zone_ident_ok(fs_name) == 0) { return zone_fail(11); }
@@ -682,6 +747,7 @@ fn zone_exec_cmd(pos: i64) -> i64 {
     if (p < 0) { return zone_fail(11); }
     let z = zone_by_name(fs_name);
     if (z < 0) { return zone_fail(11); }
+    if (zone_st[z] != 0) { return zm_fail(ZE_HASMAN); }
     fs_copy(fs_name, fs_name2, 16);
     return zone_run(z);
 }
@@ -694,6 +760,7 @@ fn zone_net(pos: i64) -> i64 {
     if (p < 0) { return zone_fail(11); }
     let z = zone_by_name(fs_name);
     if (z <= 0) { return zone_fail(11); }
+    if (zone_st[z] != 0) { return zm_fail(ZE_HASMAN); }
     let nr = 12;
     while (nr <= 22) {
         zone_mask[z] = zone_mask[z] | (1 << nr);
@@ -780,6 +847,7 @@ fn zone_sched(pos: i64) -> i64 {
     if (p < 0) { return zone_fail(11); }
     let z = zone_by_name(fs_name);
     if (z <= 0) { return zone_fail(11); }
+    if (zone_st[z] != 0) { return zm_fail(ZE_HASMAN); }
     zone_mask[z] = zone_mask[z] | (1 << 4) | (1 << 25) | (1 << 26) | (1 << 28);
     puts("zone sched ok\n");
     return 0;
@@ -794,6 +862,7 @@ fn zone_fork(pos: i64) -> i64 {
     if (p < 0) { return zone_fail(11); }
     let z = zone_by_name(fs_name);
     if (z <= 0) { return zone_fail(11); }
+    if (zone_st[z] != 0) { return zm_fail(ZE_HASMAN); }
     zone_mask[z] = zone_mask[z] | (1 << 3) | (1 << 29) | (1 << 30) | (1 << 31);
     puts("zone fork ok\n");
     return 0;
@@ -806,6 +875,7 @@ fn zone_trace(pos: i64) -> i64 {
     if (p < 0) { return zone_fail(11); }
     let z = zone_by_name(fs_name);
     if (z <= 0) { return zone_fail(11); }
+    if (zone_st[z] != 0) { return zm_fail(ZE_HASMAN); }
     zone_mask[z] = zone_mask[z] | (1 << 23) | (1 << 24);
     puts("zone trace ok\n");
     return 0;
@@ -845,6 +915,7 @@ fn zone_pair_run(pos: i64) -> i64 {
     if (p < 0) { return zone_fail(11); }
     let zb = zone_by_name(fs_name);
     if (zb < 0) { return zone_fail(11); }
+    if (zone_st[za] != 0 || zone_st[zb] != 0) { return zm_fail(ZE_HASMAN); }
     p = fs_scan(p, fs_name);
     if (p < 0) { return zone_fail(11); }
     let entry = exec_prepare();
@@ -998,5 +1069,10 @@ fn cmd_zone() -> i64 {
     if (fs_is("trace")) { return zone_trace(pos); }
     if (fs_is("fork")) { return zone_fork(pos); }
     if (fs_is("pair")) { return zone_pair_run(pos); }
+    // ZONAS-01 (zman.lap): zonas con manifiesto.
+    if (fs_is("boot")) { return zm_boot_cmd(pos); }
+    if (fs_is("halt")) { return zm_halt_cmd(pos); }
+    if (fs_is("list")) { return zm_list(); }
+    if (fs_is("ctl")) { return zm_plant_ctl(); }
     return zone_fail(11);
 }

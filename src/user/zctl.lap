@@ -1,0 +1,123 @@
+// zctl: la syscall 32 zone_ctl desde la zona global (ZONAS-01). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o zctl.axe zctl.lap
+//
+// `zone ctl` lo escribe en el disco y se corre con `exec zctl` (zona global).
+// zone_ctl(op): el nombre de la zona va en la página de E/S + 0x800 (0x410800
+// en un AXE2); op 1 boot, 2 halt, 3 estado. Usa las zonas que arma
+// tests/qemu_zones_test.sh: `hz` (con manifiesto, programa parcpu que gasta
+// 90 ticks) y `lz` (sin manifiesto). Cada resultado sale en una línea
+// `zctl <etiqueta>=<n>`; la prueba exige el valor:
+//
+//   st0=1      hz defined
+//   boot=0     arranca hz en la ranura de proceso libre
+//   st1=2      running
+//   boot2=-44  arrancar una zona ya activa
+//   halt=0     detiene hz (sus procesos se retiran)
+//   st2=4      halted
+//   halt2=-45  detener una zona que no está corriendo
+//   nohalt=-30, noboot=-30  la zona `nada` no existe
+//   glob=-50   la global no tiene manifiesto
+//   legacy=-50 `lz` tampoco
+//   op=-22     operación desconocida
+//   reboot=0   halted se puede volver a arrancar; hz sigue al salir zctl
+//
+// Sin cadenas: las etiquetas van en un entero (la primera letra en el byte bajo).
+// El AXE2 necesita una página de datos (mkaxe.sh -a: la imagen pasa del
+// texto): `nlin` cuenta las líneas de antes y sale en la última, `zctl lineas=13`.
+
+let nlin: i64 = 0;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn line(tag: i64, n: i64) {
+    emit('z');
+    emit('c');
+    emit('t');
+    emit('l');
+    emit(' ');
+    let t: i64 = tag;
+    while (t != 0) {
+        emit(t & 255);
+        t = t >> 8;
+    }
+    emit('=');
+    put_num(n);
+    emit(10);
+    nlin = nlin + 1;
+}
+
+// Nombre de zona en 0x410800: los 8 bytes de v y ocho ceros.
+fn ctl(op: i64, v: i64) -> i64 {
+    let i: i64 = 0;
+    while (i < 16) {
+        let b: i64 = 0;
+        if (i < 8) { b = (v >> (i * 8)) & 255; }
+        *((0x410800 + i) as *u8) = b as u8;
+        i = i + 1;
+    }
+    return syscall(32, op);
+}
+
+fn zctl_main() {
+    // "hz", "nada", "global", "lz"
+    let hz: i64 = 0x7a68;
+    let nada: i64 = 0x6164616e;
+    // "st0", "boot", "st1", "boot2"
+    line(0x307473, ctl(3, hz));
+    line(0x746f6f62, ctl(1, hz));
+    line(0x317473, ctl(3, hz));
+    line(0x32746f6f62, ctl(1, hz));
+    // hz corre un poco.
+    syscall(4);
+    syscall(4);
+    syscall(4);
+    // "halt", "st2", "halt2"
+    line(0x746c6168, ctl(2, hz));
+    line(0x327473, ctl(3, hz));
+    line(0x32746c6168, ctl(2, hz));
+    // "nohalt", "noboot", "glob", "legacy", "op"
+    line(0x746c61686f6e, ctl(2, nada));
+    line(0x746f6f626f6e, ctl(1, nada));
+    line(0x626f6c67, ctl(2, 0x6c61626f6c67));
+    line(0x79636167656c, ctl(1, 0x7a6c));
+    line(0x706f, syscall(32, 9));
+    // "reboot", "lineas"
+    line(0x746f6f626572, ctl(1, hz));
+    line(0x7361656e696c, nlin);
+}
+
+naked fn _start() {
+    zctl_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
