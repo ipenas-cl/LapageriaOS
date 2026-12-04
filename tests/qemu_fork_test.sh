@@ -6,11 +6,16 @@
 #
 #   exec fork    fork (29): el hijo ve val = 33 heredado, lo cambia a 22; el
 #                padre ve el pid del hijo, un segundo fork da FORK_E_NOSLOT
-#                (-41), wait (31) bloqueante le da el pid y el código 7, y su
+#                (-41), wait (31) bloqueante le da el pid en rax y el código 7
+#                en rdx (`let (w, code) = syscall2(31, c, 0)`, PIN24), y su
 #                val sigue en 33: la misma va (0x401000) es memoria distinta.
-#   exec fwait   los bordes de wait: sin hijos (-60), pid que no existe (-62),
-#                pid que no es hijo (-63), pid inválido (-65), hijo vivo sin
-#                bloquear (-61), puntero al kernel (-64); luego el hijo con 7.
+#   exec fwait   los bordes de wait, cada uno con su rdx: sin hijos (-60),
+#                pid que no existe (-62), pid que no es hijo (-63), pid
+#                inválido (-65), hijo vivo sin bloquear (-61), todos con
+#                rdx=-1 (WAIT_NOCODE); luego el hijo con 7 en rdx. getpid por
+#                syscall2 da rdx=0 (una syscall de un valor).
+#   zone exec zf fwait  en una zona sin 3, 29 ni 31: cada wait da -1 (la
+#                negación) con rdx=-1, getpid -1 con rdx=0.
 #   exec fexec   exec (30): nada (-50), malo (-51), gordo (-52), puntero al
 #                kernel (-55), y la imagen vieja sigue; luego exec de fhijo:
 #                mismo pid, pila en cero, la imagen vieja liberada y nada de
@@ -137,33 +142,35 @@ need "fork parent pid=1" "el padre no es el pid 1"
 need "getpid $child" "getpid del hijo"
 need "getpid 1" "getpid del padre"
 need "fork again err=-41" "un segundo fork con la ranura ocupada no dio FORK_E_NOSLOT"
-need "fork wait=$child code=7" "wait no devolvió el pid y el código 7"
+need "fork wait=$child rdx=7" "wait no devolvió el pid en rax y el código 7 en rdx"
 need "fork parent val=33" "la página del padre cambió con la escritura del hijo"
 printf '%s\n' "$out" | grep -Eqx "exit pid=$child freed=[0-9]+" || fail "el hijo no salió: $out"
 printf '%s\n' "$out" | grep -Eqx "exit pid=1 freed=[0-9]+" || fail "el padre no salió: $out"
 need "exec ok" "exec fork no terminó"
 free1=$(pmm_free)
 [ "$free1" = "$free0" ] || fail "fork: el pool quedó en $free1, antes $free0 (fuga de páginas o tablas)"
-echo "ok   fork: hijo pid=$child ve 0 y val=33, escribe 22; el padre ve su pid, val sigue en 33 (0x401000 distinta), fork otra vez -41, wait=$child code=7, pool igual ($free0)"
+echo "ok   fork: hijo pid=$child ve 0 y val=33, escribe 22; el padre ve su pid, val sigue en 33 (0x401000 distinta), fork otra vez -41, wait=$child y rdx=7 (syscall2), pool igual ($free0)"
 
 # 2. Los bordes de wait.
 typewait "exec fwait" 600
 out=$(since "exec fwait")
 printf '%s\n' "$out" | grep -q "user killed" && fail "exec fwait: lo mataron: $out"
-need "fwait nochild=-60" "wait sin hijos"
-need "fwait noent=-62" "wait de un pid que no existe"
-need "fwait notchild=-63" "wait de un pid que no es hijo"
-need "fwait arg=-65" "wait de pid -5"
-need "fwait alive=-61" "wait sin bloquear con el hijo vivo"
-need "fwait fault=-64" "wait con puntero al kernel"
+# rdx en cada error es WAIT_NOCODE (-1), nunca un código válido (>= 0) ni el
+# 7 de un wait anterior; una syscall de un valor deja 0 en rdx.
+need "fwait getpid=1 rdx=0" "getpid por syscall2: rdx no es 0"
+need "fwait nochild=-60 rdx=-1" "wait sin hijos"
+need "fwait noent=-62 rdx=-1" "wait de un pid que no existe"
+need "fwait notchild=-63 rdx=-1" "wait de un pid que no es hijo"
+need "fwait arg=-65 rdx=-1" "wait de pid -5"
+need "fwait alive=-61 rdx=-1" "wait sin bloquear con el hijo vivo"
 wchild=$(printf '%s\n' "$out" | sed -n 's/^fwait child=\([0-9][0-9]*\)$/\1/p')
 [ -n "$wchild" ] || fail "fwait no imprimió el hijo: $out"
-need "fwait got=$wchild code=7" "wait(-1) bloqueante"
-need "fwait after=-60" "wait después de recoger"
+need "fwait got=$wchild rdx=7" "wait(-1) bloqueante: pid en rax y código 7 en rdx"
+need "fwait after=-60 rdx=-1" "wait después de recoger: rdx tiene que ser -1, no el 7 de antes"
 need "exec ok" "exec fwait no terminó"
 free2=$(pmm_free)
 [ "$free2" = "$free0" ] || fail "fwait: el pool quedó en $free2, antes $free0"
-echo "ok   wait: sin hijos -60, inexistente -62, no hijo -63, pid malo -65, vivo -61, puntero al kernel -64; wait(-1) da $wchild y 7; después -60"
+echo "ok   wait: sin hijos -60, inexistente -62, no hijo -63, pid malo -65, vivo -61, todos con rdx=-1; wait(-1) da $wchild y rdx=7; después -60 con rdx=-1; getpid rdx=0"
 
 # 3. exec desde anillo 3.
 typewait "exec fexec" 600
@@ -215,6 +222,19 @@ need "fork fail err=-1" "fork en una zona sin la syscall 29"
 need "fork parent alive" "el proceso de la zona no siguió"
 echo "ok   zona sin la syscall 29: fork da -1 (negación de la zona), distinto de -40..-44"
 
+# 5b. La misma zona niega la 31: wait da -1 con rdx=-1 (sin código), y una
+# syscall de un valor negada (getpid, 3) da -1 con rdx=0.
+typewait "zone exec zf fwait" 600
+out=$(since "zone exec zf fwait")
+printf '%s\n' "$out" | grep -q "user killed" && fail "zone exec zf fwait: lo mataron: $out"
+need "fwait getpid=-1 rdx=0" "getpid negado por la zona"
+need "fwait nochild=-1 rdx=-1" "wait negado por la zona (wait(-1))"
+need "fwait noent=-1 rdx=-1" "wait negado por la zona (pid 99)"
+need "fwait notchild=-1 rdx=-1" "wait negado por la zona (pid 1)"
+need "fwait arg=-1 rdx=-1" "wait negado por la zona (pid -5)"
+need "fwait forkfail=-1" "fork negado por la zona en fwait"
+echo "ok   zona sin la syscall 31: wait da -1 con rdx=-1 (sin código), distinto de -60..-65; getpid negado -1 con rdx=0"
+
 # 6. Con `zone fork` la zona puede hacer fork. Con cupo de sobra el hijo corre
 # en la zona; con 9 páginas el padre (8) cabe y el hijo no: FORK_E_QUOTA.
 typewait "zone create zz 40" 200
@@ -224,7 +244,7 @@ typewait "zone exec zz fork" 600
 out=$(since "zone exec zz fork")
 zchild=$(printf '%s\n' "$out" | sed -n 's/^fork parent child=\([0-9][0-9]*\)$/\1/p')
 [ -n "$zchild" ] || fail "fork en la zona zz: $out"
-need "fork wait=$zchild code=7" "wait en la zona zz"
+need "fork wait=$zchild rdx=7" "wait en la zona zz"
 need "fork parent val=33" "la copia en la zona zz"
 need "zone exec ok" "zone exec zz fork no terminó sin fugas"
 typewait "zone create zq 9" 200

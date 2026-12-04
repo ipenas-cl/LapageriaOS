@@ -43,24 +43,33 @@ fn uline_putc(ch: i64) -> i64 {
     return 0;
 }
 
-syscall fn sys_user(nr: i64, ch: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+// Dos valores (PIN24, Copihue v0.45.24): el resultado en rax y un segundo
+// valor en rdx (`let (a, b) = syscall2(nr, ...)` en anillo 3). Solo wait (31)
+// tiene segundo valor: el código de salida, o WAIT_NOCODE en todo error
+// (fork.lap). Las demás dan en rax lo mismo que antes y 0 en rdx, que antes
+// traía lo que dejara el cuerpo de la syscall. El marco de vuelta (rcx, r11,
+// la pila de usuario, sysret) es el mismo: el compilador pone rdx antes del
+// `leave` y no toca lo demás.
+syscall fn sys_user(nr: i64, ch: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> (i64, i64) {
     // sys-enter: número y argumento. sys-exit: número y resultado.
     // yield y exit no vuelven, así que no hay sys-exit de esas dos.
     if (tr_en[0] != 0) { trace_hit(0, proc_pid[cur_i], nr, ch); }
     let g = zone_gate(nr);
     if (g != 0) {
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, g); }
-        return g;
+        // Una zona que niega wait: el código también es "sin código".
+        if (nr == 31) { return (g, WAIT_NOCODE); }
+        return (g, 0);
     }
     if (nr == 1) {
         uline_putc(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, 0); }
-        return 0;
+        return (0, 0);
     }
     if (nr == 2) {
         puts("user leak\n");
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, 0); }
-        return 0;
+        return (0, 0);
     }
     if (nr == 3) {
         putc('\n');
@@ -69,107 +78,110 @@ syscall fn sys_user(nr: i64, ch: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64
         puts("\n");
         let r = proc_pid[cur_i];
         if (tr_en[1] != 0) { trace_hit(1, r, nr, r); }
-        return r;
+        return (r, 0);
     }
-    if (nr == 4) { return yield_current(); }
+    if (nr == 4) { return (yield_current(), 0); }
     // Etapa 4: el código de salida son los 8 bits bajos de rdi (fork.lap).
-    if (nr == 5) { return exit_current(ch & 255); }
+    if (nr == 5) { return (exit_current(ch & 255), 0); }
     if (nr == 6) {
         let r = zone_sys_write(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 7) {
         let r = zone_sys_read(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 8) {
         let r = zone_sys_alloc();
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 9) {
         let r = zone_sys_set(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 10) {
         if (nx_user != 0) { puts("nx ok sched\n"); }
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, 0); }
-        return 0;
+        return (0, 0);
     }
     if (nr == 11) {
         if (hh_user != 0) { puts("hh ok sched\n"); }
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, 0); }
-        return 0;
+        return (0, 0);
     }
     // 12..16: UDP (udp.lap). La máscara de zona ya filtró arriba.
     if (nr >= 12 && nr <= 16) {
         let r = udp_syscall(nr, ch, a2, a3, a4, a5);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     // 17..22: TCP (tcp.lap), con la misma máscara de zona.
     if (nr >= 17 && nr <= 22) {
         let r = tcp_syscall(nr, ch, a2, a3, a4, a5);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     // 23 trace_ctl, 24 trace_read (trace.lap). Una zona los niega por la máscara.
     if (nr == 23) {
         let r = trace_sys_ctl(ch, a2, a3);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 24) {
         let r = trace_sys_read(ch, a2, a3);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     // 25 proc_stat, 26 proc_kill (zone.lap): solo procesos de la propia zona,
     // salvo la global.
     if (nr == 25) {
         let r = zone_sys_pstat(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 26) {
         let r = zone_sys_pkill(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     // 27 zone_destroy (zone.lap): solo la zona 0.
     if (nr == 27) {
         let r = zone_sys_destroy();
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     // 28 cpu_ticks (sched.lap): ticks cobrados a la propia zona.
     if (nr == 28) {
         let r = zcpu_sys_ticks();
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     // Etapa 4 (fork.lap): 29 fork, 30 exec, 31 wait. Un exec que sale bien y
     // un wait que duerme no vuelven por aquí.
     if (nr == 29) {
         let r = sys_fork();
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 30) {
         let r = sys_exec(ch);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, 0);
     }
     if (nr == 31) {
-        let r = sys_wait(ch, a2, a3);
+        // wait(pid, flags): (pid, código) o (WAIT_E_*, WAIT_NOCODE).
+        let w: WaitRes = sys_wait(ch, a2);
+        let r = w.pid;
+        let code = w.code;
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
-        return r;
+        return (r, code);
     }
     if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, 0); }
-    return 0;
+    return (0, 0);
 }
 
 fn program_syscall() -> i64 {

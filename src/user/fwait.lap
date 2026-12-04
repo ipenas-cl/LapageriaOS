@@ -2,23 +2,31 @@
 //
 //   copihue --flat 0x400000 --axe2 --sizes -o fwait.axe fwait.lap
 //
-// wait es la syscall 31: wait(pid, ptr, flags). pid -1 es cualquier hijo;
-// ptr, si no es 0, recibe el código de salida (8 bytes, validados); flags 1 es
-// "no bloquear". Cada resultado tiene su código (sched.lap, WAIT_E_*):
+// wait es la syscall 31: wait(pid, flags). pid -1 es cualquier hijo; flags 1
+// es "no bloquear". Devuelve dos valores, que se leen con
+// `let (pid, code) = syscall2(31, pid, flags);`: rax es el pid del hijo o un
+// WAIT_E_* (fork.lap); rdx es el código de salida si rax > 0, y WAIT_NOCODE
+// (-1) en todo error. Cada línea imprime los dos (rdx= es el segundo valor):
 //
-//   fwait nochild=N   sin hijos, wait(-1)                       WAIT_E_NOCHILD
-//   fwait noent=N     pid 99, que no existe                     WAIT_E_NOENT
-//   fwait notchild=N  el propio pid: existe y no es hijo        WAIT_E_NOTCHILD
-//   fwait arg=N       pid -5                                    WAIT_E_ARG
-//   fwait alive=N     el hijo recién creado, sin bloquear       WAIT_E_ALIVE
-//   fwait fault=N     ptr en la mitad del kernel                WAIT_E_FAULT
-//   fwait got=N code=N  wait(-1) bloqueante: el pid del hijo y su código, 7
-//   fwait child=N     el pid que devolvió fork, para compararlo con got
-//   fwait after=N     otra vez wait(-1): ya no quedan hijos      WAIT_E_NOCHILD
+//   fwait getpid=N rdx=0     syscall 3 por syscall2: una syscall de un valor da 0 en rdx
+//   fwait nochild=N rdx=-1   sin hijos, wait(-1)                  WAIT_E_NOCHILD
+//   fwait noent=N rdx=-1     pid 99, que no existe                WAIT_E_NOENT
+//   fwait notchild=N rdx=-1  el propio pid: existe y no es hijo   WAIT_E_NOTCHILD
+//   fwait arg=N rdx=-1       pid -5                               WAIT_E_ARG
+//   fwait alive=N rdx=-1     el hijo recién creado, sin bloquear  WAIT_E_ALIVE
+//   fwait got=N rdx=7        wait(-1) bloqueante: el pid del hijo y su código
+//   fwait child=N            el pid que devolvió fork, para compararlo con got
+//   fwait after=N rdx=-1     otra vez wait(-1): ya no quedan hijos WAIT_E_NOCHILD
+//
+// En una zona sin 3, 29 ni 31 (`zone exec zf fwait`) cada wait da -1 (la zona
+// lo niega) con rdx=-1, getpid -1 con rdx=0, y fork falla: `fwait forkfail=-1`.
 //
 // El hijo cede la CPU unas veces, gasta un poco y sale con 7. Sin cadenas.
 
-let wcode: i64 = 0;
+// El pid del hijo. Va en un global con valor (página de datos, 0x401000): un
+// `--axe2` sin .data ni .bss sale con texto 4096 > imagen y el kernel no lo
+// carga (pedido a Copihue en RESUMEN.md, PIN24).
+let child: i64 = 0;
 
 naked fn emit(c: i64) {
     rax = 1;
@@ -71,6 +79,25 @@ fn line(tag: i64, n: i64) {
     emit(10);
 }
 
+// `fwait <tag>=R rdx=D`: los dos valores de un syscall2.
+fn line2(tag: i64, r: i64, d: i64) {
+    w_fwait();
+    let t: i64 = tag;
+    while (t != 0) {
+        emit(t & 255);
+        t = t >> 8;
+    }
+    emit('=');
+    put_num(r);
+    emit(' ');
+    emit('r');
+    emit('d');
+    emit('x');
+    emit('=');
+    put_num(d);
+    emit(10);
+}
+
 fn child_part() {
     let i: i64 = 0;
     while (i < 4) {
@@ -83,11 +110,18 @@ fn child_part() {
 }
 
 fn fwait_main() {
+    // "getpid": una syscall de un solo valor deja 0 en rdx.
+    let (gp, gd) = syscall2(3);
+    line2(0x646970746567, gp, gd);
     // "nochild", "noent", "notchild" (8 letras), "arg"
-    line(0x646c6968636f6e, syscall(31, 0 - 1, 0, 0));
-    line(0x746e656f6e, syscall(31, 99, 0, 0));
-    line(0x646c696863746f6e, syscall(31, 1, 0, 0));
-    line(0x677261, syscall(31, 0 - 5, 0, 0));
+    let (r1, d1) = syscall2(31, 0 - 1, 0);
+    line2(0x646c6968636f6e, r1, d1);
+    let (r2, d2) = syscall2(31, 99, 0);
+    line2(0x746e656f6e, r2, d2);
+    let (r3, d3) = syscall2(31, 1, 0);
+    line2(0x646c696863746f6e, r3, d3);
+    let (r4, d4) = syscall2(31, 0 - 5, 0);
+    line2(0x677261, r4, d4);
     let c: i64 = syscall(29);
     if (c == 0) {
         child_part();
@@ -98,28 +132,17 @@ fn fwait_main() {
         line(0x6c6961666b726f66, c);
         return;
     }
-    // "alive", "fault"
-    line(0x6576696c61, syscall(31, c, &wcode as i64, 1));
-    // 0 - 0x7FC00000 es 0xFFFFFFFF80400000, el inicio del kernel.
-    line(0x746c756166, syscall(31, c, 0 - 0x7FC00000, 0));
-    let g: i64 = syscall(31, 0 - 1, &wcode as i64, 0);
-    w_fwait();
-    emit('g');
-    emit('o');
-    emit('t');
-    emit('=');
-    put_num(g);
-    emit(' ');
-    emit('c');
-    emit('o');
-    emit('d');
-    emit('e');
-    emit('=');
-    put_num(wcode);
-    emit(10);
+    child = c;
+    // "alive"
+    let (r5, d5) = syscall2(31, child, 1);
+    line2(0x6576696c61, r5, d5);
+    // "got": wait(-1) bloqueante; el código llega por rdx.
+    let (g, code) = syscall2(31, 0 - 1, 0);
+    line2(0x746f67, g, code);
     // "child", "after"
-    line(0x646c696863, c);
-    line(0x7265746661, syscall(31, 0 - 1, 0, 0));
+    line(0x646c696863, child);
+    let (r6, d6) = syscall2(31, 0 - 1, 0);
+    line2(0x7265746661, r6, d6);
 }
 
 naked fn _start() {

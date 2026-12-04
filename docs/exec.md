@@ -291,7 +291,7 @@ lectura falla por checksum y no hay proceso.
 
 ## AXE1 y `const` / `align(4096) let` desde el compilador (EX-08)
 
-Con Copihue v0.44.3 o posterior (el pin es v0.45.19), `copihue --flat 0x400000 --axe1 [--sizes] -o p.axe p.lap`
+Con Copihue v0.44.3 o posterior (el pin es v0.45.24), `copihue --flat 0x400000 --axe1 [--sizes] -o p.axe p.lap`
 escribe el AXE1 entero: 16 bytes de cabecera (magic, tamaño de la imagen u32,
 entrada u64 = dirección de `_start`) y la imagen, de 1 a 4080 bytes. `zatk`
 (`src/user/ataque.lap`) se arma así (`make`: `--sizes` se compara con
@@ -327,7 +327,37 @@ Syscalls nuevas; las viejas no cambian de número:
 | 5 `exit(code)` | como antes; además guarda `code & 255` | no vuelve |
 | 29 `fork()` | hijo con una **copia** de cada página de usuario del padre (no COW) | hijo: 0; padre: pid del hijo; o `FORK_E_*` |
 | 30 `exec(nombre)` | reemplaza la imagen por un AXE1/AXE2 del disco | no vuelve; o `EXEC_E_*` |
-| 31 `wait(pid, ptr, flags)` | recoge un hijo zombi; `pid` -1 es cualquiera; `ptr` (si no es 0) recibe el código; `flags & 1` no bloquea | pid del hijo; o `WAIT_E_*` |
+| 31 `wait(pid, flags)` | recoge un hijo zombi; `pid` -1 es cualquiera; `flags & 1` no bloquea | dos valores: `rax` = pid del hijo y `rdx` = su código; o `rax` = `WAIT_E_*` y `rdx` = `WAIT_NOCODE` (-1) |
+
+**Dos valores (PIN24, Copihue v0.45.24).** `sys_user` (`usermode.lap`) es
+`syscall fn ... -> (i64, i64)`: el resultado va en `rax` y un segundo valor en
+`rdx`. En anillo 3 se leen con `let (pid, code) = syscall2(31, pid, flags);`.
+Solo wait tiene segundo valor:
+
+| `rax` | `rdx` |
+|---|---|
+| pid del hijo (> 0) | su código: `exit` guarda 0..255; muerto por una excepción, `256 + vector` |
+| `WAIT_E_*` (-60..-65), `SYS_E_CTX` (-39), o -1 si la zona niega la 31 | `WAIT_NOCODE` = -1, siempre |
+
+El código solo vale si `rax > 0`. `WAIT_NOCODE` es negativo y un código de
+verdad nunca lo es, así que -1 en `rdx` no se confunde con un `exit(0)` ni con
+el código de un wait anterior. Las demás syscalls dan en `rax` lo mismo que
+antes y 0 en `rdx` (antes `rdx` traía lo que dejara el cuerpo de la syscall:
+un valor del kernel). El marco de vuelta no cambia: el compilador pone `rdx`
+antes del `leave`, y `r11`, `rcx`, la pila de usuario y `sysret` siguen igual.
+Un proceso que vuelve por `resume_frame` (yield, el hijo de fork, un wait que
+durmió) tiene los registros del marco armado por `forge` (en 0); un wait que
+durmió vuelve a ejecutar el `syscall` y sale por `sys_user` con sus dos valores.
+
+**`ptr` se quitó (PIN24).** Hasta la etapa 4 era `wait(pid, ptr, flags)` y el
+kernel escribía el código en `*ptr` después de validarlo (`user_w8_ok`). Con
+`rdx` nadie lo necesita: los únicos que llamaban a la 31 eran `fork` y `fwait`
+(`src/user/`), que ahora usan `syscall2`. Ahora `flags` es el segundo argumento
+(`rsi`), el kernel no escribe en memoria del proceso para wait, y se fueron
+`user_w8_ok` y `WAIT_E_FAULT`. El -64 queda sin usar para que no signifique
+otra cosa. Un programa armado con la ABI vieja (`wait(pid, ptr, flags)`) pasa
+`ptr` como `flags`: con un puntero alineado, `flags & 1` es 0 y wait bloquea;
+no hay ninguno en el árbol.
 
 Cada resultado tiene su propio código y nombre (`const` en `fork.lap`). Ninguno
 se pisa con `-1` (la máscara de una zona lo niega), `-2` (escape) ni los de
@@ -354,7 +384,7 @@ se pisa con `-1` (la máscara de una zona lo niega), `-2` (escape) ni los de
 | -61 | `WAIT_E_ALIVE` | el hijo vive (con `flags & 1`, o sin otro proceso a quien ceder) |
 | -62 | `WAIT_E_NOENT` | ningún proceso, vivo o zombi, tiene ese pid |
 | -63 | `WAIT_E_NOTCHILD` | el pid existe pero no es hijo |
-| -64 | `WAIT_E_FAULT` | `ptr` no es memoria escribible del proceso |
+| -64 | (sin usar) | era `WAIT_E_FAULT`, el `ptr` de wait; se quitó en PIN24 |
 | -65 | `WAIT_E_ARG` | pid 0 o menor que -1 |
 
 **Espacio de direcciones.** Ya existía desde la etapa de `sched`: cada proceso
@@ -394,8 +424,9 @@ un `exit` (8 bits). Si el padre sale antes, sus hijos quedan huérfanos y un
 zombi suyo se libera (`orphan_children`). `wait` bloqueante deja al padre en el
 estado 6 y le arma un marco que vuelve a ejecutar el `syscall` (como `recv` de
 UDP); si no hay otro proceso que pueda correr (el hijo duerme en `recv`),
-devuelve `WAIT_E_ALIVE` en vez de dormir. `ptr` se valida antes de escribir
-(regiones del proceso con `uptr_range_ok` y la hoja con P, U y W).
+devuelve `WAIT_E_ALIVE` en vez de dormir. El pid va en `rax` y el código en
+`rdx` (`sys_wait` devuelve un `WaitRes { pid, code }` y `sys_user` hace
+`return (w.pid, w.code)`); en todo error el código es `WAIT_NOCODE`.
 
 **exec.** El nombre se lee byte a byte, validando cada dirección; en una zona se
 resuelve en su raíz. La imagen nueva se arma en tablas nuevas mientras la vieja
@@ -412,4 +443,8 @@ fork. Un `wait` que duerma sin otro proceso listo.
 **Pruebas.** `tests/qemu_fork_test.sh` (`make qemu-fork-test`, también en
 `make qemu-test`), con `fork plant` (escribe `fork`, `fwait`, `fexec` y `fhijo`,
 de `src/user/`), `fork nomem` (corre `fork` con el pool vacío: `pmm_edge_drain`)
-y `fork free` (imprime el pool).
+y `fork free` (imprime el pool). Desde PIN24 cada línea de wait imprime los
+dos valores de `syscall2`: `fork wait=<pid> rdx=7`, y en `fwait` cada borde
+con `rdx=-1` (`fwait nochild=-60 rdx=-1`, ...), el hijo con `rdx=7`, getpid
+(una syscall de un valor) con `rdx=0`; `zone exec zf fwait` (zona sin 3, 29
+ni 31) da `-1 rdx=-1` en cada wait y `fwait getpid=-1 rdx=0`.
