@@ -35,7 +35,9 @@ Programa nuevo `zred` (`zone red`). Prueba nueva `tests/qemu_zoneip_test.sh`
 (en `make qemu-test`), que cubre además 52, 53, 54 desde el shell, 57 y 58;
 contra `7299fbb` da 105 líneas FAIL (92 comprobaciones). `qemu_zones_test.sh`
 sigue la línea de `zone list` con `ip=` y pasa el borde de `ip` de 48 a 60.
-Detalle en `docs/zonas.md`, `docs/red.md` y `RESUMEN.md`.
+`make qemu-test` 298 `ok` (286 + 12). `kernel.bin` 690507 → 715405 bytes;
+`.bss` 468392 → 468648; fin de imagen `0x51aef3` → `0x521135`; `stage2.bin`
+2521 sin cambio. Detalle en `docs/zonas.md`, `docs/red.md` y `RESUMEN.md`.
 
 PIN27, pin de Copihue v0.45.26 → v0.45.27 (`f79e567`), desde `7299fbb`. El
 árbol compila sin cambios de código. Las reglas nuevas de v0.45.27 sobre el
