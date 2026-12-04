@@ -138,6 +138,7 @@ superbloque, y solo cuando ya hay una copia más nueva.
 | `fs_rollback(snap)` | la raíz viva pasa a ser la del snapshot |
 | `fs_snap_remove(snap)` | saca el snapshot y libera lo que solo él mantenía |
 | `fs_remove_tree(ruta)` | saca un archivo o un directorio con todo lo de abajo |
+| `fs_clone_dir(origen, destino)` | `destino` (que no existe) nace como entrada nueva que apunta al inodo del directorio `origen`: un clon sin copiar datos. Vale por el copy-on-write de arriba (cambiar uno arma bloques nuevos; el otro ve los viejos) y porque `fs_remove`/`fs_remove_tree` solo desenlazan y `fs_gc` libera por alcanzabilidad. 0, 7, 13 si `origen` no es directorio, 11 si es la raíz o `destino` existe, 6. Raíz de una zona con `base=` (ZONAS-01, [zonas.md](zonas.md)) |
 | `fs_migrate` | pasa un disco versión 1 a versión 2 en el sitio |
 | `fs_scrub` | recorre todo y verifica cada CRC (abajo) |
 
@@ -160,6 +161,7 @@ Las rutas van con `/`; `fs write /a/b/f hola`.
 | `fs mkdir <ruta>` | `fs mkdir ok` |
 | `fs create <ruta>` | `fs create ok` |
 | `fs write <ruta> <texto>` | `fs write ok` (el texto es el resto de la línea) |
+| `fs append <ruta> <texto>` | `fs append ok`: agrega el texto y un `\n` al final (crea el archivo si falta); `fs fail 9` si pasaría de 1024 bytes. Sirve para escribir un manifiesto de zona línea a línea (ZONAS-01, [zonas.md](zonas.md)) |
 | `fs cat <ruta>` | `fs live <texto>`, o `fs empty` |
 | `fs ls [ruta]` | `fs file <nombre>` o `fs dir <nombre>`, uno por línea, en el orden de creación. Sin ruta: la raíz |
 | `fs rm <ruta>` | archivo o directorio vacío. `fs rm ok`. Igual que con `-r`, se niega a borrar `/`, `/zonas` y `/zonas/<nombre>` aunque estén vacías (`fs rm refused: raiz del sistema`, `raiz de zona`) |

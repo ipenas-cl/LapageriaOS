@@ -227,6 +227,29 @@ fn cmd_fs() -> i64 {
         puts("fs write ok\n");
         return 0;
     }
+    // ZONAS-01: fs append <ruta> <texto> agrega el texto y un '\n' al final
+    // del archivo (lo crea si no existe). Así se escribe, línea a línea, un
+    // archivo de varias líneas como un manifiesto de zona. Hasta 1024 bytes.
+    if (fs_is("append")) {
+        pos = fs_scanp(pos, fs_path);
+        if (pos < 0) { return fs_fail(11); }
+        if (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+        let n = fs_read(fs_path, fs_big, 1025);
+        if (n == 0 - 7) { n = 0; }
+        if (n < 0) { return fs_fail(0 - n); }
+        if (n + (line_len - pos) + 1 > 1024) { return fs_fail(9); }
+        while (pos < line_len) {
+            fs_big[n] = line[pos];
+            n = n + 1;
+            pos = pos + 1;
+        }
+        fs_big[n] = 10;
+        n = n + 1;
+        let r = fs_write(fs_path, fs_big, n);
+        if (r != 0) { return fs_fail(r); }
+        puts("fs append ok\n");
+        return 0;
+    }
     if (fs_is("cat")) {
         pos = fs_scanp(pos, fs_path);
         if (pos < 0) { return fs_fail(11); }

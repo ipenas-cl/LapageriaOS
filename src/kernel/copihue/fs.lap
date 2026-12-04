@@ -885,6 +885,35 @@ fn fs_ensure_dir(path: *u8) -> i64 {
     return fs_mkdir(path);
 }
 
+// ZONAS-01: clon barato de un directorio. `dst` (que no puede existir) nace
+// como una entrada nueva que apunta al mismo inodo que `src`: no se copia ni
+// un bloque de datos, solo se reescriben los directorios de la cadena de dst
+// (fs_publish). Sirve porque nada se escribe en su lugar: un cambio bajo
+// cualquiera de los dos nombres arma bloques nuevos hasta la raíz y el otro
+// sigue viendo los viejos, y fs_gc libera por alcanzabilidad, así que un
+// bloque compartido sigue vivo mientras alguno lo alcance. 0, 7 si src no
+// existe, 13 si no es un directorio, 11 si src es la raíz o dst ya existe, 6
+// si el padre de dst está lleno, o un código de fs.
+fn fs_clone_dir(src: *u8, dst: *u8) -> i64 {
+    let r = fs_open();
+    if (r != 0) { return r; }
+    r = fs_walk(src);
+    if (r != 0) { return r; }
+    if (fs_haveleaf == 0) { return 11; }
+    let idx = fs_dt_find(fs_leaf);
+    if (idx < 0) { return 7; }
+    let e: *FsDe = fs_de(fs_dt, idx);
+    if (e.kind != 2) { return 13; }
+    let ino = e.ino;
+    let size = e.size;
+    r = fs_prep(dst);
+    if (r != 0) { return r; }
+    if (fs_dt_find(fs_leaf) >= 0) { return 11; }
+    if (fs_dn >= 64) { return 6; }
+    fs_dt_add(fs_leaf, 2, ino, size);
+    return fs_publish();
+}
+
 // Saca un archivo o un directorio vacío. Los bloques que sigue un
 // snapshot no se liberan (fs_gc los cuenta).
 fn fs_remove(path: *u8) -> i64 {
