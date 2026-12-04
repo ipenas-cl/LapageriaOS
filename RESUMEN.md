@@ -1,7 +1,7 @@
 # WEB: servidor HTTP/1.0 mínimo en LapageriaOS
 
-Rama `web-http`, base `main` `2b0d276` (PR 71, EX-15). Pin de Copihue sin
-cambios: v0.45.9 (`d934bc4`). Sin push ni PR. No se agregaron syscalls.
+Rama `web-http`, base original `2b0d276` (PR 71, EX-15), rebasada sobre `main` `adea930` (PR 72, etapa 4). Pin de Copihue: v0.45.19 (`b5b3dcc`), el de main;
+antes del rebase era v0.45.9. No se agregaron syscalls.
 
 ## Línea base (`2b0d276`, antes de tocar nada)
 
@@ -58,6 +58,25 @@ dos corridas), 20 peticiones seguidas, salida a los 60 s con
 `peticiones=32` = lo que contó el host, `tcp stat used 0`, y la corrida en una
 zona con red (`/` 200, `/estado` 503, `niega` > 0, `pag=0`). ~2 min 15 s.
 
+
+## Rebase sobre la etapa 4 (`adea930`, PR 72)
+
+La rama se rebasó sobre `main` `adea930` (etapa 4: pin de Copihue v0.45.19,
+syscalls 29 fork, 30 exec, 31 wait). El pin queda en **v0.45.19**
+(`b5b3dcc87a3f8e30d468533b4e7ea682f9238947`, verificado en `build/copihue`).
+Conflictos solo en `CHANGELOG.md` y `RESUMEN.md` (se conservaron las dos
+entradas, WEB arriba); `zone.lap` y `tcp.lap` se juntaron solos. WEB no agrega
+syscalls: usa la 7 con el nombre reservado `@estado`.
+
+Sobre `adea930`: `kernel.bin` 656800 B, `.bss` 467540 B, fin de imagen
+`0x5127f4` (tope `0x800000`), `stage2.bin` 2521 B (el de la etapa 4). `make
+qemu-test` completo (incluye `qemu_fork_test.sh`, las pruebas UEFI y
+`qemu_bigkernel_test.sh`): exit 0, **271 `ok`** (264 de la etapa 4 + 7 de la
+prueba HTTP), ningún `FAIL`.
+
+Las cifras de abajo son las de antes del rebase, sobre `2b0d276`.
+
+
 ## Números
 
 `kernel.bin` 558118 → 607284 B (+49166: `httpd_fill`, 1936 escrituras para
@@ -72,8 +91,8 @@ pruebas da lo mismo que en la base (también `qemu_tcp_test.sh`, con el
 - `nasm` dice `implicit DEFAULT ABS is deprecated` al armar httpd; sale igual
   con `cal` y `pag2` (es del compilador con `--axe2`), no es nuevo.
 - El cambio de kernel es solo `zone.lap` (dos funciones y dos `if`) y la rama
-  de `tcp_plant`. Si la etapa 4 toca `zone_sys_read`, ese es el punto de
-  conflicto.
+  de `tcp_plant`. Al rebasar sobre la etapa 4 (`adea930`), `zone.lap` y `tcp.lap`
+  se juntaron sin conflicto (aviso de antes del rebase).
 
 ---
 
