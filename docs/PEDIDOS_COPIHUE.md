@@ -2,10 +2,11 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.26, commit
-`6dec2a9aa6d54ea7f6042b7315b4ee7af55de033` (PIN25, mismo PR). `git -C build/copihue
-rev-parse HEAD` después del `make` devolvió ese commit. Antes, en este mismo PR, el pin
-fue v0.45.25 (`d18750515ebfe87b8832cd8395c38ee05e6d136c`). Hasta PIN24 el pin era
+Compilador fijado en el Makefile: v0.45.27, commit
+`f79e56796008cd045e4b61e0cc2c5bac208f06e5` (PIN27). `git -C build/copihue
+rev-parse HEAD` después del `make` devolvió ese commit. Hasta PIN25 el pin era
+v0.45.26 (`6dec2a9aa6d54ea7f6042b7315b4ee7af55de033`; antes, en ese mismo PR,
+v0.45.25 (`d18750515ebfe87b8832cd8395c38ee05e6d136c`)). Hasta PIN24 el pin era
 v0.45.24 (`40b815ea3513a5e2b1d4dc5f33441557d4142a10`). Hasta la etapa 4 el pin
 era v0.45.19 (`b5b3dcc87a3f8e30d468533b4e7ea682f9238947`; PIN24 salta
 v0.45.20–v0.45.23). Hasta EX-15 el pin era
@@ -33,6 +34,16 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## PIN27 (pin v0.45.27)
+
+Pin de Copihue v0.45.26 → v0.45.27 (`f79e56796008cd045e4b61e0cc2c5bac208f06e5`),
+desde `7299fbb`. Sin errores de compilación nuevos y sin cambios en el código
+generado. De lo que v0.45.27 vuelve error: los `asm(...)` del árbol están solo
+en funciones `naked`; `lgdt`/`lidt` son builtins (el `DescPtr` local de
+`gdt_load` y de `idt_init` no está junto a un `asm(...)`); las restas de
+direcciones son entre dos globales; las llamadas por puntero a función
+(`ms64 fn` del cargador UEFI) pasan enteros. No hay pedido nuevo a Copihue.
 
 ## PIN25 (subida a v0.45.26)
 
