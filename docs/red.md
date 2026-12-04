@@ -483,7 +483,7 @@ tanto esperan en la cola del escuchador). Lee hasta la línea en blanco
 
 | Petición | Respuesta |
 |---|---|
-| `GET` o `HEAD` `/` | 200, `text/html`, una página con un enlace a `/estado` |
+| `GET` o `HEAD` `/` | 200, `text/html; charset=utf-8`, una página con el lema `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` y un enlace a `/estado` |
 | `GET` o `HEAD` `/estado` | 200, `text/plain` (abajo); 503 si la syscall 7 no da los datos (en una zona) |
 | otra ruta | 404 |
 | método que no es `GET` ni `HEAD` | 501, con `Allow: GET, HEAD` |
@@ -754,7 +754,7 @@ QEMU propio, `hostfwd` de un puerto del host al 80. `fs format`, `tcp plant`,
 
 | Paso | Qué se exige |
 |---|---|
-| (a) `GET /` | 200, `text/html; charset=utf-8`, `Content-Length` igual a los bytes del cuerpo, `<h1>LapageriaOS</h1>` |
+| (a) `GET /` | 200, `text/html; charset=utf-8`, `Content-Length` igual a los bytes del cuerpo, `<h1>LapageriaOS</h1>` y el lema exacto `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` |
 | (b) bordes | `HEAD /` con el mismo `Content-Length` y 0 bytes de cuerpo; `/nada` 404; `POST` 501 con `Allow: GET, HEAD`; 400 para `HOLA`, `HTTP/2.0`, ruta sin `/` y 3000 bytes sin línea en blanco; `/?a=1` con `\n\n` da 200; una conexión que no manda nada no recibe respuesta, se cierra a los 5 s y el `GET` que esperaba en la cola se atiende |
 | (c) `/estado` | dos lecturas con 2 s del host: `ticks` avanza entre 100 y 600 (se vio 202), `segundos` = `ticks / 100`, `mem_libre_kib` = 4 × páginas, la memoria libre es igual en las dos, `zona_ticks_cobrados` no baja ni pasa de `ticks`, `peticiones` = respuestas que vio el host |
 | (d) carga y salida | 20 `GET /estado?i=N` seguidos dan 200; a los 60 s sin conexiones `httpd fin peticiones=32` (las que contó el host), `exec ok`, `exit ... freed=10`, `tcp stat` con `used 0 lst 0 bad 0` |

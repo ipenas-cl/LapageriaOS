@@ -76,6 +76,11 @@ prueba HTTP), ningún `FAIL`.
 
 Las cifras de abajo son las de antes del rebase, sobre `2b0d276`.
 
+## Lema de `/`
+
+`GET /` muestra el lema exacto `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` (UTF-8, `Content-Type: text/html; charset=utf-8`, `Content-Length` 346 igual al cuerpo). `tests/qemu_http_test.sh` lo exige. Contra el httpd anterior la prueba falla: `FAIL: GET /: cuerpo sin el lema`. Después, `make qemu-http-test` exit 0. El CI instala `curl` junto a `socat`.
+
+
 
 ## Números
 

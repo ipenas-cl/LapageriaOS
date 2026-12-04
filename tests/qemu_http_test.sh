@@ -4,7 +4,8 @@
 # hostfwd lleva un puerto del host al 80 del invitado. Todo lo maneja el host:
 # mientras httpd corre, `exec` no devuelve el shell.
 #
-#   (a) GET / con curl: 200, text/html, Content-Length igual al cuerpo
+#   (a) GET / con curl: 200, text/html, Content-Length igual al cuerpo,
+#       lema «LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.»
 #   (b) HEAD /: la misma cabecera, sin cuerpo; 404, 501 (POST, con Allow),
 #       400 (línea mala, versión mala, petición más larga que el búfer),
 #       consulta ignorada en la ruta, conexión muda (cierra a los 5 s sin
@@ -163,8 +164,9 @@ expect "$TMP/h1" "HTTP/1.0 200 OK"
 cl=$(header_of "$TMP/h1" Content-Length)
 [ "$cl" = "$(wc -c < "$TMP/b1" | tr -d ' ')" ] || fail "GET /: Content-Length $cl, cuerpo de $(wc -c < "$TMP/b1") bytes"
 grep -q "<h1>LapageriaOS</h1>" "$TMP/b1" || fail "GET /: cuerpo sin <h1>"
+grep -q "LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue." "$TMP/b1" || fail "GET /: cuerpo sin el lema"
 waitcount "httpd 200 GET /" 1 50
-echo "ok   (a) GET / con curl: 200, text/html, Content-Length $cl igual al cuerpo"
+echo "ok   (a) GET / con curl: 200, text/html, Content-Length $cl igual al cuerpo, lema presente"
 
 # (b) HEAD, errores y bordes, con peticiones crudas.
 raw 'HEAD / HTTP/1.0\r\n\r\n' "$TMP/r"

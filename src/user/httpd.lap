@@ -11,7 +11,8 @@
 // petición hasta la línea en blanco (2048 bytes como máximo, 5 s de plazo),
 // contesta y cierra él (HTTP/1.0: una petición por conexión, sin keep-alive).
 //
-//   GET o HEAD /         200, una página HTML
+//   GET o HEAD /         200, una página HTML con el lema
+//                        «LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.»
 //   GET o HEAD /estado   200, texto: ticks del PIT y memoria libre en vivo
 //                        (ver estado() y docs/red.md, «Servidor HTTP»)
 //   otra ruta            404
@@ -224,6 +225,7 @@ fn parse(n: i64) -> i64 {
 fn page_index() {
     b_s("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>LapageriaOS</title></head>\n");
     b_s("<body><h1>LapageriaOS</h1>\n");
+    b_s("<p>LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.</p>\n");
     b_s("<p>Servidor HTTP/1.0 de anillo 3 (httpd) sobre la pila TCP del kernel.</p>\n");
     b_s("<p><a href=\"/estado\">/estado</a>: ticks del PIT y memoria libre.</p>\n");
     b_s("</body></html>\n");

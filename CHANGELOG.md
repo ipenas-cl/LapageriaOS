@@ -31,6 +31,10 @@ escrituras); `.bss` 463156 sin cambios; fin de imagen 0x4f955a → 0x505568
 Rebasada sobre `main` `adea930` (etapa 4, Copihue v0.45.19): `kernel.bin` 656800 bytes,
 `.bss` 467540, fin de imagen `0x5127f4`, `stage2.bin` 2521; `make qemu-test` 271 `ok`
 (264 de la etapa 4 + 7).
+`GET /` lleva el lema exacto `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.`
+(`text/html; charset=utf-8`, `Content-Length` igual al cuerpo). La prueba lo exige
+(`FAIL: GET /: cuerpo sin el lema` contra el cuerpo anterior). El CI instala `curl`.
+
 
 Etapa 4, procesos: fork con copia (syscall 29, sin COW), exec desde anillo 3
 (30), wait (31) y exit con código (5 guarda `rdi & 255`; muerto por excepción,
