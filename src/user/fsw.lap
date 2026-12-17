@@ -1,0 +1,184 @@
+// fsw: el fs desde una zona mientras el shell también lo usa (SHELL-PREEMPT,
+// tests/qemu_shellpreempt_test.sh). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o fsw.axe fsw.lap
+//
+// `fork plant` lo escribe en la raíz como fsw. Lee el archivo `modo` de la
+// raíz de su zona (syscall 7) y hace según su primer byte:
+//
+//   n  300 rondas: en cada una escribe f0, f1 y f2 (48 bytes cada uno, syscall
+//      6) y los vuelve a leer (syscall 7) comparando byte a byte. Después
+//      escribe fin0, fin1 y fin2 (40 bytes) y sale con 0:
+//        fsw fin rondas=300 mal=<rondas con algún byte distinto o un error>
+//   w  lo mismo sin fin (lo retira `zone halt`); cada 50 rondas
+//        fsw ronda=<r> mal=<m>
+//   otro, o sin `modo`: `fsw modo=<lo que dio la syscall 7>` y sale con 1.
+//
+// Contenido: byte j de f<k> en la ronda r = 'a' + (r*7 + k*5 + j) % 26; byte j
+// de fin<k> = 'A' + (k*3 + j) % 26. La prueba arma los mismos en el host.
+
+// Página de E/S de un AXE2: nombre de las syscalls 6 y 7 en +0x800, datos en +0xC00.
+const IO_NAME = 0x410800;
+const IO_DATA = 0x410C00;
+const NB = 48;
+const NFIN = 40;
+
+let nb: [u8; 24];
+let mal: i64;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn say_num(v: i64) {
+    let x: i64 = v;
+    if (x < 0) {
+        emit(45);
+        x = 0 - x;
+    }
+    let n: i64 = 0;
+    nb[n] = (48 + x % 10) as u8;
+    n = n + 1;
+    x = x / 10;
+    while (x > 0) {
+        nb[n] = (48 + x % 10) as u8;
+        n = n + 1;
+        x = x / 10;
+    }
+    while (n > 0) {
+        n = n - 1;
+        emit(nb[n] & 255);
+    }
+}
+
+// Nombre en la página de E/S: prefijo s y, si d >= 0, la cifra d.
+fn set_name(s: *u8, d: i64) {
+    let nm: *u8 = IO_NAME as *u8;
+    let i: i64 = 0;
+    while (i < 16) {
+        nm[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while ((s[i] & 255) != 0) {
+        nm[i] = s[i];
+        i = i + 1;
+    }
+    if (d >= 0) { nm[i] = (48 + d) as u8; }
+}
+
+fn pat(r: i64, k: i64, j: i64) -> i64 {
+    return 97 + (r * 7 + k * 5 + j) % 26;
+}
+
+fn pat_fin(k: i64, j: i64) -> i64 {
+    return 65 + (k * 3 + j) % 26;
+}
+
+// Escribe f<k> de la ronda r y lo vuelve a leer. 0 si quedó igual.
+fn ronda_k(r: i64, k: i64) -> i64 {
+    let d: *u8 = IO_DATA as *u8;
+    let j: i64 = 0;
+    while (j < NB) {
+        d[j] = pat(r, k, j) as u8;
+        j = j + 1;
+    }
+    set_name("f", k);
+    let w: i64 = syscall(6, NB);
+    if (w != 0) { return 1; }
+    j = 0;
+    while (j < NB) {
+        d[j] = 0;
+        j = j + 1;
+    }
+    set_name("f", k);
+    let n: i64 = syscall(7, 64);
+    if (n != NB) { return 1; }
+    j = 0;
+    while (j < NB) {
+        if ((d[j] & 255) != pat(r, k, j)) { return 1; }
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn ronda(r: i64) {
+    let b: i64 = 0;
+    let k: i64 = 0;
+    while (k < 3) {
+        b = b + ronda_k(r, k);
+        k = k + 1;
+    }
+    if (b != 0) { mal = mal + 1; }
+}
+
+fn fin_files() {
+    let d: *u8 = IO_DATA as *u8;
+    let k: i64 = 0;
+    while (k < 3) {
+        let j: i64 = 0;
+        while (j < NFIN) {
+            d[j] = pat_fin(k, j) as u8;
+            j = j + 1;
+        }
+        set_name("fin", k);
+        if (syscall(6, NFIN) != 0) { mal = mal + 1; }
+        k = k + 1;
+    }
+}
+
+fn fsw_main() {
+    mal = 0;
+    set_name("modo", 0 - 1);
+    let n: i64 = syscall(7, 1);
+    let d: *u8 = IO_DATA as *u8;
+    let m: i64 = 0;
+    if (n == 1) { m = d[0] & 255; }
+    if (m == 110) {
+        let r: i64 = 0;
+        while (r < 300) {
+            ronda(r);
+            r = r + 1;
+        }
+        fin_files();
+        say("fsw fin rondas=300 mal=");
+        say_num(mal);
+        emit(10);
+        syscall(5, 0);
+    }
+    if (m == 119) {
+        let r2: i64 = 0;
+        while (1) {
+            ronda(r2);
+            r2 = r2 + 1;
+            if (r2 % 50 == 0) {
+                say("fsw ronda=");
+                say_num(r2);
+                say(" mal=");
+                say_num(mal);
+                emit(10);
+            }
+        }
+    }
+    say("fsw modo=");
+    say_num(n);
+    emit(10);
+    syscall(5, 1);
+}
+
+naked fn _start() {
+    fsw_main();
+    rax = 5;
+    rdi = 1;
+    syscall();
+    hlt();
+}

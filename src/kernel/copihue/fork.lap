@@ -658,6 +658,15 @@ fn fork_plant() -> i64 {
     if (n < 33 || n > 65568) { return exec_fail(9); }
     r = fs_write("wblk", exec_buf, n);
     if (r != 0) { return exec_fail(r); }
+    // SHELL-PREEMPT: fsw (AXE2, tests/qemu_shellpreempt_test.sh).
+    n = fsw_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    r = fs_write("fsw", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    n = falla_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    r = fs_write("falla", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
     puts("fork plant ok\n");
     return 0;
 }

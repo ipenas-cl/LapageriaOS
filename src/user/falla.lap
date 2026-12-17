@@ -1,0 +1,41 @@
+// falla: un proceso que muere por un fallo de anillo 3 sin tocar el fs ni la
+// tabla de zonas antes (SHELL-PREEMPT, tests/qemu_shellpreempt_test.sh). Se
+// compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o falla.axe falla.lap
+//
+// `fork plant` lo escribe en la raíz como falla. Dice `falla va`, gasta CPU en
+// anillo 3 hasta que su zona lleva 20 ticks cobrados (syscall 28, que no toma
+// candados) y escribe en la dirección 0x10: un #PF de anillo 3 que lo mata.
+// Si el shell tiene un candado en ese momento (`lock run`), el retiro espera a
+// que lo suelte (lock.lap, doom_reap).
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn falla_main() {
+    emit('f');
+    emit('a');
+    emit('l');
+    emit('l');
+    emit('a');
+    emit(' ');
+    emit('v');
+    emit('a');
+    emit(10);
+    while (syscall(28) < 20) {
+        cpu_pause();
+    }
+    let p: *u8 = 0x10 as *u8;
+    p[0] = 1;
+}
+
+naked fn _start() {
+    falla_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
