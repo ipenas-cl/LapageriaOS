@@ -60,6 +60,7 @@ import "tcphog_img.lap";
 import "tcpsnd_img.lap";
 import "httpd_img.lap";
 import "traza_img.lap";
+import "dtz_img.lap";
 import "udp.lap";
 import "tcp.lap";
 import "trace.lap";

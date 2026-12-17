@@ -29,8 +29,10 @@
 // tomado: el lector nunca ve uno a medio escribir. El registro es TrEv;
 // trace_layout exige 56 bytes y los campos en 0, 8, 16, 24, 32, 40 y 48.
 //
-// Desde anillo 3: syscall 23 (trace_ctl) y 24 (trace_read). Ver
-// docs/trace.md. El programa `traza` (src/user/traza.lap) las usa.
+// Desde anillo 3: syscall 23 (trace_ctl) y 24 (trace_read), solo la zona
+// global (zone_gate niega las dos a las demás zonas con TRACE_E_DENIED). Ver
+// docs/trace.md. Los programas `traza` (src/user/traza.lap) y `dtz`
+// (src/user/dtz.lap) las usan.
 
 //  0 sys-enter   1 sys-exit    2 switch      3 pf          4 pit
 //  5 pg-alloc    6 pg-free     7 blk-read    8 blk-write   9 net-rx
@@ -94,6 +96,8 @@ let volatile tr_fp_on: i64 = 0;
 let volatile tr_fp: i64 = 0;
 let volatile tr_fe_on: i64 = 0;
 let volatile tr_fe: i64 = 0;
+// Número leído por tr_parse_num (y máscara de tr_parse_evs).
+let tr_nv: i64 = 0;
 
 fn trace_save_if() {
     tr_fl_tmp = irq_save() as i64;
@@ -345,6 +349,223 @@ fn trace_reset() -> i64 {
     return 0;
 }
 
+// Un campo del estado (syscall 23 op 8). -22 si no existe; -16 si el anillo
+// está tomado.
+//   0 maestro  1 grabados  2 pisados (dropped)  3 anidados  4 filtrados
+//   5 usados   6 capacidad 7 sondas elegidas (máscara)
+//   8 banderas de filtro (1 zona, 2 pid, 4 sondas)  9 zona  10 pid  11 máscara
+fn tr_stat_field(f: i64) -> i64 {
+    if (f < 0 || f > 11) { return 0 - 22; }
+    if (f == 0) { return tr_on; }
+    if (f == 6) { return TR_RING; }
+    if (f == 7) {
+        let m = 0;
+        let i = 0;
+        while (i < TR_NPROBE) {
+            if (tr_want[i] != 0) { m = m | (1 << i); }
+            i = i + 1;
+        }
+        return m;
+    }
+    if (trace_lock() == 0) { return 0 - 16; }
+    let r = 0;
+    if (f == 1) { r = tr_total; }
+    if (f == 2) { r = tr_dropped; }
+    if (f == 3) { r = tr_nested; }
+    if (f == 4) { r = tr_filtered; }
+    if (f == 5) { r = tr_used; }
+    if (f == 8) { r = tr_fz_on | (tr_fp_on << 1) | (tr_fe_on << 2); }
+    if (f == 9) { r = tr_fz; }
+    if (f == 10) { r = tr_fp; }
+    if (f == 11) { r = tr_fe; }
+    trace_unlock();
+    return r;
+}
+
+fn tr_slug(c: i64) -> *u8 {
+    if (c == 0 - 22) { return "argumento"; }
+    if (c == 0 - 16) { return "ocupado"; }
+    if (c == TRACE_E_NOZONE) { return "zona-inexistente"; }
+    if (c == TRACE_E_NOPROBE) { return "sonda-inexistente"; }
+    if (c == TRACE_E_DENIED) { return "negado"; }
+    return "?";
+}
+
+// `trace fail <código> <nombre>`: un error del comando (no cambió nada).
+fn tr_fail(c: i64) -> i64 {
+    puts("trace fail ");
+    put_int(c);
+    putc(32);
+    puts(tr_slug(c));
+    putc(10);
+    return 0;
+}
+
+// Un número entero (con '-' opcional) en line desde pos, y nada más después.
+// Deja el valor en tr_nv; 0, o -22 si no es un número o sobra algo. Más de
+// 12 cifras es "enorme": el valor queda en 10^12 (no desborda).
+fn tr_parse_num(pos: i64) -> i64 {
+    while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
+    let neg = 0;
+    if (pos < line_len && line[pos] == '-') {
+        neg = 1;
+        pos = pos + 1;
+    }
+    let v = 0;
+    let nd = 0;
+    while (pos < line_len && line[pos] >= '0' && line[pos] <= '9') {
+        if (v < 1000000000000) { v = v * 10 + (line[pos] - '0'); }
+        nd = nd + 1;
+        pos = pos + 1;
+    }
+    if (nd == 0) { return 0 - 22; }
+    if (v > 1000000000000) { v = 1000000000000; }
+    while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
+    if (pos < line_len) { return 0 - 22; }
+    if (neg != 0) { v = 0 - v; }
+    tr_nv = v;
+    return 0;
+}
+
+// line[s..s+n] es el nombre de la sonda id.
+fn tr_tok_is(id: i64, s: i64, n: i64) -> i64 {
+    let name: *u8 = tr_name(id);
+    let i = 0;
+    while (i < n) {
+        if (name[i] == 0 || name[i] != line[s + i]) { return 0; }
+        i = i + 1;
+    }
+    return name[n] == 0;
+}
+
+// Lista de sondas separadas por coma (sin espacios) en line desde pos. Deja la
+// máscara en tr_nv. 0, -22 (vacía, un elemento vacío, algo después) o
+// TRACE_E_NOPROBE.
+fn tr_parse_evs(pos: i64) -> i64 {
+    while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
+    if (pos >= line_len) { return 0 - 22; }
+    let m = 0;
+    while (1) {
+        let s = pos;
+        while (pos < line_len && line[pos] != ',' && line[pos] != 32) { pos = pos + 1; }
+        let n = pos - s;
+        if (n == 0) { return 0 - 22; }
+        let found = 0 - 1;
+        let id = 0;
+        while (id < TR_NPROBE) {
+            if (found < 0 && tr_tok_is(id, s, n) != 0) { found = id; }
+            id = id + 1;
+        }
+        if (found < 0) { return TRACE_E_NOPROBE; }
+        m = m | (1 << found);
+        if (pos >= line_len || line[pos] != ',') { break; }
+        pos = pos + 1;
+    }
+    while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
+    if (pos < line_len) { return 0 - 22; }
+    tr_nv = m;
+    return 0;
+}
+
+// Máscara de sondas como lista de nombres separados por coma.
+fn tr_put_mask(m: i64) -> i64 {
+    let first = 1;
+    let i = 0;
+    while (i < TR_NPROBE) {
+        if (((m >> i) & 1) != 0) {
+            if (first == 0) { putc(','); }
+            puts(tr_name(i));
+            first = 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ` zone=<z|-> pid=<p|-> ev=<lista|->` (banderas, zona, pid y máscara, ya
+// leídos con el anillo tomado).
+fn tr_put_filter(fl: i64, z: i64, p: i64, ev: i64) -> i64 {
+    puts(" zone=");
+    if ((fl & 1) != 0) { put_int(z); } else { putc('-'); }
+    puts(" pid=");
+    if ((fl & 2) != 0) { put_int(p); } else { putc('-'); }
+    puts(" ev=");
+    if ((fl & 4) != 0) { tr_put_mask(ev); } else { putc('-'); }
+    return 0;
+}
+
+// `trace filter zone=<z|-> pid=<p|-> ev=<lista|->`
+fn trace_filter_show() -> i64 {
+    if (trace_lock() == 0) { return tr_fail(0 - 16); }
+    let fl = tr_fz_on | (tr_fp_on << 1) | (tr_fe_on << 2);
+    let z = tr_fz;
+    let p = tr_fp;
+    let ev = tr_fe;
+    trace_unlock();
+    puts("trace filter");
+    tr_put_filter(fl, z, p, ev);
+    putc(10);
+    return 0;
+}
+
+// trace filter [off | zone <n> | pid <n> | ev <sonda,sonda,...>]
+fn trace_filter(pos: i64) -> i64 {
+    pos = tr_word_at(pos);
+    if (tr_word[0] == 0) { return trace_filter_show(); }
+    let r = 0 - 22;
+    if (tr_is("off") != 0) {
+        while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
+        if (pos < line_len) { return tr_fail(0 - 22); }
+        r = tr_filter_set(0, 0);
+    } else if (tr_is("zone") != 0) {
+        r = tr_parse_num(pos);
+        if (r == 0) { r = tr_filter_set(1, tr_nv); }
+    } else if (tr_is("pid") != 0) {
+        r = tr_parse_num(pos);
+        if (r == 0) { r = tr_filter_set(2, tr_nv); }
+    } else if (tr_is("ev") != 0) {
+        r = tr_parse_evs(pos);
+        if (r == 0) { r = tr_filter_set(3, tr_nv); }
+    }
+    if (r != 0) { return tr_fail(r); }
+    return trace_filter_show();
+}
+
+// trace stat: una línea.
+//   trace stat <on|off> rec=<grabados> dropped=<pisados> nested=<anidados>
+//     filtered=<filtrados> used=<usados>/<capacidad> zone=.. pid=.. ev=..
+fn trace_stat() -> i64 {
+    if (trace_lock() == 0) { return tr_fail(0 - 16); }
+    let on = tr_on;
+    let total = tr_total;
+    let dropped = tr_dropped;
+    let nested = tr_nested;
+    let filtered = tr_filtered;
+    let used = tr_used;
+    let fl = tr_fz_on | (tr_fp_on << 1) | (tr_fe_on << 2);
+    let z = tr_fz;
+    let p = tr_fp;
+    let ev = tr_fe;
+    trace_unlock();
+    puts("trace stat ");
+    if (on != 0) { puts("on"); } else { puts("off"); }
+    puts(" rec=");
+    put_int(total);
+    puts(" dropped=");
+    put_int(dropped);
+    puts(" nested=");
+    put_int(nested);
+    puts(" filtered=");
+    put_int(filtered);
+    puts(" used=");
+    put_int(used);
+    putc('/');
+    put_int(TR_RING);
+    tr_put_filter(fl, z, p, ev);
+    putc(10);
+    return 0;
+}
+
 fn trace_clear() -> i64 {
     if (trace_reset() != 0) {
         puts("trace busy\n");
@@ -522,19 +743,26 @@ fn trace_set(on: i64) -> i64 {
 }
 
 // ---- Syscalls 23 y 24 (anillo 3) ----------------------------------
+// DTRACE-01: solo la zona global. zone_gate (zone.lap) niega la 23 y la 24 a
+// cualquier otra zona con TRACE_E_DENIED antes de llegar aquí, tenga o no la
+// syscall en su máscara, y deja zone-deny con b = 5. La comprobación de abajo
+// es la misma, por si alguien llama sin pasar por zone_gate. (En OB-01 una
+// zona leía sus propios eventos y la 23 op 4 y 5; lo demás daba -1.)
 
 // 23 trace_ctl(op, a, b)
-//   0 set    a = sonda (255 = todas), b = 0/1       -> 0
-//   1 get    a = sonda                              -> (contador << 1) | encendida
-//   2 clear                                         -> 0
-//   3 info                                          -> usados | (pisados << 16)
-//   4 nprobes                                       -> 21
-//   5 name   a = sonda, b = puntero de escritura de 16 bytes -> largo
-// Errores: -22 argumento, -14 puntero, -16 anillo tomado.
+//   0 set     a = sonda (255 = todas), b = 0 la deja, otro la elige -> 0
+//   1 get     a = sonda                              -> (contador << 1) | elegida
+//   2 clear                                          -> 0
+//   3 info                                           -> usados | (pisados << 16)
+//   4 nprobes                                        -> 21
+//   5 name    a = sonda, b = puntero de escritura de 16 bytes -> largo
+//   6 maestro a = 0 apaga, 1 prende                  -> 0
+//   7 filtro  a = 0 quita todos, 1 zona b, 2 pid b, 3 máscara de sondas b -> 0
+//   8 estado  a = campo (tr_stat_field)              -> valor
+// Errores: -22 argumento u operación, -14 puntero, -16 anillo tomado,
+// TRACE_E_NOPROBE, TRACE_E_NOZONE; desde otra zona, TRACE_E_DENIED.
 fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
-    // Las sondas, el anillo y los contadores son de todos: una zona que
-    // no es la global solo puede preguntar cuántas sondas hay y sus nombres.
-    if (zone_caller() != 0 && op != 4 && op != 5) { return zone_other_denied(23); }
+    if (zone_caller() != 0) { return TRACE_E_DENIED; }
     if (op == 0) {
         if (a == 255) {
             let i = 0;
@@ -545,13 +773,13 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
             tr_recompute();
             return 0;
         }
-        if (a < 0 || a >= TR_NPROBE) { return 0 - 22; }
+        if (a < 0 || a >= TR_NPROBE) { return TRACE_E_NOPROBE; }
         if (b != 0) { tr_want[a] = 1; } else { tr_want[a] = 0; }
         tr_recompute();
         return 0;
     }
     if (op == 1) {
-        if (a < 0 || a >= TR_NPROBE) { return 0 - 22; }
+        if (a < 0 || a >= TR_NPROBE) { return TRACE_E_NOPROBE; }
         return (tr_count[a] << 1) | tr_want[a];
     }
     if (op == 2) { return trace_reset(); }
@@ -563,9 +791,11 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
         return r;
     }
     if (op == 4) { return TR_NPROBE; }
+    if (op == 6) { return tr_master(a); }
     if (op == 7) { return tr_filter_set(a, b); }
+    if (op == 8) { return tr_stat_field(a); }
     if (op == 5) {
-        if (a < 0 || a >= TR_NPROBE) { return 0 - 22; }
+        if (a < 0 || a >= TR_NPROBE) { return TRACE_E_NOPROBE; }
         if (uptr_range_ok(b, 16, 1) == 0) { return 0 - 14; }
         let s: *u8 = tr_name(a);
         let d: *u8 = b as *u8;
@@ -594,23 +824,21 @@ fn tr_match(s: i64, sel: i64) -> i64 {
 }
 
 // 24 trace_read(buf, max, sel): copia a buf hasta max (1..32) registros
-// que pasan el filtro sel, los más nuevos, del más viejo al más nuevo.
-// Cada registro son 7 i64: tick, sonda, pid, zona, a, b, tsc (56 bytes).
-// Devuelve cuántos. buf tiene que caer en las páginas de escritura del
-// proceso (como UDP y TCP). -22 argumento, -14 puntero, -16 tomado.
+// que pasan el selector sel (al leer; el filtro del kernel ya actuó al
+// grabar), los más nuevos, del más viejo al más nuevo. Cada registro son
+// 7 i64: tick, sonda, pid, zona, a, b, tsc (56 bytes). Devuelve cuántos.
+// buf tiene que caer en las páginas de escritura del proceso (como UDP y
+// TCP); solo se copian registros del anillo. -22 argumento (max fuera de
+// 1..32, sel negativo o con bits sobre el 39), TRACE_E_NOPROBE (sonda del
+// selector > 20), TRACE_E_NOZONE (zona del selector > 7), -14 puntero, -16
+// tomado; desde otra zona, TRACE_E_DENIED.
 fn trace_sys_read(buf: i64, max: i64, sel: i64) -> i64 {
-    if (max < 1 || max > 32) { return 0 - 22; }
-    if (sel < 0) { return 0 - 22; }
+    if (zone_caller() != 0) { return TRACE_E_DENIED; }
+    if (max < 1 || max > TR_CHUNK) { return 0 - 22; }
+    if (sel < 0 || (sel >> 40) != 0) { return 0 - 22; }
+    if ((sel & 255) > TR_NPROBE) { return TRACE_E_NOPROBE; }
+    if (((sel >> 8) & 255) > 8) { return TRACE_E_NOZONE; }
     if (uptr_range_ok(buf, max * 56, 1) == 0) { return 0 - 14; }
-    // Una zona que no es la global solo ve los eventos de su zona: el
-    // filtro de zona es el suyo y pedir el de otra se niega. El pid de
-    // otra zona no encuentra nada.
-    let zc = zone_caller();
-    if (zc != 0) {
-        let zs = (sel >> 8) & 255;
-        if (zs != 0 && zs != zc + 1) { return zone_other_denied(24); }
-        sel = (sel - (sel & 0xFF00)) | ((zc + 1) << 8);
-    }
     if (trace_lock() == 0) { return 0 - 16; }
     let end = tr_total;
     let first = end - tr_used;
@@ -654,11 +882,16 @@ fn trace_sys_read(buf: i64, max: i64, sel: i64) -> i64 {
 
 // ---- Shell ---------------------------------------------------------
 
-// `trace plant`: escribe el programa traza en el disco.
+// `trace plant`: escribe en el disco los programas traza y dtz (DTRACE-01,
+// src/user/dtz.lap, tests/qemu_dtrace_test.sh).
 fn trace_plant() -> i64 {
     let n = traza_fill(exec_buf);
     if (n < 16 || n > 4096) { return exec_fail(9); }
     let r = fs_write("traza", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    n = dtz_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    r = fs_write("dtz", exec_buf, n);
     if (r != 0) { return exec_fail(r); }
     puts("trace plant ok\n");
     return 0;
@@ -751,6 +984,8 @@ fn cmd_traza() -> i64 {
     return exec_run();
 }
 
+// trace [ls | count | clear | plant | stat | dump [n] | on [sonda] |
+//        off [sonda] | filter [off | zone <n> | pid <n> | ev <s,s,...>]]
 fn cmd_trace() -> i64 {
     if (trace_layout() == 0) {
         puts("trace layout\n");
@@ -761,11 +996,17 @@ fn cmd_trace() -> i64 {
     if (tr_is("count") != 0) { return trace_count(); }
     if (tr_is("clear") != 0) { return trace_clear(); }
     if (tr_is("plant") != 0) { return trace_plant(); }
+    if (tr_is("stat") != 0) { return trace_stat(); }
+    if (tr_is("filter") != 0) { return trace_filter(pos); }
     if (tr_is("dump") != 0) {
         while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
         if (pos >= line_len) { return trace_dump(0); }
-        parse_pos = pos;
-        return trace_dump(parse_int());
+        // n entero >= 1; más que los que hay da todos. 0, negativo o algo
+        // que no es un número: -22 (antes, 0 o negativo daban todo).
+        let r = tr_parse_num(pos);
+        if (r != 0) { return tr_fail(r); }
+        if (tr_nv <= 0) { return tr_fail(0 - 22); }
+        return trace_dump(tr_nv);
     }
     if (tr_is("on") != 0 || tr_is("off") != 0) {
         let on = tr_is("on");

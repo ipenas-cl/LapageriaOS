@@ -160,7 +160,8 @@ fn c23(op: i64, a: i64, b: i64, e: i64) -> i64 {
     return 0;
 }
 
-// Punteros y argumentos malos: -14 (puntero) y -22 (argumento).
+// Punteros y argumentos malos: -14 (puntero), -22 (argumento) y -72 (sonda
+// inexistente, TRACE_E_NOPROBE, DTRACE-01).
 fn do_ptr() {
     let ok: i64 = 1;
     ok = ok & c24(0xFFFFFFFF80400000, 1, 0, 14);
@@ -176,8 +177,8 @@ fn do_ptr() {
     ok = ok & c23(5, 0, 0xFFFFFFFF80400000, 14);
     ok = ok & c23(5, 0, 0x400000, 14);
     ok = ok & c23(5, 0, 0x401FF8, 14);
-    ok = ok & c23(5, 99, 0x401700, 22);
-    ok = ok & c23(0, 20, 1, 22);
+    ok = ok & c23(5, 99, 0x401700, 72);
+    ok = ok & c23(0, 21, 1, 72);
     ok = ok & c23(9, 0, 0, 22);
     if (syscall(24, 0x401000, 1, 0) < 0) { ok = 0; }
     if (ok == 1) { say8(0x0a6b6f20727470); }
@@ -185,7 +186,8 @@ fn do_ptr() {
 }
 
 // El proceso (zona 0) se pasa a la zona t con la syscall 9 y de ahí pide
-// la syscall 23, que la máscara de la zona niega: «traza zone 0 deny -1».
+// la syscall 23, que el kernel niega a toda zona no global con -70
+// (TRACE_E_DENIED, DTRACE-01; antes la máscara, -1): «traza zone 0 deny -70».
 fn do_zone(t: i64) {
     let r: i64 = syscall(9, t);
     let d: i64 = syscall(23, 4, 0, 0);

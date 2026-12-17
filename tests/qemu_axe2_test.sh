@@ -315,19 +315,19 @@ echo "ok   control: escribir la segunda página de atk2 (datos) funciona; solo e
 
 # Punteros de usuario malos en una syscall: se niegan con -14, nadie muere y el
 # texto queda igual; los rangos válidos que cruzan de datos a bss funcionan.
-# La syscall 23 (trace_ctl, op 5, escribe 16 bytes en el puntero) está fuera de
-# la máscara de una zona nueva: `zone trace k` la agrega.
-typewait "zone trace k" 100
-has "zone trace ok" || fail "zone trace k: $(since 'zone trace k')"
-typewait "fs write /zonas/k/q p" 100
+# La syscall 23 (trace_ctl, op 5, escribe 16 bytes en el puntero) es solo de la
+# zona global desde DTRACE-01 (una zona recibe -70 antes de mirar el puntero):
+# este ataque corre en la global, con `exec atk2` y el modo en /q. Antes corría
+# en la zona k con `zone trace k`, que ya no existe.
+typewait "fs write q p" 100
 off=$(wc -c < "$SERIAL" | tr -d ' ')
-typewait "zone exec k atk2" 300
+typewait "exec atk2" 300
 win=$(tail -c +$((off + 1)) "$SERIAL" | tr -d '\r')
 printf '%s\n' "$win" | grep -qx 'atk2 p' || fail "pointer attack did not start: $win"
 printf '%s\n' "$win" | grep -qx 'atk2 ptr denied' || fail "syscall con punteros malos de un AXE2 no se negó todo: $win"
 printf '%s\n' "$win" | grep -q 'atk2 survived' && fail "un puntero malo se aceptó: $win"
 printf '%s\n' "$win" | grep -q 'user killed' && fail "pointer attack faulted: el kernel tocó una dirección mala?: $win"
-printf '%s\n' "$win" | grep -qx 'zone exec ok' || fail "pointer attack no terminó: $win"
+printf '%s\n' "$win" | grep -qx 'exec ok' || fail "pointer attack no terminó: $win"
 echo "ok   punteros malos (texto, hueco, fin de imagen, tope de pila, kernel, enormes) negados con -14 en un AXE2; los rangos válidos cruzan de página"
 
 # Nada quedó tomado y todo sigue en pie.

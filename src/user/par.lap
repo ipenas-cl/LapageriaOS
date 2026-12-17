@@ -6,11 +6,11 @@
 //   'y' cede la CPU 6 veces (syscall 4) y sale. Cada cesión es un cambio de
 //       contexto entre zonas distintas (OB-02).
 //   'w' cede hasta 200 veces; espera a que otro lo mate.
-//   'c' dos zonas distintas, ninguna global. Intenta ver (25), señalar (26)
-//       y tracear (23, 24) a la otra, y hace lo permitido con la propia.
+//   'c' dos zonas distintas, ninguna global. Intenta ver (25) y señalar (26)
+//       a la otra, y tracear (23, 24), la propia y la otra: todo -70.
 //   's' la misma zona dos veces. El pid 1 espera la marca del pid 2 (su
-//       archivo r2, por polling con cesión), y recién entonces ve, lee la
-//       traza y lo mata; el pid 2 solo ve al pid 1 y deja la marca.
+//       archivo r2, por polling con cesión), y recién entonces lo ve, intenta
+//       leer la traza (-70) y lo mata; el pid 2 solo ve al pid 1 y deja la marca.
 //   'd' la global (pid 1) destruye la zona dz mientras vive el pid 2: busy, mata, ok, ya no está.
 //   'g' la zona global contra una zona normal (pid 1 global): ve, lee la
 //       traza de la otra zona y la mata.
@@ -64,6 +64,13 @@ fn zones_are(n: i64, z: i64) -> i64 {
     return 1;
 }
 
+// DTRACE-01: el trazador es solo de la zona global; toda 23 y 24 desde una
+// zona da -70 (TRACE_E_DENIED). Antes (OB-01) leía su propia traza y la 23
+// op 4 y 5, y lo demás daba -1.
+fn dn(r: i64) -> i64 {
+    return r == 0 - 70;
+}
+
 fn do_c(s: i64) {
     let pid: i64 = (s >> 8) & 255;
     let own: i64 = (s >> 4) & 15;
@@ -73,18 +80,17 @@ fn do_c(s: i64) {
     yields(1);
     ck(1, syscall(25, o) == 0 - 3);
     ck(2, syscall(26, o) == 0 - 3);
-    ck(3, rd((f + 1) << 8) == 0 - 1);
-    ck(4, rd((own + 1) << 8) >= 0);
+    ck(3, dn(rd((f + 1) << 8)));
+    ck(4, dn(rd((own + 1) << 8)));
     yields(3);
-    let n: i64 = rd(0);
-    ck(5, n >= 1 && zones_are(n, own) == 1);
-    ck(6, syscall(23, 0, 255, 0) == 0 - 1);
-    ck(7, syscall(23, 2, 0, 0) == 0 - 1);
-    ck(8, syscall(23, 3, 0, 0) == 0 - 1);
-    ck(9, syscall(23, 1, 0, 0) == 0 - 1);
-    ck(10, syscall(23, 4, 0, 0) == 20);
-    ck(11, syscall(23, 5, 0, 0x401700) >= 0);
-    ck(12, rd((o + 1) << 16) == 0);
+    ck(5, dn(rd(0)));
+    ck(6, dn(syscall(23, 0, 255, 0)));
+    ck(7, dn(syscall(23, 2, 0, 0)));
+    ck(8, dn(syscall(23, 3, 0, 0)));
+    ck(9, dn(syscall(23, 1, 0, 0)));
+    ck(10, dn(syscall(23, 4, 0, 0)));
+    ck(11, dn(syscall(23, 5, 0, 0x401700)));
+    ck(12, dn(rd((o + 1) << 16)));
     put_result(pid, 13);
     yields(200);
 }
@@ -123,8 +129,7 @@ fn do_s(s: i64) {
     ck(0, s >= 0 && marked == 1);
     let t: i64 = syscall(25, 2);
     ck(1, t >= 0 && ((t >> 4) & 15) == own);
-    let n: i64 = rd(0);
-    ck(2, n >= 1 && zones_are(n, own) == 1);
+    ck(2, dn(rd(0)));
     ck(3, syscall(26, 2) == 0);
     ck(4, syscall(25, 2) == 0 - 3);
     ck(5, syscall(26, 1) == 0 - 22);
