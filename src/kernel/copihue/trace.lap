@@ -4,18 +4,28 @@
 // llamador solo compara el indicador: no entra a trace_hit. Cada una
 // se prende y se apaga sola.
 //
-// El anillo es fijo, 64 registros (potencia de 2), sin asignación.
-// Cada registro guarda tick, id de sonda, proceso, zona, dos
-// argumentos y la marca de ciclos (rdtsc). Al llenarse pisa el más viejo y sube `tr_lost`.
+// DTRACE-01: el anillo es fijo, TR_RING = 1024 registros (potencia de 2) en
+// la .bss, sin asignación. Cada registro guarda tick, id de sonda, proceso,
+// zona, dos argumentos y la marca de ciclos (rdtsc). El registro número s
+// (desde el último clear) va en la ranura s & 1023. Contadores, cada uno con
+// un solo significado:
+//   tr_total     grabados (entraron al anillo) desde el último clear
+//   tr_dropped   pisados por desborde: el anillo estaba lleno y un registro
+//                nuevo pisó al más viejo
+//   tr_nested    perdidos por anidamiento: el anillo ya estaba tomado (o la pila
+//                de flags llena) y el evento no se escribió
+// tr_used = min(tr_total, TR_RING), y tr_dropped = tr_total - tr_used. El
+// `tr_lost` de OB-01 sumaba los pisados y los anidados.
 //
 // Dentro de una interrupción no se puede hacer sti() a ciegas: el
 // syscall llega con IF en 0 (SFMASK) y el PIT también. trace_save_if
 // es irq_save() (lee RFLAGS y hace cli) y trace_restore_if es
 // irq_restore con esos flags. Un anidamiento (una #PF en
 // medio del registro) deja los flags en una pila corta y, si el
-// anillo ya está tomado, cuenta el evento como perdido y sale. No
-// hay espera: no se cuelga. El registro es TrEv; trace_layout exige
-// 56 bytes y los campos en 0, 8, 16, 24, 32, 40 y 48.
+// anillo ya está tomado, cuenta el evento en tr_nested y sale. No
+// hay espera: no se cuelga. Todo registro se escribe y se lee con el anillo
+// tomado: el lector nunca ve uno a medio escribir. El registro es TrEv;
+// trace_layout exige 56 bytes y los campos en 0, 8, 16, 24, 32, 40 y 48.
 //
 // Desde anillo 3: syscall 23 (trace_ctl) y 24 (trace_read). Ver
 // docs/trace.md. El programa `traza` (src/user/traza.lap) las usa.
@@ -24,6 +34,11 @@
 //  5 pg-alloc    6 pg-free     7 blk-read    8 blk-write   9 net-rx
 // 10 net-tx     11 irq-kbd    12 irq-net    13 udp-rx     14 udp-tx
 // 15 tcp-state  16 tcp-retx   17 tcp-rst    18 zone-switch 19 zone-deny
+// Registros del anillo (potencia de 2; la ranura es s & 1023, TR_RING - 1).
+const TR_RING = 1024;
+// Registros que se copian de una vez con el anillo tomado (dump y syscall 24).
+const TR_CHUNK = 32;
+
 struct TrEv {
     time: i64,
     id: i64,
@@ -34,19 +49,23 @@ struct TrEv {
     tsc: i64
 }
 
-let tr_ring: [TrEv; 64];
+let tr_ring: [TrEv; TR_RING];
 let tr_en: [i64; 20];
 let tr_count: [i64; 20];
-let tr_show: [i64; 448];
+// Copia de trabajo, hecha con el anillo tomado: TR_CHUNK registros de 7 i64.
+let tr_show: [i64; 224];
 let tr_word: [u8; 16];
 let tr_req: [u8; 8];
 let tr_fl_stk: [i64; 4];
 let volatile tr_fl_tmp: i64 = 0;
 let volatile tr_fl_sp: i64 = 0;
 let volatile tr_busy: i64 = 0;
-let volatile tr_head: i64 = 0;
+let volatile tr_total: i64 = 0;
 let volatile tr_used: i64 = 0;
-let volatile tr_lost: i64 = 0;
+let volatile tr_dropped: i64 = 0;
+let volatile tr_nested: i64 = 0;
+// Sube en cada clear: un dump en curso ve que el anillo se vació.
+let volatile tr_gen: i64 = 0;
 
 fn trace_save_if() {
     tr_fl_tmp = irq_save() as i64;
@@ -65,18 +84,18 @@ fn trace_unlock_flags() -> i64 {
 }
 
 // Deja el anillo tomado y las IRQ como estaban. 0 = no se pudo: el
-// evento ya quedó en tr_lost y las IRQ volvieron a su estado.
+// evento ya quedó en tr_nested y las IRQ volvieron a su estado.
 fn trace_lock() -> i64 {
     trace_save_if();
     if (tr_fl_sp >= 4) {
-        tr_lost = tr_lost + 1;
+        tr_nested = tr_nested + 1;
         trace_restore_if();
         return 0;
     }
     tr_fl_stk[tr_fl_sp] = tr_fl_tmp;
     tr_fl_sp = tr_fl_sp + 1;
     if (tr_busy != 0) {
-        tr_lost = tr_lost + 1;
+        tr_nested = tr_nested + 1;
         trace_unlock_flags();
         return 0;
     }
@@ -107,8 +126,7 @@ fn trace_hit_z(id: i64, pid: i64, zone: i64, a0: i64, a1: i64) -> i64 {
     if (tr_en[id] == 0) { return 0; }
     if (trace_lock() == 0) { return 0; }
     tr_count[id] = tr_count[id] + 1;
-    let slot = tr_head & 63;
-    let e: *TrEv = &tr_ring[slot];
+    let e: *TrEv = &tr_ring[tr_total & 1023];
     e->time = ticks;
     e->id = id;
     e->pid = pid;
@@ -116,9 +134,9 @@ fn trace_hit_z(id: i64, pid: i64, zone: i64, a0: i64, a1: i64) -> i64 {
     e->a0 = a0;
     e->a1 = a1;
     e->tsc = rdtsc() as i64;
-    tr_head = (slot + 1) & 63;
-    if (tr_used < 64) { tr_used = tr_used + 1; }
-    else { tr_lost = tr_lost + 1; }
+    tr_total = tr_total + 1;
+    if (tr_used < TR_RING) { tr_used = tr_used + 1; }
+    else { tr_dropped = tr_dropped + 1; }
     trace_unlock();
     return 0;
 }
@@ -194,12 +212,15 @@ fn tr_word_at(pos: i64) -> i64 {
     return pos;
 }
 
-// Vacía el anillo, los perdidos y los contadores. 0 si lo hizo.
+// Vacía el anillo y los contadores (grabados, pisados, anidados y por
+// sonda). 0 si lo hizo.
 fn trace_reset() -> i64 {
     if (trace_lock() == 0) { return 0 - 16; }
-    tr_head = 0;
+    tr_total = 0;
     tr_used = 0;
-    tr_lost = 0;
+    tr_dropped = 0;
+    tr_nested = 0;
+    tr_gen = tr_gen + 1;
     let i = 0;
     while (i < 20) {
         tr_count[i] = 0;
@@ -223,7 +244,7 @@ fn trace_ls() -> i64 {
         puts("trace busy\n");
         return 0;
     }
-    let lost = tr_lost;
+    let lost = tr_dropped;
     let i = 0;
     while (i < 20) {
         tr_show[i] = tr_count[i];
@@ -254,7 +275,7 @@ fn trace_count() -> i64 {
         puts("trace busy\n");
         return 0;
     }
-    let lost = tr_lost;
+    let lost = tr_dropped;
     let i = 0;
     while (i < 20) {
         tr_show[i] = tr_count[i];
@@ -276,59 +297,94 @@ fn trace_count() -> i64 {
     return 0;
 }
 
+// Copia a tr_show hasta TR_CHUNK registros desde el número s (que tiene que
+// estar en el anillo: tr_total - tr_used <= s) sin pasar de end, con el anillo
+// tomado. Devuelve cuántos.
+fn tr_copy(s: i64, end: i64) -> i64 {
+    let k = 0;
+    while (k < TR_CHUNK && s < end) {
+        let e: *TrEv = &tr_ring[s & 1023];
+        tr_show[k * 7] = e->time;
+        tr_show[k * 7 + 1] = e->id;
+        tr_show[k * 7 + 2] = e->pid;
+        tr_show[k * 7 + 3] = e->zone;
+        tr_show[k * 7 + 4] = e->a0;
+        tr_show[k * 7 + 5] = e->a1;
+        tr_show[k * 7 + 6] = e->tsc;
+        k = k + 1;
+        s = s + 1;
+    }
+    return k;
+}
+
+// trace dump [n]: los últimos n registros (n = 0: todos), del más viejo al más
+// nuevo. Se copian de a TR_CHUNK con el anillo tomado y se imprimen con el
+// anillo libre (las sondas siguen grabando). Si mientras tanto el desborde pisó
+// alguno que faltaba imprimir, se saltan y se dice cuántos
+// (`trace dump skipped <k>`); si alguien vació el anillo, `trace dump cleared`.
+// `lost` (nombre de OB-01) es tr_dropped.
 fn trace_dump(n: i64) -> i64 {
     if (trace_lock() == 0) {
         puts("trace busy\n");
         return 0;
     }
+    let end = tr_total;
     let used = tr_used;
-    let lost = tr_lost;
-    if (used < 0) { used = 0; }
-    if (used > 64) { used = 64; }
-    if (n <= 0 || n > used) { n = used; }
-    let idx = 0;
-    if (used == 64) { idx = tr_head & 63; }
-    let skip = used - n;
-    let s = 0;
-    while (s < skip) {
-        idx = (idx + 1) & 63;
-        s = s + 1;
-    }
-    let k = 0;
-    while (k < n) {
-        tr_show[k * 7] = tr_ring[idx].time;
-        tr_show[k * 7 + 1] = tr_ring[idx].id;
-        tr_show[k * 7 + 2] = tr_ring[idx].pid;
-        tr_show[k * 7 + 3] = tr_ring[idx].a0;
-        tr_show[k * 7 + 4] = tr_ring[idx].a1;
-        tr_show[k * 7 + 5] = tr_ring[idx].zone;
-        tr_show[k * 7 + 6] = tr_ring[idx].tsc;
-        idx = (idx + 1) & 63;
-        k = k + 1;
-    }
+    let lost = tr_dropped;
+    let gen = tr_gen;
     trace_unlock();
+    if (n <= 0 || n > used) { n = used; }
+    let s = end - n;
+    let shown = 0;
+    let skipped = 0;
     puts("trace begin\n");
-    k = 0;
-    while (k < n) {
-        puts("t ");
-        put_int(tr_show[k * 7]);
-        putc(32);
-        puts(tr_name(tr_show[k * 7 + 1]));
-        puts(" pid ");
-        put_int(tr_show[k * 7 + 2]);
-        puts(" a ");
-        put_int(tr_show[k * 7 + 3]);
-        puts(" b ");
-        put_int(tr_show[k * 7 + 4]);
-        puts(" z ");
-        put_int(tr_show[k * 7 + 5]);
-        puts(" c ");
-        put_int(tr_show[k * 7 + 6]);
+    while (s < end) {
+        if (trace_lock() == 0) {
+            puts("trace busy\n");
+            break;
+        }
+        if (tr_gen != gen) {
+            trace_unlock();
+            puts("trace dump cleared\n");
+            break;
+        }
+        let oldest = tr_total - tr_used;
+        if (s < oldest) {
+            if (oldest > end) { oldest = end; }
+            skipped = skipped + (oldest - s);
+            s = oldest;
+        }
+        let k = tr_copy(s, end);
+        trace_unlock();
+        s = s + k;
+        let i = 0;
+        while (i < k) {
+            puts("t ");
+            put_int(tr_show[i * 7]);
+            putc(32);
+            puts(tr_name(tr_show[i * 7 + 1]));
+            puts(" pid ");
+            put_int(tr_show[i * 7 + 2]);
+            puts(" a ");
+            put_int(tr_show[i * 7 + 4]);
+            puts(" b ");
+            put_int(tr_show[i * 7 + 5]);
+            puts(" z ");
+            put_int(tr_show[i * 7 + 3]);
+            puts(" c ");
+            put_int(tr_show[i * 7 + 6]);
+            putc(10);
+            i = i + 1;
+        }
+        shown = shown + k;
+    }
+    if (skipped > 0) {
+        puts("trace dump skipped ");
+        put_int(skipped);
         putc(10);
-        k = k + 1;
     }
     puts("trace end n ");
-    put_int(n);
+    put_int(shown);
     puts(" lost ");
     put_int(lost);
     putc(10);
@@ -355,7 +411,7 @@ fn trace_set(on: i64) -> i64 {
 //   0 set    a = sonda (255 = todas), b = 0/1       -> 0
 //   1 get    a = sonda                              -> (contador << 1) | encendida
 //   2 clear                                         -> 0
-//   3 info                                          -> usados | (perdidos << 8)
+//   3 info                                          -> usados | (pisados << 16)
 //   4 nprobes                                       -> 20
 //   5 name   a = sonda, b = puntero de escritura de 16 bytes -> largo
 // Errores: -22 argumento, -14 puntero, -16 anillo tomado.
@@ -383,7 +439,8 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
     if (op == 2) { return trace_reset(); }
     if (op == 3) {
         if (trace_lock() == 0) { return 0 - 16; }
-        let r = tr_used | (tr_lost << 8);
+        // DTRACE-01: << 16 (antes << 8): 1024 usados no caben en 8 bits.
+        let r = tr_used | (tr_dropped << 16);
         trace_unlock();
         return r;
     }
@@ -404,15 +461,16 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
     return 0 - 22;
 }
 
-// El registro slot pasa el filtro sel: bits 0..7 sonda + 1, bits 8..15
-// zona + 1, bits 16..39 pid + 1. Un campo en 0 no filtra.
-fn tr_match(slot: i64, sel: i64) -> i64 {
-    let e = sel & 255;
-    if (e != 0 && tr_ring[slot].id != e - 1) { return 0; }
+// El registro número s pasa el selector sel: bits 0..7 sonda + 1, bits 8..15
+// zona + 1, bits 16..39 pid + 1. Un campo en 0 no filtra. Con el anillo tomado.
+fn tr_match(s: i64, sel: i64) -> i64 {
+    let e: *TrEv = &tr_ring[s & 1023];
+    let p = sel & 255;
+    if (p != 0 && e->id != p - 1) { return 0; }
     let z = (sel >> 8) & 255;
-    if (z != 0 && tr_ring[slot].zone != z - 1) { return 0; }
-    let p = (sel >> 16) & 0xFFFFFF;
-    if (p != 0 && tr_ring[slot].pid != p - 1) { return 0; }
+    if (z != 0 && e->zone != z - 1) { return 0; }
+    let d = (sel >> 16) & 0xFFFFFF;
+    if (d != 0 && e->pid != d - 1) { return 0; }
     return 1;
 }
 
@@ -435,40 +493,35 @@ fn trace_sys_read(buf: i64, max: i64, sel: i64) -> i64 {
         sel = (sel - (sel & 0xFF00)) | ((zc + 1) << 8);
     }
     if (trace_lock() == 0) { return 0 - 16; }
-    let used = tr_used;
-    if (used > 64) { used = 64; }
-    let first = 0;
-    if (used == 64) { first = tr_head & 63; }
+    let end = tr_total;
+    let first = end - tr_used;
     let m = 0;
-    let i = 0;
-    let k = first;
-    while (i < used) {
-        m = m + tr_match(k, sel);
-        k = (k + 1) & 63;
-        i = i + 1;
+    let s = first;
+    while (s < end) {
+        m = m + tr_match(s, sel);
+        s = s + 1;
     }
     let skip = m - max;
     if (skip < 0) { skip = 0; }
     let out = 0;
     let seen = 0;
-    i = 0;
-    k = first;
-    while (i < used) {
-        if (tr_match(k, sel) != 0) {
+    s = first;
+    while (s < end) {
+        if (tr_match(s, sel) != 0) {
             if (seen >= skip) {
-                tr_show[out * 7] = tr_ring[k].time;
-                tr_show[out * 7 + 1] = tr_ring[k].id;
-                tr_show[out * 7 + 2] = tr_ring[k].pid;
-                tr_show[out * 7 + 3] = tr_ring[k].zone;
-                tr_show[out * 7 + 4] = tr_ring[k].a0;
-                tr_show[out * 7 + 5] = tr_ring[k].a1;
-                tr_show[out * 7 + 6] = tr_ring[k].tsc;
+                let e: *TrEv = &tr_ring[s & 1023];
+                tr_show[out * 7] = e->time;
+                tr_show[out * 7 + 1] = e->id;
+                tr_show[out * 7 + 2] = e->pid;
+                tr_show[out * 7 + 3] = e->zone;
+                tr_show[out * 7 + 4] = e->a0;
+                tr_show[out * 7 + 5] = e->a1;
+                tr_show[out * 7 + 6] = e->tsc;
                 out = out + 1;
             }
             seen = seen + 1;
         }
-        k = (k + 1) & 63;
-        i = i + 1;
+        s = s + 1;
     }
     trace_unlock();
     let dst: *i64 = buf as *i64;
