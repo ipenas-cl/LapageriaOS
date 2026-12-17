@@ -7,13 +7,15 @@
 # (bien) y '0' (mal) por cada intento:
 #
 #   c  zonas za y zb: proc_stat (25) y proc_kill (26) del otro dan -3 (igual
-#      que un pid que no existe), trace_read (24) pidiendo la zona del otro
-#      da -1, trace_ctl (23) de prender/apagar, vaciar, estado y contador
-#      da -1; permitido: verse a sí mismo, leer su propia traza (solo trae
-#      eventos de su zona, aunque en el anillo haya de la otra), trace_ctl
-#      4 y 5. 7 intentos negados por proceso: 14 zone-deny con b 4.
-#   s  la misma zona dos veces: se ven, el pid 1 lee la traza y mata al
-#      pid 2 (kill pid=2 by pid=1); no hay ningún zone-deny.
+#      que un pid que no existe), con zone-deny b 4; permitido: verse a sí
+#      mismo. DTRACE-01: el trazador es solo de la zona global, así que toda
+#      syscall 23 o 24 (leer la traza propia o la ajena, prender, vaciar,
+#      estado, contador, cuántas sondas, nombre) da -70 (TRACE_E_DENIED, no
+#      el -1 de la máscara) con zone-deny b 5. Antes (OB-01) una zona leía su
+#      propia traza y usaba la 23 op 4 y 5, y lo demás daba -1. 12 intentos
+#      negados por proceso: 24 zone-deny (4 con b 4, 20 con b 5).
+#   s  la misma zona dos veces: se ven, el pid 1 intenta leer la traza (-70,
+#      un zone-deny b 5) y mata al pid 2 (kill pid=2 by pid=1).
 #   g  la zona global contra za: ve, lee la traza de la otra zona y la
 #      mata; no hay ningún zone-deny.
 #
@@ -157,9 +159,8 @@ typewait "zone create za 14" 30
 typewait "zone create zb 14" 30
 for z in za zb; do
     typewait "zone sched $z" 30
-    typewait "zone trace $z" 30
 done
-has "zone trace ok" || fail "zone trace"
+has "zone sched ok" || fail "zone sched"
 typewait "trace on zone-deny" 30
 
 # 1. Dos zonas distintas: todo lo ajeno se niega, todo lo propio se permite.
@@ -173,19 +174,20 @@ r1=$(catf /zonas/za/r1); r2=$(catf /zonas/zb/r2)
 printf '%s\n' "$w" | grep -q '^kill pid=' && fail "algún proceso mató a otro de otra zona"
 typewait "trace count" 30
 pd=$(pc zone-deny)
-[ "$pd" = 14 ] || fail "zone-deny=$pd, esperaba 14 (7 por proceso)"
+[ "$pd" = 24 ] || fail "zone-deny=$pd, esperaba 24 (12 por proceso)"
 typewait "trace dump" 100
 d=$(win "trace dump" | grep '^t [0-9]* zone-deny ')
 [ -n "$d" ] || fail "no hay zone-deny en el anillo"
-[ "$(printf '%s\n' "$d" | grep -vc ' b 4 z [12] c [0-9]*$')" = 0 ] || fail "zone-deny que no es b 4 de la zona 1 o 2: $(printf '%s\n' "$d" | grep -v ' b 4 z [12] c' | head -2)"
+[ "$(printf '%s\n' "$d" | grep -vc ' b [45] z [12] c [0-9]*$')" = 0 ] || fail "zone-deny que no es b 4 o 5 de la zona 1 o 2: $(printf '%s\n' "$d" | grep -v ' b [45] z [12] c' | head -2)"
 printf '%s\n' "$d" | grep -q ' zone-deny pid 1 a 25 b 4 z 1 ' || fail "falta el proc_stat negado del pid 1"
 printf '%s\n' "$d" | grep -q ' zone-deny pid 2 a 26 b 4 z 2 ' || fail "falta el proc_kill negado del pid 2"
-printf '%s\n' "$d" | grep -q ' zone-deny pid 1 a 24 b 4 z 1 ' || fail "falta el trace_read negado del pid 1"
-printf '%s\n' "$d" | grep -q ' zone-deny pid 2 a 23 b 4 z 2 ' || fail "falta el trace_ctl negado del pid 2"
+printf '%s\n' "$d" | grep -q ' zone-deny pid 1 a 24 b 5 z 1 ' || fail "falta el trace_read negado del pid 1"
+printf '%s\n' "$d" | grep -q ' zone-deny pid 2 a 23 b 5 z 2 ' || fail "falta el trace_ctl negado del pid 2"
+[ "$(printf '%s\n' "$d" | grep -c ' b 5 ')" = 20 ] || fail "esperaba 20 zone-deny del trazador (b 5), 10 por proceso"
 zs=$(printf '%s\n' "$d" | awk '{ z[$11] = 1 } END { n = 0; for (k in z) n++; print n }')
-[ "$zs" -ge 2 ] || fail "el anillo solo tiene eventos de una zona: el filtro no tuvo nada que ocultar"
-[ "$(printf '%s\n' "$d" | grep -c .)" = 14 ] || fail "el anillo no tiene los 14 zone-deny"
-echo "ok   zonas za/zb: 13 intentos por proceso, todos como se esperaba (negados: 25, 26, 24 ajena, 23 x4; permitidos: propio, traza propia, 23 op 4 y 5); zone-deny=$pd con b 4; el anillo tenía eventos de las dos zonas"
+[ "$zs" -ge 2 ] || fail "el anillo solo tiene zone-deny de una zona"
+[ "$(printf '%s\n' "$d" | grep -c .)" = 24 ] || fail "el anillo no tiene los 24 zone-deny"
+echo "ok   zonas za/zb: 13 comprobaciones por proceso, todas como se esperaba (negados: 25 y 26 del otro con -3 y b 4; 23 x6 y 24 x4, propias y ajenas, con -70 y b 5; permitido: verse); zone-deny=$pd"
 
 # 2. La misma zona dos veces: se ven, uno lee la traza y mata al otro.
 # Hace falta una sonda que deje eventos de la zona sin negar nada.
@@ -198,8 +200,8 @@ r1=$(catf /zonas/za/r1); r2=$(catf /zonas/za/r2)
 [ "$r2" = 11 ] || fail "misma zona, pid 2: [$r2], esperaba [11]"
 typewait "trace count" 30
 pd=$(pc zone-deny)
-[ "$pd" = 0 ] || fail "misma zona: zone-deny=$pd, esperaba 0 (todo permitido)"
-echo "ok   misma zona: se ven (25), el pid 1 lee su traza y mata al pid 2 (kill pid=2 by pid=1), después ya no lo ve; sin zone-deny, sin fugas"
+[ "$pd" = 1 ] || fail "misma zona: zone-deny=$pd, esperaba 1 (la lectura de la traza, -70)"
+echo "ok   misma zona: se ven (25), la traza se le niega con -70 (un zone-deny), el pid 1 mata al pid 2 (kill pid=2 by pid=1) y después ya no lo ve; sin fugas"
 
 # 3. La zona global ve, traza y mata a la de za.
 typewait "fs rm /zonas/zb/q" 30

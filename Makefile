@@ -202,6 +202,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/tcpsnd_img.lap \
                      $(KERNEL_SRC)/copihue/httpd_img.lap \
                      $(KERNEL_SRC)/copihue/traza_img.lap \
+                     $(KERNEL_SRC)/copihue/dtz_img.lap \
                      $(KERNEL_SRC)/copihue/udp.lap \
                      $(KERNEL_SRC)/copihue/tcp.lap \
                      $(KERNEL_SRC)/copihue/trace.lap \
@@ -615,6 +616,17 @@ $(TRAZA_IMG): src/user/traza.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TRAZA_BIN) src/user/traza.lap
 	scripts/mkaxe.sh $(TRAZA_BIN) $(TRAZA_AXE) $@ traza_fill
 
+# DTRACE-01: dtz, el trazador desde anillo 3 (bordes de las syscalls 23 y 24 en
+# la global; negación y syscalls conocidas en una zona). AXE2 del compilador;
+# `trace plant` lo escribe como dtz y tests/qemu_dtrace_test.sh lo corre.
+DTZ_AXE = $(BUILD_DIR)/dtz.axe
+DTZ_IMG = $(KERNEL_SRC)/copihue/dtz_img.lap
+
+$(DTZ_IMG): src/user/dtz.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(DTZ_AXE) src/user/dtz.lap > $(BUILD_DIR)/dtz.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/dtz.sizes entry=0x400000 data_at=0x401000
+	scripts/mkaxe.sh -a $(DTZ_AXE) $@ dtz_fill
+
 # UEFI (HR-01 stub, HR-02 cargador). Una aplicación EFI en Copihue
 # (src/uefi/loader.lap) envuelta en PE32+ por src/uefi/pe.asm. Lee kernel.bin de
 # la ESP, sale de los servicios de arranque y salta al kernel; ver
@@ -883,7 +895,7 @@ debug: $(OS_IMAGE) $(DATA_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap
+	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/dtz_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap
 
 help:
 	@echo "LapageriaOS $(VERSION) — kernel y arranque en Copihue $(COPIHUE_COMMIT)"
