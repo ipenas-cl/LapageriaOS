@@ -1,8 +1,10 @@
-// Trazas (OB-01), al estilo de una sonda estática.
+// Trazas (OB-01, DTRACE-01), al estilo de una sonda estática. docs/trace.md.
 //
-// Cada sonda tiene id, nombre, contador e indicador. Apagada, el
-// llamador solo compara el indicador: no entra a trace_hit. Cada una
-// se prende y se apaga sola.
+// Cada sonda tiene id, nombre, contador e indicador. El llamador solo compara
+// el indicador efectivo `tr_en[id]` antes de llamar a nada: apagada, no entra
+// a trace_hit. `tr_en[id]` = interruptor maestro (`tr_on`, `trace on|off`) y
+// sonda elegida (`tr_want[id]`, `trace on|off <sonda>`); tr_recompute lo
+// rehace en cada cambio.
 //
 // DTRACE-01: el anillo es fijo, TR_RING = 1024 registros (potencia de 2) en
 // la .bss, sin asignación. Cada registro guarda tick, id de sonda, proceso,
@@ -34,6 +36,8 @@
 //  5 pg-alloc    6 pg-free     7 blk-read    8 blk-write   9 net-rx
 // 10 net-tx     11 irq-kbd    12 irq-net    13 udp-rx     14 udp-tx
 // 15 tcp-state  16 tcp-retx   17 tcp-rst    18 zone-switch 19 zone-deny
+// 20 zone-state (DTRACE-01)
+const TR_NPROBE = 21;
 // Registros del anillo (potencia de 2; la ranura es s & 1023, TR_RING - 1).
 const TR_RING = 1024;
 // Registros que se copian de una vez con el anillo tomado (dump y syscall 24).
@@ -50,8 +54,9 @@ struct TrEv {
 }
 
 let tr_ring: [TrEv; TR_RING];
-let tr_en: [i64; 20];
-let tr_count: [i64; 20];
+let tr_want: [i64; TR_NPROBE];
+let tr_en: [i64; TR_NPROBE];
+let tr_count: [i64; TR_NPROBE];
 // Copia de trabajo, hecha con el anillo tomado: TR_CHUNK registros de 7 i64.
 let tr_show: [i64; 224];
 let tr_word: [u8; 16];
@@ -66,6 +71,9 @@ let volatile tr_dropped: i64 = 0;
 let volatile tr_nested: i64 = 0;
 // Sube en cada clear: un dump en curso ve que el anillo se vació.
 let volatile tr_gen: i64 = 0;
+// Interruptor maestro: prendido al arrancar (sin sondas elegidas no graba
+// nada), como en OB-01, donde `trace on <sonda>` graba enseguida.
+let volatile tr_on: i64 = 1;
 
 fn trace_save_if() {
     tr_fl_tmp = irq_save() as i64;
@@ -120,9 +128,28 @@ fn trace_layout() -> i64 {
     return 1;
 }
 
+// tr_en[i] = maestro y sonda elegida. Las sondas solo leen tr_en: apagada, un
+// solo chequeo y no se llama a nada.
+fn tr_recompute() -> i64 {
+    let i = 0;
+    while (i < TR_NPROBE) {
+        if (tr_on != 0 && tr_want[i] != 0) { tr_en[i] = 1; } else { tr_en[i] = 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Interruptor maestro: 0 o 1; otro valor, -22.
+fn tr_master(on: i64) -> i64 {
+    if (on != 0 && on != 1) { return 0 - 22; }
+    tr_on = on;
+    tr_recompute();
+    return 0;
+}
+
 // La zona se pasa explícita (switch_to: la del proceso que sale).
 fn trace_hit_z(id: i64, pid: i64, zone: i64, a0: i64, a1: i64) -> i64 {
-    if (id < 0 || id >= 20) { return 0; }
+    if (id < 0 || id >= TR_NPROBE) { return 0; }
     if (tr_en[id] == 0) { return 0; }
     if (trace_lock() == 0) { return 0; }
     tr_count[id] = tr_count[id] + 1;
@@ -148,6 +175,18 @@ fn trace_hit(id: i64, pid: i64, a0: i64, a1: i64) -> i64 {
     return trace_hit_z(id, pid, proc_zone[cur_i], a0, a1);
 }
 
+// pid del proceso que corre, o 0 si corre el shell.
+fn trace_cur_pid() -> i64 {
+    if (sched_on == 0) { return 0; }
+    return proc_pid[cur_i];
+}
+
+// zone-state (sonda 20): la zona z pasó del estado old al st (ZS_*, 0 = sin
+// manifiesto); pid es quien lo causó (0: el shell o el PIT).
+fn trace_zone_st(z: i64, old: i64, st: i64, pid: i64) -> i64 {
+    return trace_hit_z(20, pid, z, old, st);
+}
+
 fn tr_name(id: i64) -> *u8 {
     if (id == 0) { return "sys-enter"; }
     if (id == 1) { return "sys-exit"; }
@@ -169,6 +208,7 @@ fn tr_name(id: i64) -> *u8 {
     if (id == 17) { return "tcp-rst"; }
     if (id == 18) { return "zone-switch"; }
     if (id == 19) { return "zone-deny"; }
+    if (id == 20) { return "zone-state"; }
     return "?";
 }
 
@@ -188,7 +228,7 @@ fn tr_is(s: *u8) -> i64 {
 
 fn tr_find_at(off: i64) -> i64 {
     let id = 0;
-    while (id < 20) {
+    while (id < TR_NPROBE) {
         if (tr_is_at(tr_name(id), off) != 0) { return id; }
         id = id + 1;
     }
@@ -222,7 +262,7 @@ fn trace_reset() -> i64 {
     tr_nested = 0;
     tr_gen = tr_gen + 1;
     let i = 0;
-    while (i < 20) {
+    while (i < TR_NPROBE) {
         tr_count[i] = 0;
         i = i + 1;
     }
@@ -246,19 +286,19 @@ fn trace_ls() -> i64 {
     }
     let lost = tr_dropped;
     let i = 0;
-    while (i < 20) {
+    while (i < TR_NPROBE) {
         tr_show[i] = tr_count[i];
-        tr_show[i + 20] = tr_en[i];
+        tr_show[i + TR_NPROBE] = tr_want[i];
         i = i + 1;
     }
     trace_unlock();
     i = 0;
-    while (i < 20) {
+    while (i < TR_NPROBE) {
         put_int(i);
         putc(32);
         puts(tr_name(i));
         putc(32);
-        if (tr_show[i + 20] != 0) { puts("on"); } else { puts("off"); }
+        if (tr_show[i + TR_NPROBE] != 0) { puts("on"); } else { puts("off"); }
         putc(32);
         put_int(tr_show[i]);
         putc(10);
@@ -277,7 +317,7 @@ fn trace_count() -> i64 {
     }
     let lost = tr_dropped;
     let i = 0;
-    while (i < 20) {
+    while (i < TR_NPROBE) {
         tr_show[i] = tr_count[i];
         i = i + 1;
     }
@@ -286,7 +326,7 @@ fn trace_count() -> i64 {
     put_int(lost);
     putc(10);
     i = 0;
-    while (i < 20) {
+    while (i < TR_NPROBE) {
         puts("probe ");
         puts(tr_name(i));
         putc(32);
@@ -397,7 +437,8 @@ fn trace_set(on: i64) -> i64 {
         puts("trace bad probe\n");
         return 0;
     }
-    if (on != 0) { tr_en[id] = 1; } else { tr_en[id] = 0; }
+    if (on != 0) { tr_want[id] = 1; } else { tr_want[id] = 0; }
+    tr_recompute();
     puts("trace ");
     if (on != 0) { puts("on "); } else { puts("off "); }
     puts(tr_name(id));
@@ -412,7 +453,7 @@ fn trace_set(on: i64) -> i64 {
 //   1 get    a = sonda                              -> (contador << 1) | encendida
 //   2 clear                                         -> 0
 //   3 info                                          -> usados | (pisados << 16)
-//   4 nprobes                                       -> 20
+//   4 nprobes                                       -> 21
 //   5 name   a = sonda, b = puntero de escritura de 16 bytes -> largo
 // Errores: -22 argumento, -14 puntero, -16 anillo tomado.
 fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
@@ -422,19 +463,21 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
     if (op == 0) {
         if (a == 255) {
             let i = 0;
-            while (i < 20) {
-                if (b != 0) { tr_en[i] = 1; } else { tr_en[i] = 0; }
+            while (i < TR_NPROBE) {
+                if (b != 0) { tr_want[i] = 1; } else { tr_want[i] = 0; }
                 i = i + 1;
             }
+            tr_recompute();
             return 0;
         }
-        if (a < 0 || a >= 20) { return 0 - 22; }
-        if (b != 0) { tr_en[a] = 1; } else { tr_en[a] = 0; }
+        if (a < 0 || a >= TR_NPROBE) { return 0 - 22; }
+        if (b != 0) { tr_want[a] = 1; } else { tr_want[a] = 0; }
+        tr_recompute();
         return 0;
     }
     if (op == 1) {
-        if (a < 0 || a >= 20) { return 0 - 22; }
-        return (tr_count[a] << 1) | tr_en[a];
+        if (a < 0 || a >= TR_NPROBE) { return 0 - 22; }
+        return (tr_count[a] << 1) | tr_want[a];
     }
     if (op == 2) { return trace_reset(); }
     if (op == 3) {
@@ -444,9 +487,9 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
         trace_unlock();
         return r;
     }
-    if (op == 4) { return 20; }
+    if (op == 4) { return TR_NPROBE; }
     if (op == 5) {
-        if (a < 0 || a >= 20) { return 0 - 22; }
+        if (a < 0 || a >= TR_NPROBE) { return 0 - 22; }
         if (uptr_range_ok(b, 16, 1) == 0) { return 0 - 14; }
         let s: *u8 = tr_name(a);
         let d: *u8 = b as *u8;
@@ -651,6 +694,12 @@ fn cmd_trace() -> i64 {
     if (tr_is("on") != 0 || tr_is("off") != 0) {
         let on = tr_is("on");
         tr_word_at(pos);
+        if (tr_word[0] == 0) {
+            // Sin sonda: el interruptor maestro, con las sondas elegidas.
+            tr_master(on);
+            if (on != 0) { puts("trace on\n"); } else { puts("trace off\n"); }
+            return 0;
+        }
         return trace_set(on);
     }
     puts("trace bad cmd\n");

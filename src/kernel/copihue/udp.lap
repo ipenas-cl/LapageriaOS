@@ -580,7 +580,7 @@ fn udp_park(me: i64, q: i64) -> i64 {
     // ZONAS-IP: q = -1 con zonas en segundo plano: duerme y vuelve al shell.
     if (q < 0) {
         proc_state[me] = 4;
-        bg_shell();
+        bg_shell(proc_pid[cur_i], proc_zone[cur_i]);
     }
     switch_to(q);
     proc_state[me] = 4;

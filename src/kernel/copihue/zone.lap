@@ -249,11 +249,11 @@ fn zone_acquire(z: i64) -> i64 {
     return 0;
 }
 
-fn zone_release(z: i64) -> i64 {
+fn zone_release(z: i64, pid: i64) -> i64 {
     if (z < 0 || z >= 8) { return 0; }
     if (zone_nproc[z] > 0) { zone_nproc[z] = zone_nproc[z] - 1; }
     // ZONAS-01: el último proceso de una zona `running` se fue solo.
-    if (zone_nproc[z] == 0) { zm_last_gone(z); }
+    if (zone_nproc[z] == 0) { zm_last_gone(z, pid); }
     return zone_nproc[z];
 }
 
