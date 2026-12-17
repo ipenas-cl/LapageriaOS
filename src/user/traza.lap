@@ -72,7 +72,7 @@ fn do_ls() {
     }
     w_trace();
     say8(0x2074736f6c);
-    say_num(syscall(23, 3, 0, 0) >> 8);
+    say_num(syscall(23, 3, 0, 0) >> 16);
     emit(10);
 }
 
@@ -80,7 +80,7 @@ fn do_count() {
     w_trace();
     say8(0x20746e756f63);
     say8(0x2074736f6c);
-    say_num(syscall(23, 3, 0, 0) >> 8);
+    say_num(syscall(23, 3, 0, 0) >> 16);
     emit(10);
     let n: i64 = syscall(23, 4, 0, 0);
     let i: i64 = 0;
@@ -123,7 +123,7 @@ fn do_dump(sel: i64, max: i64) {
     say8(0x206e20646e65);
     say_num(got);
     say8(0x2074736f6c20);
-    say_num(info >> 8);
+    say_num(info >> 16);
     emit(10);
 }
 
