@@ -100,6 +100,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - Procesos (etapa 4, `make qemu-fork-test`, `tests/qemu_fork_test.sh`; también en `make qemu-test`): fork con copia de las páginas de usuario (syscall 29, sin COW), exec desde anillo 3 (30), wait (31) y exit con código, con zombis. `fork plant` escribe `fork`, `fwait`, `fexec` y `fhijo`; la prueba exige que el hijo vea 0 y una copia, que el padre vea el pid del hijo y su página sin cambios, el código 7 por `wait` (en `rdx`: `let (pid, code) = syscall2(31, pid, flags)`, desde PIN24; en todo error `rdx` = -1), cada error con su código (`FORK_E_*`, `EXEC_E_*`, `WAIT_E_*`), fork con el pool vacío (`fork nomem`) y con la cuota de zona llena, y el pool del PMM igual antes y después. Ocho ranuras de proceso (SCHED). Ver [docs/exec.md](docs/exec.md);
 - `zone`: después de soltar `malo`, `gordo` y `hola`, planta `ztest` y crea las zonas `a` (prefijo `za`, 12 páginas) y `b` (prefijo `zb`). `zone exec a ztest` imprime `zone fs ok`, `zone fs denied`, `zone fs denied create`, `zone syscall denied`, `zone syscall flood denied`, `zone quota ok`, `zone quota hold` y `zone escape denied`. El archivo queda como `zan`. Las dos líneas `zone mem` coinciden. `niega=64`, `fuga=5` y `max=12`. Además `zone create` inválidos y una zona de 1 página (`zone fail 6`) sin filtrar memoria (SG-01 parte 1). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-01 (`tests/qemu_zones_test.sh`, en `make qemu-test`): manifiesto, `zone create`/`boot`/`halt`/`list`, tope total de CPU (`cputot`), syscall 32 (`zctl`), códigos 30–59, -13 (ruta fuera de la raíz) y -42 (cuota), y `fs append`. 13 `ok` más (285 en total sobre PIN24). Ver [docs/zonas.md](docs/zonas.md);
+- SHELL-PREEMPT (`tests/qemu_shellpreempt_test.sh`, en `make qemu-test`): httpd contesta 200 durante `rep` de comandos reales (fs, zone list, ps, disk rd; no spin); dos zonas y el shell escriben el fs a la vez sin corrupción (byte a byte y `fs scrub`); `regs` en 0 tras esperar un candado; `cputot` con el shell ocupado; bordes con un candado tomado (cputot, fallo de anillo 3, `zone halt` de un proceso que espera). Ver [docs/zonas.md](docs/zonas.md);
 - SCHED (`tests/qemu_sched_test.sh`, en `make qemu-test`): httpd en una zona en segundo plano contesta 200 durante `spin 600`; dos procesos CPU-bound avanzan los dos; `cputot` detiene una zona durante `spin`; tabla de procesos llena (-41, 66, -66, 67) y `procs=`; wait bloqueante sin otro proceso listo (y sus bordes). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-IP (`tests/qemu_zoneip_test.sh`, en `make qemu-test`): una IP por zona, dos zonas con httpd en el 80 a la vez (curl a cada IP por `hostfwd`), -99/-101/-1/-100 distintos, bordes de `ip=` (60, 61, 62), códigos 52, 53, 54, 57 y 58, `zone boot <nombre> bg` y `zone halt` desde el shell con la zona en marcha, ARP y origen de cada zona en el pcap. Ver [docs/zonas.md](docs/zonas.md);
 - `net`: con `-nic none -netdev user,id=n0 -device e1000,netdev=n0`, el kernel pide ARP a `10.0.2.2` (`net arp ok`), manda ICMP echo a esa puerta (`net ping ok`) y descarta una trama cuyo largo IP no cabe en el buffer (`net drop ok`). Si QEMU no tiene esa red, el script falla al tiro y no espera el ping. Ver [docs/red.md](docs/red.md);
@@ -320,6 +321,18 @@ fork -41, `zone fail 66 tabla-llena`; `zone boot` sin bg con zonas en
 segundo plano: 67. `wait` duerme aunque no haya otro proceso listo (tarea
 ociosa, o el shell). Prueba: `tests/qemu_sched_test.sh`. Detalle en
 `docs/zonas.md` («Planificador apropiativo») y `docs/exec.md`.
+
+SHELL-PREEMPT: el PIT saca al shell en cualquier comando, no solo esperando
+una tecla o en `spin`: httpd contesta y dos zonas escriben y releen el fs
+mientras el shell corre `ls`, `cat`, `fs write`, `zone list`, `ps` o `disk
+rd` en bucle (`rep <n> <cmd>[;...]`). Candados finos con dueño (`lock.lap`:
+fs y disco, tablas de zonas y procesos, la línea de la consola); una syscall
+que necesita uno del shell espera sin girar y le da la CPU al shell, que se la
+devuelve al soltarlo; la red, el PMM y cada carácter de la consola van con
+IF = 0. Un retiro por `cputot` o por un fallo de anillo 3 espera a que se
+suelten los candados. `lock` muestra el estado y los bordes (`lock hold`,
+`lock run`). Prueba: `tests/qemu_shellpreempt_test.sh`. Detalle en
+`docs/zonas.md` («Candados y shell apropiable»).
 
 Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en la imagen):
 

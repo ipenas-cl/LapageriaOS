@@ -165,6 +165,13 @@ kernel sobre ese proceso (salida, falla, muerte). Las demos de `sched`, `nx`
 y `hh` siguen con salida carácter a carácter: la prueba de `sched` usa la
 mezcla de sus letras como evidencia de que el PIT los alterna.
 
+SHELL-PREEMPT: el `\n` que vacía la línea toma la línea de la consola
+(`LK_CON`, docs/zonas.md «Candados y shell apropiable»); si el shell está a
+mitad de una línea suya, la syscall espera y se vuelve a ejecutar entera (los
+caracteres que solo van al búfer no esperan). Una línea de más de 128 bytes
+sale en dos vaciados; si entre los dos no salió nada más, el segundo sigue la
+misma línea (antes, en segundo plano, `bg_nl` la partía).
+
 ### `grande`, el programa de prueba
 
 `src/user/grande.lap` (`copihue --flat 0x400000`, 1965 bytes de código) es el
