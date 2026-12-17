@@ -90,6 +90,16 @@ let lk_uctx: Ctx;
 // sched_go: lo que el shell tenía antes de correr procesos en primer plano.
 let lk_susp_m: i64 = 0;
 let lk_susp_d: [i64; 3];
+// Traspaso: el shell soltó un candado que alguien espera. Si lo vuelve a
+// tomar enseguida (el comando siguiente, la línea siguiente) el que espera
+// solo entraría si el PIT cae justo en el hueco: inanición. Así que, en el
+// primer punto con IF = 1 (lk_maybe_yield, al final de lk_shell_give y de
+// putc), el shell cede la CPU: shell_yield le pide a bg_tick que lo saque en
+// el próximo tick aunque no se le haya acabado el quantum, y espera con hlt.
+// lk_yields cuenta las veces.
+let volatile lk_yield_pending: i64 = 0;
+let volatile shell_yield: i64 = 0;
+let lk_yields: i64 = 0;
 
 fn lk_name(k: i64) -> *u8 {
     if (k == LK_FS) { return "fs"; }
@@ -145,9 +155,11 @@ fn lk_shell_take(m: i64) -> i64 {
     return 0;
 }
 
-// Suelta m. Si el shell queda sin candados hace los retiros pendientes.
+// Suelta m. Si el shell queda sin candados hace los retiros pendientes. Si
+// alguien esperaba lo que se soltó, el shell le cede la CPU (lk_maybe_yield).
 fn lk_shell_give(m: i64) -> i64 {
     let fl: u64 = irq_save();
+    let freed = 0;
     let k = 0;
     while (k < LK_N) {
         if ((m & (1 << k)) != 0) {
@@ -157,6 +169,7 @@ fn lk_shell_give(m: i64) -> i64 {
                     lk_depth[k] = 0;
                     lk_owner[k] = LK_FREE;
                     lk_smask = lk_smask & ~(1 << k);
+                    freed = freed | (1 << k);
                 }
             } else {
                 lk_bug = lk_bug + 1;
@@ -164,8 +177,30 @@ fn lk_shell_give(m: i64) -> i64 {
         }
         k = k + 1;
     }
+    if (freed != 0 && lk_waiters(freed) > 0) { lk_yield_pending = 1; }
     if (lk_quiet() != 0) { lk_reap(); }
     irq_restore(fl);
+    lk_maybe_yield(fl);
+    return 0;
+}
+
+// El shell cede la CPU si soltó algo que alguien espera. Solo el shell (con
+// zonas en segundo plano, sched_on == 0, no desde una IRQ que lo interrumpió)
+// y solo si IF estaba en 1 donde lo llamaron (fl): con IF = 0 no se puede
+// esperar al PIT. La espera es cli; mirar; sti; hlt, como bg_wait.
+fn lk_maybe_yield(fl: u64) -> i64 {
+    if (lk_yield_pending == 0) { return 0; }
+    if (bg_on == 0 || sched_on != 0 || shell_ksp != 0 || (fl & 0x200) == 0) { return 0; }
+    lk_yield_pending = 0;
+    lk_yields = lk_yields + 1;
+    cli();
+    shell_yield = 1;
+    while (shell_yield != 0) {
+        sti();
+        hlt();
+        cli();
+    }
+    sti();
     return 0;
 }
 
@@ -179,6 +214,7 @@ fn lk_con_putc(c: i64) -> i64 {
             lk_owner[LK_CON] = LK_FREE;
             lk_depth[LK_CON] = 0;
             lk_smask = lk_smask & ~LKB_CON;
+            if (lk_waiters(LKB_CON) > 0) { lk_yield_pending = 1; }
         }
         return 0;
     }
@@ -424,6 +460,8 @@ fn lk_stat() -> i64 {
     put_int(lk_defer);
     puts(" cmd=");
     put_int(nsw_cmd);
+    puts(" cede=");
+    put_int(lk_yields);
     puts(" espera=");
     put_int(w);
     putc('\n');

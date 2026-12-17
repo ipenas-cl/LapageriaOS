@@ -79,6 +79,8 @@ fn putc(c: i64) -> i64 {
     let fl: u64 = irq_save();
     con_putc(c);
     irq_restore(fl);
+    // Si el '\n' soltó la línea que una zona esperaba, el shell le cede la CPU.
+    if (lk_yield_pending != 0) { lk_maybe_yield(fl); }
     return 0;
 }
 

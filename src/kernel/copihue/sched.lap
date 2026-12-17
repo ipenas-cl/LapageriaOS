@@ -854,6 +854,7 @@ fn proc_begin(pi: i64) -> i64 {
     proc_uva[pi] = 0;
     proc_held[pi] = 0;
     uline_n[pi] = 0;
+    uline_cont[pi] = 0;
     proc_lbuf[pi] = 0;
     proc_io[pi] = 0;
     proc_ihi[pi] = 0;
@@ -1120,14 +1121,15 @@ fn sched_go() -> i64 {
 //  - un proceso, solo en anillo 3 (las syscalls corren con IF = 0: SFMASK
 //    0x200; las que esperan, recv/accept/wait, dejan un marco para volver a
 //    ejecutar la syscall y ceden la CPU, nunca a mitad de ella);
-//  - el shell, solo dentro de una ventana (shell_pre = 1): la espera de una
-//    tecla (bg_wait, desde kbd_getc) y el comando de diagnóstico `spin`. Fuera
-//    de esas ventanas el shell puede estar en el fs, el disco, la consola, el
-//    PMM, la red o las tablas de procesos, que no son reentrantes: ahí no se
-//    lo interrumpe y los procesos esperan. Es un candado grande del kernel
-//    que tiene el shell salvo en sus ventanas; como dentro de una ventana el
-//    shell no tiene nada a medias, un proceso puede hacer cualquier syscall
-//    (imprimir, leer el fs, la red) sin pisarlo.
+//  - el shell, en cualquier punto donde IF = 1, también a mitad de un comando
+//    (SHELL-PREEMPT; antes solo en sus ventanas, bg_wait y `spin`). Lo que
+//    el shell puede tener a medias lo protegen los candados de lock.lap (fs,
+//    tablas de zonas y procesos, la línea de la consola): una syscall que los
+//    necesita espera al shell. Lo que no se puede interrumpir va con IF = 0 y
+//    es corto: cada carácter de la consola, cada marco del PMM, cada sector
+//    ATA, armar o retirar un proceso (zone boot, zone halt), leer el chip de
+//    red, la contabilidad de los candados y el fin del modo (bg_check_end).
+//    Esperando una tecla (bg_wait) el shell cede en el primer tick.
 // Con bg_on en 0 (lo de siempre: `zone boot` sin bg, exec, zone exec...) nada
 // de esto corre y el PIT hace lo de antes (timer_should_switch).
 let volatile bg_on: i64 = 0;
@@ -1142,9 +1144,8 @@ const BG_SHELL = -2;
 // Marco del shell guardado por el PIT (0 si el shell corre).
 let volatile shell_ksp: i64 = 0;
 let volatile shell_cr3: i64 = 0;
-// 1 mientras el shell está en una ventana donde se lo puede sacar.
-let volatile shell_pre: i64 = 0;
-// 1 si, además, solo espera una tecla: cede la CPU sin esperar el quantum.
+// 1 si el shell solo espera una tecla (bg_wait): cede la CPU sin esperar el
+// quantum.
 let volatile shell_idle: i64 = 0;
 // Ticks de la vuelta en curso (del proceso o del shell).
 let volatile q_used: i64 = 0;
@@ -1283,8 +1284,8 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
     zcpu_tick();
     if (sched_on == 0) {
         bg_tk_shell = bg_tk_shell + 1;
-        if (shell_pre == 0) { return 0; }
-        // SHELL-PREEMPT: se imprime y se retira solo con todos los candados
+        // SHELL-PREEMPT: el shell se puede sacar en cualquier punto (aquí
+        // IF estaba en 1). Se imprime y se retira solo con todos los candados
         // libres; si el shell tiene alguno, el retiro queda pendiente (lk_reap
         // al soltarlo). Una IRQ nunca toma un candado.
         if (lk_quiet() != 0) {
@@ -1292,13 +1293,18 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
             zm_cpu_reap();
         }
         q_used = q_used + 1;
-        if (shell_idle == 0 && q_used < SCHED_Q) { return 0; }
+        // El shell soltó un candado que alguien espera y cede (lk_maybe_yield):
+        // sale ya, como el que espera una tecla. No cuenta en nsw_cmd (no es
+        // una apropiación: la pidió el shell).
+        let yld = shell_yield;
+        shell_yield = 0;
+        if (shell_idle == 0 && yld == 0 && q_used < SCHED_Q) { return 0; }
         let n = bg_pick_from(cur_i);
         if (n < 0) {
             q_used = 0;
             return 0;
         }
-        if (shell_incmd != 0 && shell_idle == 0 && shell_spin == 0) { nsw_cmd = nsw_cmd + 1; }
+        if (shell_incmd != 0 && shell_idle == 0 && shell_spin == 0 && yld == 0) { nsw_cmd = nsw_cmd + 1; }
         shell_ksp = ksp;
         shell_cr3 = read_cr3();
         return bg_enter(n);
@@ -1343,8 +1349,9 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
     return saved_ksp;
 }
 
-// Ventana del shell mientras espera una tecla (kbd_getc): duerme con hlt y
-// el PIT puede darle la CPU a los procesos; vuelve aquí cuando le toca. cli
+// El shell espera una tecla (kbd_getc): duerme con hlt y el PIT le da la CPU
+// a los procesos en el primer tick (shell_idle), sin esperar el quantum;
+// vuelve aquí cuando le toca. Suelta la línea de la consola (lk_con_idle). cli
 // antes de mirar: la interrupción que trae la tecla no se pierde entre mirar
 // y dormir (sti deja pasar una instrucción, el hlt).
 fn bg_wait() -> i64 {
@@ -1353,11 +1360,9 @@ fn bg_wait() -> i64 {
     cli();
     if (kbd_head == kbd_tail) {
         shell_idle = 1;
-        shell_pre = 1;
         sti();
         hlt();
         cli();
-        shell_pre = 0;
         shell_idle = 0;
     }
     sti();
@@ -1388,8 +1393,9 @@ fn bg_check_end() -> i64 {
 }
 
 // SCHED: `spin <ticks>`, comando de diagnóstico permitido con zonas en
-// segundo plano. El shell gasta CPU (pause) hasta que pasan n ticks del PIT,
-// dentro de una ventana: los procesos siguen corriendo mientras tanto. Dice
+// segundo plano. El shell gasta CPU (pause) hasta que pasan n ticks del PIT;
+// los procesos siguen corriendo mientras tanto (SHELL-PREEMPT: como en
+// cualquier comando; spin ya no es una ventana, solo no cuenta en nsw_cmd). Dice
 // en cuántos de esos ticks el PIT encontró corriendo al shell y en cuántos a
 // un proceso, y cuántas veces la CPU pasó del shell a un proceso o al revés
 // (un proceso que atiende rápido, como httpd, corre entre dos ticks: no suma
@@ -1406,9 +1412,9 @@ fn cmd_spin(n: i64) -> i64 {
     let s0 = bg_tk_shell;
     let p0 = bg_tk_proc;
     let c0 = nswitch_shell;
-    shell_pre = 1;
+    shell_spin = shell_spin + 1;
     while (ticks - t0 < n) { pause(); }
-    shell_pre = 0;
+    shell_spin = shell_spin - 1;
     let t1 = ticks;
     let s1 = bg_tk_shell;
     let p1 = bg_tk_proc;

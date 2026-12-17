@@ -21,16 +21,23 @@ let user_ran: i64 = 0;
 let uline: [u8; NPROC * 128];
 let uline_n: [i64; NPROC];
 
+// SHELL-PREEMPT: una línea de más de 128 bytes sale en dos vaciados. Si entre
+// los dos no salió nada más por la consola (con_nout igual al que dejó el
+// primero), el segundo sigue la misma línea: bg_nl no la parte.
+let uline_cont: [i64; NPROC];
+
 fn uline_flush(pi: i64) -> i64 {
     if (pi < 0 || pi >= NPROC) { return 0; }
     let n = uline_n[pi];
     // ZONAS-IP: zona en segundo plano: en una línea propia (bg_nl, sched.lap).
-    if (n > 0) { bg_nl(); }
+    if (n > 0 && (uline_cont[pi] == 0 || uline_cont[pi] != con_nout)) { bg_nl(); }
     let i = 0;
     while (i < n) {
         putc(uline[pi * 128 + i]);
         i = i + 1;
     }
+    uline_cont[pi] = 0;
+    if (n > 0 && (uline[pi * 128 + n - 1] & 255) != 10) { uline_cont[pi] = con_nout; }
     uline_n[pi] = 0;
     return n;
 }
