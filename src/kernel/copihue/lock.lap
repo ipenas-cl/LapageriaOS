@@ -1,0 +1,551 @@
+// SHELL-PREEMPT: candados entre el shell y las syscalls de los procesos
+// (docs/zonas.md «Candados y shell apropiable»).
+//
+// Una sola CPU. En anillo 0 corren tres cosas:
+//  - el shell (código de anillo 0, no es un proceso). Con zonas en segundo
+//    plano el PIT lo puede sacar en cualquier punto donde IF = 1, también a
+//    mitad de un comando;
+//  - una syscall de un proceso: corre entera con IF = 0 (SFMASK 0x200), nadie
+//    la interrumpe. Las que esperan (recv, accept, wait) dejan un marco que
+//    vuelve a ejecutar el syscall y ceden la CPU: nunca quedan a medias;
+//  - una IRQ (PIT, teclado, e1000), con IF = 0.
+//
+// Por eso un candado solo puede seguir tomado a través de un cambio de
+// contexto si lo tiene el shell: lo que toma una syscall lo suelta al volver
+// (sys_user) o al ceder la CPU (switch_to, bg_leave), y un proceso que muere
+// lo suelta en release_proc. Hay tres candados que duermen (FS, ZONE, CON).
+// El resto del estado compartido se protege con secciones cortas con IF = 0
+// (irq_save): la red y la tabla de sockets, el PMM, el planificador, cada
+// carácter de la consola y la contabilidad de estos mismos candados.
+//
+//   LK_FS    fs.lap, blk/ata/ahci (el disco solo se usa por el fs o por
+//            `disk rd`), exec_buf y los nombres fs_name/fs_path que usan la
+//            carga de programas (syscalls 30 y 32).
+//   LK_ZONE  la tabla de zonas y la de procesos cuando el shell las recorre o
+//            las cambia (`zone ...`, `ps`), y zone_raw/zone_path/zone_io.
+//   LK_CON   la línea de la consola: el shell la tiene desde el primer
+//            carácter de una línea hasta su '\n' (lk_con_putc, desde putc), y
+//            la suelta al esperar una tecla (bg_wait). Una syscall que
+//            imprime espera a que el shell termine su línea.
+//
+// Dueño (lk_owner): LK_FREE (0) libre, LK_SHELL (1) el shell, LK_SLOT0 + i la
+// ranura i durante su syscall. 0 es solo «libre» (la .bss empieza en cero).
+//
+// Reglas:
+//  - El shell nunca espera un candado: cuando el shell corre, ninguna syscall
+//    está a medias, así que todo candado está libre o ya es suyo (lk_stale
+//    cuenta si alguna vez no fue así). Es reentrante (lk_depth).
+//  - Una syscall que necesita un candado del shell no gira: lk_park deja su
+//    marco listo para volver a ejecutar el syscall (con sus argumentos, rbp y
+//    r12..r15) y le da la CPU al shell, el dueño. bg_eligible no la vuelve a
+//    elegir hasta que el shell suelte ese candado (proc_lkw), así que no hay
+//    espera activa. El shell nunca espera a un proceso: no hay ciclo posible.
+//  - Una IRQ nunca toma un candado. El retiro por cputot y la muerte por un
+//    fallo de anillo 3 tocan la consola, la tabla de zonas y la de procesos:
+//    solo se hacen con todos los candados libres (lk_quiet); si no, quedan
+//    pendientes (el proceso ya no corre) y los hace lk_reap cuando el shell
+//    suelta el último candado, o el PIT en el primer tick sin candados.
+//  - Orden: un comando del shell toma FS, después ZONE (lk_shell_take recorre
+//    los bits en ese orden); CON es siempre el último (por línea). Una syscall
+//    los toma todos juntos al entrar. Como nadie espera teniendo un candado,
+//    el orden no puede cruzarse; se documenta igual.
+
+const LK_FS = 0;
+const LK_ZONE = 1;
+const LK_CON = 2;
+const LK_N = 3;
+const LKB_FS = 1;
+const LKB_ZONE = 2;
+const LKB_CON = 4;
+const LK_FREE = 0;
+const LK_SHELL = 1;
+const LK_SLOT0 = 2;
+
+let lk_owner: [i64; 3];
+let lk_depth: [i64; 3];
+// Bits de los candados que tiene el shell.
+let volatile lk_smask: i64 = 0;
+// Syscalls que esperaron cada candado (lk_park).
+let lk_parks: [i64; 3];
+// Candados que soltó release_proc porque su dueño murió con ellos (exit
+// dentro de su syscall, o un retiro).
+let lk_dead: i64 = 0;
+// Esperas que se llevó release_proc (un proceso retirado mientras esperaba).
+let lk_wdead: i64 = 0;
+// El shell encontró un candado de una ranura (no debería pasar: nadie más
+// los tiene cuando el shell corre). Se lo queda igual.
+let lk_stale: i64 = 0;
+// Contabilidad imposible: un give sin take, o una syscall que encuentra un
+// candado del shell con el shell fuera de la ronda (sin zonas en segundo plano
+// el shell suelta todo antes de correr procesos, sched_go). Debe quedar en 0.
+let lk_bug: i64 = 0;
+// Retiros (cputot o un fallo de anillo 3) que esperaron a que se soltaran
+// los candados.
+let lk_defer: i64 = 0;
+// Bits que espera cada ranura (0: ninguno) y bits que tiene en su syscall.
+let proc_lkw: [i64; NPROC];
+let proc_lkm: [i64; NPROC];
+// Los r12..r15 del usuario al entrar a la syscall (lk_park).
+let lk_uctx: Ctx;
+// sched_go: lo que el shell tenía antes de correr procesos en primer plano.
+let lk_susp_m: i64 = 0;
+let lk_susp_d: [i64; 3];
+
+fn lk_name(k: i64) -> *u8 {
+    if (k == LK_FS) { return "fs"; }
+    if (k == LK_ZONE) { return "zone"; }
+    return "con";
+}
+
+// 1 si nadie tiene ningún candado.
+fn lk_quiet() -> i64 {
+    if (lk_owner[0] != LK_FREE || lk_owner[1] != LK_FREE || lk_owner[2] != LK_FREE) { return 0; }
+    return 1;
+}
+
+// Los candados que necesita la syscall nr del proceso en curso (bits). La red
+// (12..22 salvo el aviso `udp block` de recv) no tiene candado: corre con
+// IF = 0 y el shell solo la lee. Los números que no existen, 0.
+fn lk_sys_mask(nr: i64, a1: i64) -> i64 {
+    if (nr == 1) {
+        // Un carácter que queda en el búfer de línea del proceso no toca la
+        // consola; el que vacía la línea, sí.
+        let pi = cur_i;
+        if (pi >= 0 && pi < NPROC && proc_lbuf[pi] != 0 && (a1 & 255) != 10 && uline_n[pi] + 1 < 128) { return 0; }
+        return LKB_CON;
+    }
+    if (nr == 2 || nr == 3 || nr == 10 || nr == 11 || nr == 14 || nr == 23 || nr == 24) { return LKB_CON; }
+    if (nr == 5 || nr == 26 || nr == 27 || nr == 29) { return LKB_ZONE | LKB_CON; }
+    if (nr == 6 || nr == 7) { return LKB_FS | LKB_ZONE; }
+    if (nr == 8 || nr == 9 || nr == 25 || nr == 31) { return LKB_ZONE; }
+    if (nr == 30 || nr == 32) { return LKB_FS | LKB_ZONE | LKB_CON; }
+    return 0;
+}
+
+// ---- lado del shell (sched_on == 0) ----
+
+fn lk_shell_take(m: i64) -> i64 {
+    let fl: u64 = irq_save();
+    let k = 0;
+    while (k < LK_N) {
+        if ((m & (1 << k)) != 0) {
+            let o = lk_owner[k];
+            if (o == LK_SHELL) {
+                lk_depth[k] = lk_depth[k] + 1;
+            } else {
+                if (o != LK_FREE) { lk_stale = lk_stale + 1; }
+                lk_owner[k] = LK_SHELL;
+                lk_depth[k] = 1;
+                lk_smask = lk_smask | (1 << k);
+            }
+        }
+        k = k + 1;
+    }
+    irq_restore(fl);
+    return 0;
+}
+
+// Suelta m. Si el shell queda sin candados hace los retiros pendientes.
+fn lk_shell_give(m: i64) -> i64 {
+    let fl: u64 = irq_save();
+    let k = 0;
+    while (k < LK_N) {
+        if ((m & (1 << k)) != 0) {
+            if (lk_owner[k] == LK_SHELL) {
+                lk_depth[k] = lk_depth[k] - 1;
+                if (lk_depth[k] <= 0) {
+                    lk_depth[k] = 0;
+                    lk_owner[k] = LK_FREE;
+                    lk_smask = lk_smask & ~(1 << k);
+                }
+            } else {
+                lk_bug = lk_bug + 1;
+            }
+        }
+        k = k + 1;
+    }
+    if (lk_quiet() != 0) { lk_reap(); }
+    irq_restore(fl);
+    return 0;
+}
+
+// putc (con IF = 0): el shell tiene la línea de la consola desde su primer
+// carácter hasta el '\n'. Una IRQ que interrumpe al shell solo imprime con
+// todo libre (lk_quiet) y líneas enteras, así que entra y sale igual.
+fn lk_con_putc(c: i64) -> i64 {
+    if (sched_on != 0) { return 0; }
+    if (c == 10) {
+        if (lk_owner[LK_CON] == LK_SHELL) {
+            lk_owner[LK_CON] = LK_FREE;
+            lk_depth[LK_CON] = 0;
+            lk_smask = lk_smask & ~LKB_CON;
+        }
+        return 0;
+    }
+    if (lk_owner[LK_CON] == LK_FREE) {
+        lk_owner[LK_CON] = LK_SHELL;
+        lk_depth[LK_CON] = 1;
+        lk_smask = lk_smask | LKB_CON;
+    }
+    return 0;
+}
+
+// bg_wait: el shell espera una tecla a mitad de la línea del prompt. Suelta
+// la consola: una zona puede escribir y el prompt vuelve a salir debajo
+// (shell_reprompt).
+fn lk_con_idle() -> i64 {
+    let fl: u64 = irq_save();
+    if (lk_owner[LK_CON] == LK_SHELL) {
+        lk_owner[LK_CON] = LK_FREE;
+        lk_depth[LK_CON] = 0;
+        lk_smask = lk_smask & ~LKB_CON;
+    }
+    irq_restore(fl);
+    return 0;
+}
+
+// sched_go: los procesos de primer plano corren mientras el shell espera, que
+// no está a mitad de nada; se le quitan los candados y se le devuelven al
+// final. Así una syscall en primer plano nunca encuentra uno del shell.
+fn lk_shell_suspend() -> i64 {
+    lk_susp_m = lk_smask;
+    let k = 0;
+    while (k < LK_N) {
+        lk_susp_d[k] = 0;
+        if (lk_owner[k] == LK_SHELL) {
+            lk_susp_d[k] = lk_depth[k];
+            lk_owner[k] = LK_FREE;
+            lk_depth[k] = 0;
+        }
+        k = k + 1;
+    }
+    lk_smask = 0;
+    return 0;
+}
+
+fn lk_shell_resume() -> i64 {
+    let k = 0;
+    while (k < LK_N) {
+        if ((lk_susp_m & (1 << k)) != 0) {
+            if (lk_owner[k] != LK_FREE) { lk_stale = lk_stale + 1; }
+            lk_owner[k] = LK_SHELL;
+            lk_depth[k] = lk_susp_d[k];
+        }
+        k = k + 1;
+    }
+    lk_smask = lk_susp_m;
+    lk_susp_m = 0;
+    return 0;
+}
+
+// Retiros pendientes, con todos los candados libres: los muertos por un
+// fallo de anillo 3 (doom_reap) y las zonas que pasaron su cputot. Desde el
+// shell (sched_on == 0) zm_cpu_reap los retira a todos y vuelve.
+fn lk_reap() -> i64 {
+    doom_reap();
+    zm_cpu_reap();
+    return 0;
+}
+
+// ---- lado de las syscalls (IF = 0) ----
+
+fn lk_take_slot(me: i64, m: i64) -> i64 {
+    let o = LK_SLOT0 + me;
+    let got = 0;
+    let k = 0;
+    while (k < LK_N) {
+        if ((m & (1 << k)) != 0) {
+            if (lk_owner[k] == LK_FREE) {
+                lk_owner[k] = o;
+                got = got | (1 << k);
+            } else if (lk_owner[k] != o) {
+                lk_bug = lk_bug + 1;
+            }
+        }
+        k = k + 1;
+    }
+    proc_lkm[me] = proc_lkm[me] | got;
+    return got;
+}
+
+// Suelta lo que tiene la ranura pi. Devuelve cuántos candados soltó.
+fn lk_drop_owner(pi: i64) -> i64 {
+    if (pi < 0 || pi >= NPROC) { return 0; }
+    let o = LK_SLOT0 + pi;
+    let n = 0;
+    let k = 0;
+    while (k < LK_N) {
+        if (lk_owner[k] == o) {
+            lk_owner[k] = LK_FREE;
+            lk_depth[k] = 0;
+            n = n + 1;
+        }
+        k = k + 1;
+    }
+    proc_lkm[pi] = 0;
+    return n;
+}
+
+// release_proc: la ranura pi se va. Lo que tenía se suelta (su dueño murió) y
+// deja de esperar.
+fn lk_slot_gone(pi: i64) -> i64 {
+    if (pi < 0 || pi >= NPROC) { return 0; }
+    lk_dead = lk_dead + lk_drop_owner(pi);
+    if (proc_lkw[pi] != 0) { lk_wdead = lk_wdead + 1; }
+    proc_lkw[pi] = 0;
+    return 0;
+}
+
+// Al entrar a una syscall (sys_user), antes que nada. Si el shell tiene un
+// candado que la syscall necesita, el proceso espera (lk_park, no vuelve). Si
+// no, la syscall toma sus candados hasta volver.
+fn lk_sys_enter(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    let me = cur_i;
+    if (sched_on == 0 || me < 0 || me >= NPROC) { return 0; }
+    proc_lkw[me] = 0;
+    let m = lk_sys_mask(nr, a1);
+    if (m == 0) { return 0; }
+    let busy = m & lk_smask;
+    if (busy != 0) {
+        if (bg_on != 0 && shell_ksp != 0) { lk_park(me, busy, nr, a1, a2, a3, a4, a5); }
+        lk_bug = lk_bug + 1;
+        m = m & ~busy;
+    }
+    lk_take_slot(me, m);
+    return 0;
+}
+
+// Una syscall que esperó, al ceder la CPU dentro de la syscall en primer
+// plano (sti; hlt): duerme sin candados y los vuelve a tomar al despertar.
+fn lk_sleep(me: i64) -> i64 {
+    let m = proc_lkm[me];
+    lk_drop_owner(me);
+    proc_lkm[me] = m;
+    return m;
+}
+
+fn lk_wake(me: i64, m: i64) -> i64 {
+    proc_lkm[me] = 0;
+    if ((m & lk_smask) != 0) { lk_bug = lk_bug + 1; }
+    lk_take_slot(me, m & ~lk_smask);
+    return 0;
+}
+
+// El proceso me espera los candados busy, que tiene el shell. Su marco vuelve
+// a ejecutar `syscall` con rax = nr y los argumentos en rdi, rsi, rdx, r10 y
+// r8; rbp y r12..r15 son los del usuario (el cuerpo de la syscall no los
+// toca: save_context los lee sin nombrarlos), rbx, rcx, r9 y r11 en 0 (la
+// vuelta de una syscall los pisa igual). La CPU pasa al shell. No vuelve.
+fn lk_park(me: i64, busy: i64, nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    save_context(&lk_uctx);
+    read_user_ctx();
+    let urbp = user_rbp();
+    forge(me, uctx_rip - 2, uctx_rsp, uctx_rfl | 0x202);
+    let fr: *u64 = proc_ksp[me] as *u64;
+    fr[0] = lk_uctx.r15;
+    fr[1] = lk_uctx.r14;
+    fr[2] = lk_uctx.r13;
+    fr[3] = lk_uctx.r12;
+    fr[5] = a4;
+    fr[7] = a5;
+    fr[8] = a1;
+    fr[9] = a2;
+    fr[10] = urbp;
+    fr[12] = a3;
+    fr[14] = nr;
+    proc_lkw[me] = busy;
+    let k = 0;
+    while (k < LK_N) {
+        if ((busy & (1 << k)) != 0) { lk_parks[k] = lk_parks[k] + 1; }
+        k = k + 1;
+    }
+    bg_shell();
+    return 0;
+}
+
+// La ranura i espera un candado que el shell todavía tiene.
+fn lk_blocked(i: i64) -> i64 {
+    if ((proc_lkw[i] & lk_smask) != 0) { return 1; }
+    return 0;
+}
+
+// Ranuras que esperan alguno de los bits m.
+fn lk_waiters(m: i64) -> i64 {
+    let n = 0;
+    let i = 0;
+    while (i < NPROC) {
+        if (proc_state[i] != 0 && (proc_lkw[i] & m) != 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+// ---- `lock` (comando del shell) ----
+
+fn lk_put_owner(o: i64) -> i64 {
+    if (o == LK_FREE) { puts("libre"); return 0; }
+    if (o == LK_SHELL) { puts("shell"); return 0; }
+    putc('r');
+    put_int(o - LK_SLOT0);
+    return 0;
+}
+
+// `lock`: el estado antes de imprimir (la línea que se imprime es del shell).
+//   lock fs=<d> zone=<d> con=<d> parks fs=<n> zone=<n> con=<n> muertos=<n>
+//     esperas-muertas=<n> viejos=<n> bug=<n> diferidos=<n> cmd=<n> espera=<n>
+// <d>: libre, shell o r<ranura>. cmd: cambios de contexto del PIT con el
+// shell dentro de un comando (no esperando una tecla, no en spin).
+fn lk_stat() -> i64 {
+    let o0 = lk_owner[0];
+    let o1 = lk_owner[1];
+    let o2 = lk_owner[2];
+    let w = lk_waiters(LKB_FS | LKB_ZONE | LKB_CON);
+    puts("lock fs=");
+    lk_put_owner(o0);
+    puts(" zone=");
+    lk_put_owner(o1);
+    puts(" con=");
+    lk_put_owner(o2);
+    puts(" parks fs=");
+    put_int(lk_parks[0]);
+    puts(" zone=");
+    put_int(lk_parks[1]);
+    puts(" con=");
+    put_int(lk_parks[2]);
+    puts(" muertos=");
+    put_int(lk_dead);
+    puts(" esperas-muertas=");
+    put_int(lk_wdead);
+    puts(" viejos=");
+    put_int(lk_stale);
+    puts(" bug=");
+    put_int(lk_bug);
+    puts(" diferidos=");
+    put_int(lk_defer);
+    puts(" cmd=");
+    put_int(nsw_cmd);
+    puts(" espera=");
+    put_int(w);
+    putc('\n');
+    return 0;
+}
+
+// Nombre de candado en line[pos..]: LK_FS, LK_ZONE, o -1 (no existe; `con`
+// no se puede tener a mano, es por línea).
+fn lk_parse(pos: i64) -> i64 {
+    if (pos + 2 <= line_len && line[pos] == 'f' && line[pos + 1] == 's' && (pos + 2 == line_len || line[pos + 2] == ' ')) { return LK_FS; }
+    if (pos + 4 <= line_len && line[pos] == 'z' && line[pos + 1] == 'o' && line[pos + 2] == 'n' && line[pos + 3] == 'e' && (pos + 4 == line_len || line[pos + 4] == ' ')) { return LK_ZONE; }
+    return 0 - 1;
+}
+
+let lk_hold_buf: [u8; 80];
+
+// Procesos que esperan un retiro: muriendo por un fallo (PS_DOOMED) o de una
+// zona que pasó su cputot (zone_kpend).
+fn lk_pending() -> i64 {
+    let n = 0;
+    let i = 0;
+    while (i < NPROC) {
+        let st = proc_state[i];
+        let z = proc_zone[i];
+        if (st == PS_DOOMED) {
+            n = n + 1;
+        } else if (st != 0 && st != 3 && st != 5 && z > 0 && z < 8 && zone_kpend[z] != 0) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn lk_hold_cmd(cl: i64) -> i64 {
+    if (cl <= 0) { return 0; }
+    let i = 0;
+    while (i < cl) {
+        line[i] = lk_hold_buf[i];
+        i = i + 1;
+    }
+    line_len = cl;
+    run_command();
+    return 0;
+}
+
+// Diagnóstico de los candados que duermen:
+//   lock hold <fs|zone> <ticks> [comando]   toma el candado, gasta los ticks
+//       (los procesos siguen; los que lo necesitan esperan), informa, corre
+//       el comando con el candado tomado (es reentrante) y lo suelta.
+//   lock run <fs|zone> <ticks> <comando>    lo mismo, pero el comando va
+//       antes de gastar los ticks (lo que arranca corre con el candado tomado).
+// Informe, con el candado todavía tomado:
+//   lock <hold|run> <c> ticks=<n> espera=<ranuras que lo esperan>
+//     pendientes=<retiros que esperan: fallo de anillo 3 o cputot>
+//   lock <hold|run> fin <c> parks=<syscalls que lo esperaron mientras tanto>
+// Lo que quedó pendiente sale después de la línea `fin`, al soltarlo.
+// Errores: `lock fail 1 candado-desconocido`, `lock fail 2 ticks` (fuera de
+// 1..6000), `lock fail 3 sin-comando` (run sin comando). Otra palabra:
+// `usage: ...`.
+fn cmd_lock() -> i64 {
+    let pos = 4;
+    while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+    if (pos >= line_len) { return lk_stat(); }
+    let mode = 0;
+    if (pos + 4 <= line_len && line[pos] == 'h' && line[pos + 1] == 'o' && line[pos + 2] == 'l' && line[pos + 3] == 'd') { mode = 1; }
+    if (pos + 3 <= line_len && line[pos] == 'r' && line[pos + 1] == 'u' && line[pos + 2] == 'n') { mode = 2; }
+    if (mode == 0) {
+        puts("usage: lock [hold|run <fs|zone> <ticks> [comando]]\n");
+        return 0;
+    }
+    if (mode == 1) { pos = pos + 4; } else { pos = pos + 3; }
+    while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+    let k = lk_parse(pos);
+    if (k < 0) {
+        puts("lock fail 1 candado-desconocido\n");
+        return 0;
+    }
+    while (pos < line_len && line[pos] != ' ') { pos = pos + 1; }
+    parse_pos = pos;
+    let n = parse_int();
+    if (n < 1 || n > 6000) {
+        puts("lock fail 2 ticks\n");
+        return 0;
+    }
+    pos = parse_pos;
+    while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+    let cl = 0;
+    while (pos + cl < line_len && cl < 79) {
+        lk_hold_buf[cl] = line[pos + cl];
+        cl = cl + 1;
+    }
+    if (mode == 2 && cl == 0) {
+        puts("lock fail 3 sin-comando\n");
+        return 0;
+    }
+    let mname: *u8 = "lock hold ";
+    if (mode == 2) { mname = "lock run "; }
+    let b = 1 << k;
+    let p0 = lk_parks[k];
+    lk_shell_take(b);
+    if (mode == 2) { lk_hold_cmd(cl); }
+    let t0 = ticks;
+    shell_spin = shell_spin + 1;
+    while (ticks - t0 < n) { pause(); }
+    shell_spin = shell_spin - 1;
+    puts(mname);
+    puts(lk_name(k));
+    puts(" ticks=");
+    put_int(n);
+    puts(" espera=");
+    put_int(lk_waiters(b));
+    puts(" pendientes=");
+    put_int(lk_pending());
+    putc('\n');
+    if (mode == 1) { lk_hold_cmd(cl); }
+    puts(mname);
+    puts("fin ");
+    puts(lk_name(k));
+    puts(" parks=");
+    put_int(lk_parks[k] - p0);
+    putc('\n');
+    lk_shell_give(b);
+    return 0;
+}

@@ -184,7 +184,17 @@ fn pmm_err_name(code: i64) -> *u8 {
 // Dirección del marco o 0. pmm_last_err: PMM_OK, PMM_E_QUOTA o PMM_E_NOMEM.
 // Se saltan de a 64 páginas los qwords del bitmap en cero (todo ocupado): con el
 // pool casi vacío, `pmm edge` pide decenas de miles de marcos seguidos.
+// SHELL-PREEMPT: con IF = 0 (una vuelta acotada por el bitmap): el shell
+// apropiable y la IRQ que retira procesos (release_proc) no se cruzan a mitad
+// de un marco.
 fn alloc_from(lo: i64, hi: i64) -> i64 {
+    let fl: u64 = irq_save();
+    let pa = alloc_from_irqoff(lo, hi);
+    irq_restore(fl);
+    return pa;
+}
+
+fn alloc_from_irqoff(lo: i64, hi: i64) -> i64 {
     if (charge_zone > 0 && zone_room(charge_zone) == 0) {
         pmm_last_err = PMM_E_QUOTA;
         return 0;
@@ -218,6 +228,13 @@ fn alloc_high_page() -> i64 { return alloc_from(512, 32768); }
 // Devuelve un marco al pool. PMM_OK solo si alloc_from lo había entregado; si
 // no, un código que dice por qué no (ver PMM_E_*), y el pool no cambia.
 fn free_page(pa: i64) -> i64 {
+    let fl: u64 = irq_save();
+    let r = free_page_irqoff(pa);
+    irq_restore(fl);
+    return r;
+}
+
+fn free_page_irqoff(pa: i64) -> i64 {
     if ((pa & 4095) != 0) { return PMM_E_ALIGN; }
     if (pa < 0 || pa >= 0x8000000) { return PMM_E_RANGE; }
     let page = pa >> 12;

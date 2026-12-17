@@ -160,6 +160,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/gdt.lap \
                      $(KERNEL_SRC)/copihue/sched.lap \
                      $(KERNEL_SRC)/copihue/usermode.lap \
+                     $(KERNEL_SRC)/copihue/lock.lap \
                      $(KERNEL_SRC)/copihue/nx.lap \
                      $(KERNEL_SRC)/copihue/hh.lap \
                      $(KERNEL_SRC)/copihue/vm.lap \

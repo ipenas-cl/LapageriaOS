@@ -15,6 +15,7 @@ import "paging.lap";
 import "gdt.lap";
 import "sched.lap";
 import "usermode.lap";
+import "lock.lap";
 import "nx.lap";
 import "hh.lap";
 import "vm.lap";

@@ -645,10 +645,13 @@ fn udp_recv(me: i64, s: i64, fd: i64, buf: i64, max: i64, srcp: i64, tmo: i64) -
         // shell (SCHED: el PIT lo despierta en la ronda, bg_tick).
         if (bg_on != 0 && shell_ksp != 0) { udp_park(me, 0 - 1); }
         // Nadie más listo: se duerme aquí hasta la próxima interrupción
-        // (PIT o e1000) y se vuelve a mirar.
+        // (PIT o e1000) y se vuelve a mirar. SHELL-PREEMPT: sin candados
+        // mientras IF = 1 (lock.lap).
+        let lm = lk_sleep(me);
         sti();
         hlt();
         cli();
+        lk_wake(me, lm);
     }
     return 0;
 }

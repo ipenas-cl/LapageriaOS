@@ -189,6 +189,9 @@ fn zone_note_switch(pid: i64, fz: i64, tz: i64) -> i64 {
 }
 
 fn switch_to(n: i64) -> i64 {
+    // SHELL-PREEMPT: el que deja la CPU suelta lo que tomó su syscall (una que
+    // duerme o cede); desde el PIT, en anillo 3, no tiene nada.
+    lk_drop_owner(cur_i);
     let from = proc_pid[cur_i];
     let to = proc_pid[n];
     let fz = proc_zone[cur_i];
@@ -379,8 +382,10 @@ fn timer_idle_switch() -> i64 {
 fn timer_should_switch() -> i64 {
     if (sched_on == 0) { return 0; }
     // ZONAS-01: retira los procesos de una zona que pasó su tope total de
-    // CPU (zman.lap). Si retira al que corre, no vuelve.
-    zm_cpu_reap();
+    // CPU (zman.lap). Si retira al que corre, no vuelve. SHELL-PREEMPT: en
+    // primer plano el shell no tiene candados (sched_go) y una syscall que
+    // espera con sti; hlt los soltó (lk_sleep): siempre está todo libre.
+    if (lk_quiet() != 0) { zm_cpu_reap(); }
     if (idle_on != 0) { return timer_idle_switch(); }
     if ((saved_cs & 3) != 3) { return 0; }
     // Cuota agotada: otro proceso con cuota o tarea ociosa, aunque nadie
@@ -471,6 +476,9 @@ fn release_proc(pi: i64) -> i64 {
     proc_stk[pi] = 0;
     udp_release(pi);
     tcp_release(pi);
+    // SHELL-PREEMPT: lo que tenía su syscall (exit) se suelta, y si esperaba
+    // un candado del shell deja de esperar (lock.lap).
+    lk_slot_gone(pi);
     // SCHED: un padre dormido en wait despierta: si al hijo lo retiraron (halt,
     // kill, el tope de CPU) no va a haber exit que lo despierte. Su wait vuelve
     // a mirar y da lo que corresponda (el zombi si salió con exit; si no,
@@ -562,6 +570,68 @@ fn user_fault_rec() -> i64 {
 // EX-15: salvo en #PF, antes va la misma línea que de anillo 0
 // (exc_report: `exception: vector N <nombre> [err=...] rip=<64 bits>`).
 fn user_kill(vec: i64, err: i64, has_err: i64, addr: i64) -> i64 {
+    // SHELL-PREEMPT: con el shell sacado a mitad de algo que tiene candados
+    // (fs, zonas, una línea de la consola), el retiro espera (user_doom).
+    if (bg_on != 0 && shell_ksp != 0 && lk_quiet() == 0) { return user_doom(vec, err, has_err, addr); }
+    return user_kill_now(vec, err, has_err, addr);
+}
+
+// El proceso en curso queda muriendo (PS_DOOMED): no corre más y la CPU pasa
+// al shell, que tiene los candados. doom_reap lo da de baja después, con todo
+// libre, con las mismas líneas y el mismo código de salida que user_kill.
+let proc_kvec: [i64; NPROC];
+let proc_kerr: [i64; NPROC];
+let proc_khas: [i64; NPROC];
+let proc_kaddr: [i64; NPROC];
+const PS_DOOMED = 7;
+
+fn user_doom(vec: i64, err: i64, has_err: i64, addr: i64) -> i64 {
+    let me = cur_i;
+    proc_kvec[me] = vec;
+    proc_kerr[me] = err;
+    proc_khas[me] = has_err;
+    proc_kaddr[me] = addr;
+    proc_state[me] = PS_DOOMED;
+    lk_defer = lk_defer + 1;
+    bg_shell();
+    return 0;
+}
+
+// Con todos los candados libres (lk_reap, o el PIT con lk_quiet): da de baja a
+// los que murieron por un fallo de anillo 3 mientras el shell tenía candados.
+// Lo mismo que user_kill_now y la rama en segundo plano de exit_current: la
+// línea del fallo, `user killed`, el código EXIT_KILLED + vec (zombi si el
+// padre vive) y `exit pid=`.
+fn doom_reap() -> i64 {
+    let i = 0;
+    while (i < NPROC) {
+        if (proc_state[i] == PS_DOOMED) {
+            uline_flush(i);
+            putc('\n');
+            let vec = proc_kvec[i];
+            if (vec != 14) { exc_report(vec, proc_kerr[i], proc_khas[i], 0, proc_kaddr[i]); }
+            puts("user killed pid=");
+            put_int(proc_pid[i]);
+            puts(" vec=");
+            put_int(vec);
+            puts(" err=");
+            put_hex(proc_kerr[i]);
+            puts(" addr=");
+            put_hex64(proc_kaddr[i]);
+            puts("\n");
+            user_kills = user_kills + 1;
+            let par = parent_slot(i);
+            proc_xcode[i] = EXIT_KILLED + vec;
+            release_proc(i);
+            if (par >= 0) { proc_state[i] = 5; }
+            exit_log(i);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn user_kill_now(vec: i64, err: i64, has_err: i64, addr: i64) -> i64 {
     uline_flush(cur_i);
     putc('\n');
     if (vec != 14) { exc_report(vec, err, has_err, 0, addr); }
@@ -791,6 +861,8 @@ fn proc_begin(pi: i64) -> i64 {
     proc_stk[pi] = 0;
     udp_release(pi);
     tcp_release(pi);
+    proc_lkw[pi] = 0;
+    proc_lkm[pi] = 0;
     proc_zone[pi] = build_zone;
     if (zone_acquire(build_zone) != 0) { return 0; }
     proc_held[pi] = 1;
@@ -1003,6 +1075,9 @@ fn dump_tables() -> i64 {
 
 fn sched_go() -> i64 {
     let iflags: u64 = irq_save();
+    // SHELL-PREEMPT: los procesos de primer plano no encuentran candados del
+    // shell (que no está a mitad de nada mientras espera aquí).
+    lk_shell_suspend();
     // save_context devuelve 0. Se pisa rip con la etiqueta: resume_shell
     // vuelve ahí, con este marco, y save_context no devuelve 1.
     if (save_context(&shell_ctx) == 0) {
@@ -1023,6 +1098,7 @@ fn sched_go() -> i64 {
     write_cr3(0x1000);
     tss.rsp0 = 0x86000;
     set_syscall_stack(0x81000);
+    lk_shell_resume();
     irq_restore(iflags);
     putc('\n');
     puts("run end\n");
@@ -1080,6 +1156,13 @@ let volatile bg_tk_proc: i64 = 0;
 // Ticks que el PIT le encontró a cada proceso corriendo (en anillo 3 o en
 // una syscall). `ps` los muestra.
 let proc_ticks: [i64; NPROC];
+// SHELL-PREEMPT: el shell dentro de un comando (run_command, anidado por
+// `rep` y `lock hold`), y dentro de un spin de diagnóstico (`spin`, `lock
+// hold`). nsw_cmd cuenta los cambios shell -> proceso del PIT con el shell
+// dentro de un comando que no es spin y sin esperar tecla (`lock` lo muestra).
+let volatile shell_incmd: i64 = 0;
+let volatile shell_spin: i64 = 0;
+let volatile nsw_cmd: i64 = 0;
 
 // Lo que escribe una zona en segundo plano empieza en una línea propia, no
 // pegado al prompt o a lo que se está tecleando (kbd_getc lo vuelve a
@@ -1094,18 +1177,23 @@ fn bg_alive() -> i64 {
     let i = 0;
     while (i < NPROC) {
         let st = proc_state[i];
-        if (st == 1 || st == 2 || st == 4 || st == 6) { return 1; }
+        if (st == 1 || st == 2 || st == 4 || st == 6 || st == PS_DOOMED) { return 1; }
         i = i + 1;
     }
     return 0;
 }
 
 // Un proceso que puede tomar la CPU: listo o corriendo, con marco, y con la
-// cuota por ventana de su zona sin agotar.
+// cuota por ventana de su zona sin agotar. SHELL-PREEMPT: tampoco uno que
+// espera un candado que el shell todavía tiene (lk_blocked), ni uno de una
+// zona que pasó su cputot y espera que lo retiren (zone_kpend).
 fn bg_eligible(i: i64) -> i64 {
     if (proc_state[i] != 1 && proc_state[i] != 2) { return 0; }
     if (proc_ksp[i] == 0) { return 0; }
     if (zcpu_throttled(proc_zone[i]) != 0) { return 0; }
+    if (lk_blocked(i) != 0) { return 0; }
+    let z = proc_zone[i];
+    if (z > 0 && z < 8 && zone_kpend[z] != 0) { return 0; }
     return 1;
 }
 
@@ -1149,6 +1237,7 @@ fn bg_next(c: i64) -> i64 {
 // Proceso -> shell. El marco del proceso ya está en proc_ksp. Carga lo del
 // shell (CR3, TSS.rsp0, pila de syscall) y devuelve su marco (saved_ksp).
 fn bg_leave() -> i64 {
+    lk_drop_owner(cur_i);
     if (proc_state[cur_i] == 2) { proc_state[cur_i] = 1; }
     sched_on = 0;
     write_cr3(shell_cr3);
@@ -1195,8 +1284,13 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
     if (sched_on == 0) {
         bg_tk_shell = bg_tk_shell + 1;
         if (shell_pre == 0) { return 0; }
-        // El shell está en una ventana: se puede imprimir y retirar.
-        zm_cpu_reap();
+        // SHELL-PREEMPT: se imprime y se retira solo con todos los candados
+        // libres; si el shell tiene alguno, el retiro queda pendiente (lk_reap
+        // al soltarlo). Una IRQ nunca toma un candado.
+        if (lk_quiet() != 0) {
+            doom_reap();
+            zm_cpu_reap();
+        }
         q_used = q_used + 1;
         if (shell_idle == 0 && q_used < SCHED_Q) { return 0; }
         let n = bg_pick_from(cur_i);
@@ -1204,6 +1298,7 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
             q_used = 0;
             return 0;
         }
+        if (shell_incmd != 0 && shell_idle == 0 && shell_spin == 0) { nsw_cmd = nsw_cmd + 1; }
         shell_ksp = ksp;
         shell_cr3 = read_cr3();
         return bg_enter(n);
@@ -1211,26 +1306,34 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
     bg_tk_proc = bg_tk_proc + 1;
     saved_cs = cs;
     saved_ksp = ksp;
-    zm_cpu_reap();
+    if (lk_quiet() != 0) {
+        doom_reap();
+        zm_cpu_reap();
+    }
     // Dentro de una syscall no se cambia (no debería pasar: corren con IF=0).
     if ((cs & 3) != 3) { return 0; }
     q_used = q_used + 1;
     let z = proc_zone[cur_i];
     let thr = zcpu_throttled(z);
+    // SHELL-PREEMPT: su zona pasó el cputot y el retiro espera a que el shell
+    // suelte sus candados: deja la CPU ya y no vuelve a correr (bg_eligible).
+    let kp = 0;
+    if (z > 0 && z < 8 && zone_kpend[z] != 0) { kp = 1; }
     let key = 0;
     if (shell_idle != 0 && kbd_head != kbd_tail) { key = 1; }
-    if (thr == 0 && key == 0 && q_used < SCHED_Q) { return 0; }
+    if (thr == 0 && kp == 0 && key == 0 && q_used < SCHED_Q) { return 0; }
     let n = BG_SHELL;
     if (key == 0) { n = bg_next(cur_i); }
     if (n == 0 - 1) {
         // Nadie más: sigue el mismo, salvo que agotó su cuota (tope duro): el
         // shell espera con hlt hasta que la ventana se renueve.
-        if (thr == 0 || shell_ksp == 0) {
+        if ((thr == 0 && kp == 0) || shell_ksp == 0) {
             q_used = 0;
             return 0;
         }
         n = BG_SHELL;
     }
+    if (kp != 0) { lk_defer = lk_defer + 1; }
     if (thr != 0) { zcpu_thr[z] = zcpu_thr[z] + 1; }
     proc_ksp[cur_i] = ksp;
     if (n == BG_SHELL) { return bg_leave(); }
@@ -1246,6 +1349,7 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
 // y dormir (sti deja pasar una instrucción, el hlt).
 fn bg_wait() -> i64 {
     if (net_on != 0 && net_irq_on == 0) { net_poll(); }
+    lk_con_idle();
     cli();
     if (kbd_head == kbd_tail) {
         shell_idle = 1;
@@ -1264,9 +1368,15 @@ fn bg_wait() -> i64 {
 // antes de la primera zona. 1 si no hay (o ya no hay) modo en segundo plano.
 fn bg_check_end() -> i64 {
     if (bg_on == 0) { return 1; }
-    if (bg_alive() != 0) { return 0; }
+    // SHELL-PREEMPT: mirar y apagar el modo de una vez, sin el PIT en medio.
+    let fl: u64 = irq_save();
+    if (bg_alive() != 0) {
+        irq_restore(fl);
+        return 0;
+    }
     bg_nl();
     bg_on = 0;
+    irq_restore(fl);
     reap_all();
     puts("zone bg fin mem=");
     put_int(pmm_free);
@@ -1323,6 +1433,7 @@ fn ps_state(st: i64) -> *u8 {
     if (st == 4) { return "duerme"; }
     if (st == 5) { return "zombi"; }
     if (st == 6) { return "wait"; }
+    if (st == PS_DOOMED) { return "muere"; }
     return "libre";
 }
 

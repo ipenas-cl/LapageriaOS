@@ -412,6 +412,8 @@ fn wait_park(me: i64, q: i64, pid: i64, flags: i64) -> i64 {
     }
     proc_state[me] = 6;
     if (bg_on != 0 && shell_ksp != 0) { bg_shell(); }
+    // SHELL-PREEMPT: duerme sin los candados de su syscall.
+    lk_drop_owner(me);
     idle_on = 1;
     saved_ksp = idle_forge();
     resume_frame();
@@ -611,6 +613,8 @@ fn sys_exec(uname: i64) -> i64 {
     forge(pi, ex_ent[0], top, 0x202);
     proc_state[pi] = 2;
     saved_ksp = proc_ksp[pi];
+    // SHELL-PREEMPT: no vuelve por sys_user: suelta aquí lo de su syscall.
+    lk_drop_owner(pi);
     resume_frame();
     return 0;
 }
