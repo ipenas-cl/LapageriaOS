@@ -143,6 +143,21 @@ waitpre() {
     done
     return 1
 }
+# Cuando terminan las zonas en segundo plano, la primera tecla que llega hace
+# que el shell imprima `zone bg fin ...` y vuelva a mostrar el prompt, y ese
+# prompt de más adelanta a typewait. sync_shell teclea `echo syncN` y espera
+# la línea `syncN` (no un prompt) y un momento más.
+NSYNC=0
+sync_shell() {
+    local i
+    NSYNC=$((NSYNC + 1))
+    typeline "echo sync$NSYNC"
+    for i in $(seq 100); do
+        clean | grep -qx "sync$NSYNC" && break
+        sleep 0.1
+    done
+    sleep 0.5
+}
 # Salida de la última corrida del comando $1 (hasta el prompt siguiente).
 win() {
     clean | awk -v c="lapageria> $1" '
@@ -228,6 +243,7 @@ Z=${Z:-1}
 nend=$(countpre "zone bg end dz estado=exited")
 typewait "zone boot dz bg" 50
 waitpre "zone bg end dz estado=exited" $((nend + 1)) 100 || bad "dz no terminó: $(clean | tail -5 | tr '\n' '|')"
+sync_shell
 P=$(clean | sed -n 's/^zone boot bg dz pid=\([0-9]*\)$/\1/p' | tail -1)
 [ -n "$P" ] || bad "falta 'zone boot bg dz pid=...'"
 P=${P:-1}
@@ -310,6 +326,7 @@ PC=$(clean | sed -n 's/^zone boot bg dc pid=\([0-9]*\)$/\1/p' | tail -1); PC=${P
 waitpre "zone bg end dc estado=cpu-stopped" 1 300 || bad "dc no llegó a cpu-stopped"
 typewait "zone halt dg" 50
 waitpre "zone bg end dg estado=halted" 1 100 || bad "dg no quedó halted"
+sync_shell
 typewait "zone destroy dg" 50
 want "trace off" "trace off"
 typewait "trace dump" 300
@@ -346,6 +363,7 @@ want "trace on" "trace on"
 nend=$(countpre "zone bg end dz estado=exited")
 typewait "zone boot dz bg" 50
 waitpre "zone bg end dz estado=exited" $((nend + 1)) 100 || bad "dz (filtro de zona) no terminó"
+sync_shell
 typewait "exec dtz" 300
 win "exec dtz" | grep -qx "dtz g ok" || bad "exec dtz (global): $(win 'exec dtz' | grep '^dtz' | tr '\n' '|')"
 want "trace off" "trace off"
@@ -382,6 +400,7 @@ want "trace on" "trace on"
 nend=$(countpre "zone bg end dz estado=exited")
 typewait "zone boot dz bg" 50
 waitpre "zone bg end dz estado=exited" $((nend + 1)) 100 || bad "dz (filtro de pid) no terminó"
+sync_shell
 want "trace off" "trace off"
 typewait "trace stat" 30
 fp=$(statf "trace stat" filtered)
@@ -396,6 +415,7 @@ want "trace on" "trace on"
 nend=$(countpre "zone bg end dz estado=exited")
 typewait "zone boot dz bg" 50
 waitpre "zone bg end dz estado=exited" $((nend + 1)) 100 || bad "dz (filtro de pid 0) no terminó"
+sync_shell
 want "trace off" "trace off"
 typewait "trace dump" 200
 d=$(evs "trace dump")
