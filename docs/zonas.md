@@ -766,11 +766,16 @@ proceso de una zona en segundo plano (`exited` si salió solo, `halted`,
 cuadran, `zone leak`. Lo que escribe una zona sale en su propia línea, y el
 prompt con lo que se estaba tecleando vuelve a salir debajo.
 
-Con zonas en segundo plano solo pasan los comandos que no arman procesos ni
-tocan el planificador o el disco entero: `help`, `echo`, `ticks`, `irqs`,
-`spin` y `ps`; `zone list`, `ls`, `halt`, `boot`, `cpu`, `create` y
-`destroy`; `fs cat`, `ls` y `stat`; `net stat`, `udp stat` y `tcp stat`. Los
-demás responden `shell busy: zonas en segundo plano` y no hacen nada.
+Con zonas en segundo plano solo pasan los comandos que no arman procesos en
+primer plano ni tocan el planificador o la red: `help`, `echo`, `ticks`,
+`irqs`, `spin`, `ps`, `rep` y `lock`; `zone list`, `ls`, `halt`, `boot`,
+`cpu`, `create` y `destroy`; `fs cat`, `ls`, `stat` y (SHELL-PREEMPT, con el
+candado del fs) `write`, `append`, `create`, `mkdir`, `rm`, `scrub`, `check`,
+`bigw` y `bigr`; `disk rd`; `net stat`, `udp stat` y `tcp stat`. Los demás
+(entre ellos `fs format`, `rollback` y `migrate`, que cambian el fs entero
+debajo de las zonas) responden `shell busy: zonas en segundo plano` y no hacen
+nada. Desde SHELL-PREEMPT los procesos siguen corriendo mientras el shell
+ejecuta cualquiera de estos comandos (ver «Candados y shell apropiable»).
 
 Los códigos de `zone halt` no cambian: inexistente 30, sin manifiesto 50,
 no corre 45 (también el segundo `halt` seguido).
@@ -827,29 +832,27 @@ cursor de la consola, los sockets). La regla:
   queda a medias: las que esperan (`recv`, `accept`, `wait`) dejan un marco
   que vuelve a ejecutar el `syscall` y ceden la CPU (`udp_park`, `tcp_park`,
   `wait_park`), al otro proceso listo o, si no hay, al shell.
-- El **shell** se cambia solo dentro de una **ventana** (`shell_pre = 1`):
-  la espera de una tecla (`bg_wait`, desde `kbd_getc`: `hlt` con IF = 1) y el
-  comando de diagnóstico `spin`. En una ventana el shell no tiene nada a
-  medias (ni el fs, ni la consola, ni una tabla), así que mientras tanto un
-  proceso puede hacer cualquier syscall. Fuera de las ventanas el shell
-  tiene la CPU hasta volver a una: es un candado grande del kernel que tiene
-  el shell. Un comando como `zone halt` o `fs cat` corre con los procesos
-  quietos, como antes.
+- El **shell** se cambia en **cualquier punto donde IF = 1**, también a mitad
+  de un comando (SHELL-PREEMPT). Hasta SCHED solo dentro de una ventana
+  (`shell_pre`: la espera de una tecla y `spin`), y fuera de ellas tenía un
+  candado grande del kernel; ahora `shell_pre` ya no existe y lo que el shell
+  puede tener a medias lo protegen candados finos (siguiente sección).
 
-Así, de dos contextos que tocan el kernel, a lo más uno está a mitad de algo.
-`zone halt` y `zone boot` sacan y meten procesos sin carreras: los procesos
-están parados con su marco guardado.
+`zone halt` y `zone boot` sacan y meten procesos con IF = 0 (secciones
+cortas), así que el PIT nunca ve una ranura a medio armar o a medio liberar.
 
 **cputot y la cuota se cobran con el shell ocupado.** Con `bg_on`,
 `zcpu_tick` y `udp_tick` corren en cada tick, corra quien corra: la ventana
 de 20 ticks avanza con el tiempo, cada tick en que corre un proceso se le
 cobra a su zona (y a `ps`, ticks por proceso), y `zm_cpu_reap` retira a una
-zona que pasó `cputot` desde el tick del proceso o desde una ventana del
-shell. Una zona en segundo plano queda `cpu-stopped` aunque el shell esté
-corriendo `spin`.
+zona que pasó `cputot` desde el tick del proceso o desde el del shell, con
+todos los candados libres (SHELL-PREEMPT; si el shell tiene uno, el proceso
+deja la CPU en ese tick y el retiro espera a que lo suelte). Una zona en
+segundo plano queda `cpu-stopped` aunque el shell esté corriendo comandos.
 
 **`spin <ticks>`** (1..6000) es el comando de diagnóstico: el shell gasta
-CPU (`pause`) hasta que pasan n ticks del PIT, dentro de una ventana, y dice
+CPU (`pause`) hasta que pasan n ticks del PIT (desde SHELL-PREEMPT ya no es
+una ventana: el shell se saca igual que en cualquier comando), y dice
 
 ```
 spin begin ticks=<n>
@@ -862,7 +865,7 @@ pero sí `cambios`.
 **`ps`** muestra la tabla y los contadores:
 
 ```
-ps <ranura> pid=<pid> zona=<z> estado=<listo|corre|saliendo|duerme|zombi|wait> ticks=<n>
+ps <ranura> pid=<pid> zona=<z> estado=<listo|corre|saliendo|duerme|zombi|wait|muere> ticks=<n>
 ps switch timer=<proceso -> proceso por el PIT> shell=<shell <-> proceso> yield=<n> q=2 nproc=8
 ```
 
@@ -870,6 +873,115 @@ Sin zonas en segundo plano nada de esto corre: `zone boot` sin `bg`, `exec`,
 `zone exec`, las cuotas por ventana y la tarea ociosa siguen con
 `timer_should_switch` como antes (cambiar cada tick si hay otro listo),
 ahora en ronda sobre las 8 ranuras.
+
+#### Candados y shell apropiable (SHELL-PREEMPT)
+
+Con zonas en segundo plano el PIT saca al shell en cualquier punto con
+IF = 1, también a mitad de `ls`, `cat`, `fs write`, `zone list`, `ps` o una
+lectura de disco: los procesos avanzan mientras el shell trabaja. Una sola CPU
+y tres contextos de anillo 0: el shell (IF = 1, apropiable), una syscall (corre
+entera con IF = 0; las que esperan vuelven a ejecutarse desde cero) y una IRQ
+(IF = 0). Así, **un candado solo puede quedar tomado a través de un cambio de
+contexto si lo tiene el shell**. `lock.lap`:
+
+| Candado | Protege | Lo toma el shell | Lo toman las syscalls |
+|---|---|---|---|
+| `LK_FS` | fs, disco (blk/ATA/AHCI), `exec_buf` y la carga de programas, `fs_name`/`fs_path` | `fs ...`, `disk ...`, `zone boot`, `zone create` | 6, 7, 30, 32 |
+| `LK_ZONE` | tablas de zonas y de procesos cuando el shell las recorre o cambia; `zone_raw/path/io` | `zone ...`, `ps` | 5, 6, 7, 8, 9, 25, 26, 27, 29, 30, 31, 32 |
+| `LK_CON` | la línea de la consola | por línea, en `putc`: del primer carácter al `'\n'`; la suelta al esperar una tecla | 1 (si vacía la línea), 2, 3, 5, 10, 11, 14, 23, 24, 26, 27, 29, 30, 32 |
+
+Dueño (`lk_owner`): libre (0), shell (1) o la ranura i (2 + i) durante su
+syscall; 0 solo quiere decir libre. Secciones cortas con IF = 0 para lo que
+es muy corto o lo toca una IRQ: cada carácter de `putc`, cada marco del PMM
+(`alloc_from`, `free_page`), cada sector ATA, armar y retirar un proceso
+(`zone boot`, `zone halt`), la red y la tabla de sockets (syscalls 12–22, la
+IRQ de la e1000, `tcp_tick`/`udp_tick`; el shell solo la lee con `net/udp/tcp
+stat` y lee el chip con IF = 0), la contabilidad de los candados y el fin del
+modo (`bg_check_end`).
+
+- **Shell.** `run_command` toma los candados del comando (`cmd_locks`) antes
+  de leer los argumentos a los búferes compartidos y los suelta al terminar.
+  Es reentrante. Nunca espera: cuando el shell corre, ninguna syscall está a
+  medias, así que todo candado está libre o ya es suyo (`viejos` cuenta si
+  alguna vez no fue así). `sched_go` le quita los candados mientras corren
+  procesos en primer plano.
+- **Syscall.** `sys_user` llama a `lk_sys_enter` antes que nada. Si el shell
+  tiene un candado que la syscall necesita, **no gira**: `lk_park` deja su
+  marco listo para volver a ejecutar el `syscall` con sus argumentos (rax,
+  rdi, rsi, rdx, r10, r8), su rbp y sus r12..r15 (los lee `save_context`; el
+  cuerpo de una syscall no los toca), y le da la CPU al shell, el dueño. No
+  vuelve a elegirse hasta que el shell lo suelte (`proc_lkw`, `bg_eligible`):
+  sin espera activa. Si no, la syscall los tiene hasta volver, ceder la CPU
+  (`switch_to`, `bg_leave`, `wait_park`, `sys_exec`) o morir
+  (`release_proc`). Las esperas con `sti; hlt` en primer plano (recv, accept
+  sin zonas en segundo plano) duermen sin candados.
+- **Traspaso.** Si el shell suelta un candado que alguien espera, cede la CPU
+  en el primer punto con IF = 1 (`lk_maybe_yield`: al final de
+  `lk_shell_give` o de `putc`): sin eso, el comando siguiente lo volvía a
+  tomar enseguida y el que esperaba solo entraba si el PIT caía justo en el
+  hueco (httpd tardaba más de 8 s en contestar). `cede` lo cuenta; no cuenta
+  como apropiación (`cmd`).
+- **IRQ.** Ninguna toma un candado. El retiro por `cputot` y la muerte por
+  un fallo de anillo 3 imprimen y tocan las tablas: se hacen solo con todos
+  los candados libres (`lk_quiet`). Si no, quedan pendientes: el proceso del
+  `cputot` deja la CPU en ese tick y ya no se elige (`zone_kpend`); el del
+  fallo queda `muere` (estado 7, `user_doom`) y la CPU pasa al shell. Los
+  retira `lk_reap` cuando el shell suelta su último candado, o el PIT en el
+  primer tick sin candados, con las mismas líneas y el mismo código de salida.
+- **Dueño muerto.** Lo que tenía una syscall que no vuelve (exit) lo suelta
+  `release_proc` (`muertos`); una ranura retirada mientras esperaba deja de
+  esperar (`esperas-muertas`). El shell no muere.
+- **Orden.** Un comando toma FS y después ZONE; CON es siempre por línea y
+  va último; una syscall los toma todos juntos al entrar. Como nadie espera
+  teniendo un candado (el shell nunca espera, una syscall espera antes de
+  tomar nada) el orden no puede cruzarse; se documenta igual.
+- **cputot, kill y `zone halt`** siguen andando con un proceso que espera un
+  candado: el que espera no corre, y `release_proc` lo retira igual.
+
+`lock` muestra el estado (antes de imprimir) y los contadores:
+
+```
+lock fs=<libre|shell|r<ranura>> zone=<...> con=<...> parks fs=<n> zone=<n> con=<n> muertos=<n> esperas-muertas=<n> viejos=<n> bug=<n> diferidos=<n> cmd=<n> cede=<n> espera=<n>
+```
+
+`parks`: syscalls que esperaron cada candado. `viejos` y `bug` tienen que
+quedar en 0 (un candado de una ranura con el shell corriendo; un give sin take
+o una syscall que encuentra un candado del shell con el shell fuera de la
+ronda). `diferidos`: retiros que esperaron los candados. `cmd`: cambios de
+contexto del PIT con el shell dentro de un comando (no esperando una tecla,
+no en `spin`, no cediendo). `espera`: ranuras que esperan ahora.
+
+Para probar los bordes: `lock hold <fs|zone> <ticks> [comando]` toma el
+candado, gasta los ticks, informa y corre el comando con el candado tomado;
+`lock run <fs|zone> <ticks> <comando>` corre el comando primero:
+
+```
+lock <hold|run> <c> ticks=<n> espera=<ranuras que lo esperan> pendientes=<retiros que esperan>
+lock <hold|run> fin <c> parks=<syscalls que lo esperaron>
+```
+
+Errores, cada uno con su línea: `lock fail 1 candado-desconocido` (también
+`con`, que solo va por línea), `lock fail 2 ticks` (fuera de 1..6000),
+`lock fail 3 sin-comando` (`run` sin comando); otra palabra: `usage: ...`.
+
+`rep <n> <comando>[;<comando>...]` (n de 1 a 10000) corre los comandos n
+veces seguidas sin esperar teclas, cada uno con sus candados:
+
+```
+rep begin n=<n>
+rep fin n=<n> ticks=<ticks del PIT> cambios=<cmd durante el rep> parks=<esperas de candados>
+```
+
+No se anida; uno vacío o fuera de rango da `usage: ...`; uno que no se
+permite con zonas en segundo plano da `shell busy` y no corre ninguno.
+`disk rd <lba> <1..256>` lee sectores del disco de datos con `LK_FS` y da
+`disk rd lba=<l> n=<n> crc=<8 hex>` (o `disk rd fail <código del backend>`).
+
+**Qué no se interrumpe y por qué**: lo que corre con IF = 0 (arriba) y las
+syscalls. La espera de una tecla ya no es una ventana: el shell que espera
+cede en el primer tick (`shell_idle`), como antes. Una línea de un proceso de
+más de 128 bytes sale en dos vaciados del búfer de línea; si en medio no salió
+nada más, el segundo sigue la misma línea (`uline_cont`).
 
 #### Ranuras y pilas
 
@@ -923,6 +1035,27 @@ Contra `171a717` falla (54 comprobaciones): `spin` da `shell busy`, `ps` no
 existe, `gasta`/`ptab`/`wblk` no están en el disco y `procs=` es clave
 desconocida.
 
+### Prueba de SHELL-PREEMPT
+
+`tests/qemu_shellpreempt_test.sh` (en `make qemu-test`; sola con
+`make qemu-shellpreempt-test`). QEMU propio con e1000 y slirp, `hostfwd` al
+80 de `10.0.2.16`. Programas nuevos (AXE2, `fork plant`): `fsw` (escribe y
+relee archivos de su zona; modo en el archivo `modo`) y `falla` (muere por un
+#PF de anillo 3 sin tocar el fs).
+
+| Sección | Qué exige |
+|---|---|
+| (a) httpd y comandos reales | `rep 250` de `fs bigr`, `fs ls`, `fs cat`, `zone list`, `ps` y `disk rd` (no spin); 3 curl vuelven con 200 y `sitio: zona-wa` antes de `rep fin`, las respuestas salen entre `rep begin` y `rep fin`, `cambios` > 0; los 250 `fs big r` dicen ok, los `disk rd` dan un solo CRC; `lock` con `cmd` > 0 |
+| (b) fs concurrente | dos `fsw` (300 rondas de escribir y releer 3 archivos) y el shell con `rep 150` de `fs write/cat/bigr`: `mal=0`, `f0..f2` y `fin0..fin2` byte a byte, los archivos del shell intactos, `fs scrub ok`; `parks fs` crece, `muertos` > 0, todo libre, `bug=0`, `viejos=0` |
+| (c) regs | `lock run zone 150 zone boot rg bg`: el wait de `regs` espera el candado (`espera=1`) y se vuelve a ejecutar; rbx rsi r10 r8 r9 rdi en 0 (rdx salvo en wait) y wait da (-62, -1); r12/r13 sobreviven a la espera |
+| (d) cputot | `gasta` con `cputot=300` queda `cpu-stopped` con `ticks=300/300` entre `rep begin` y `rep fin` |
+| (e) bordes | cputot con `lock hold zone`: `pendientes=1`, retiro después de `fin` con `150/150`; `falla` con `lock run zone`: `pendientes=1`, `user killed ... vec=14` después de `fin`; `zone halt` con `fsw` esperando `LK_FS`: `espera=1`, `halted pag=0`, `esperas-muertas` crece; errores de `lock`, `rep` y `disk rd` con líneas distintas |
+| (f) cierre | `zone bg fin mem=N antes=N`, candados libres, `bug=0`, `viejos=0`, sin excepciones del kernel; solo `falla` murió por un fallo |
+
+Con `soloa` como segundo argumento corre solo (a) con comandos que ya se
+permitían antes (`fs ls/cat/stat`, `zone list`, `ps`), para medir contra una
+base a la que solo se le agregó `rep`.
+
 
 ### Prueba de ZONAS-IP
 
@@ -955,10 +1088,17 @@ código viejo, se ven todas); termina en 1 si hubo alguna.
   cambiar la constante: cada ranura cuesta 64 KiB de `.bss` de pilas.
   Mientras hay zonas en segundo plano el shell no arma otros procesos (`shell
   busy`).
-- **Concurrencia dentro del kernel.** El shell solo cede la CPU en sus
-  ventanas (la espera de una tecla y `spin`); un comando que toca el fs, el
-  disco, la consola o la red corre con los procesos quietos (candado grande).
-  Una syscall nunca se interrumpe para correr otra cosa. Una sola CPU.
+- **Concurrencia dentro del kernel.** Desde SHELL-PREEMPT el shell se
+  interrumpe en cualquier comando, con candados finos (arriba). Pero una
+  syscall nunca se interrumpe para correr otra cosa (corre con IF = 0), los
+  candados tienen granularidad de subsistema (un `fs ls` del shell hace
+  esperar a toda syscall del fs) y de comando (el shell tiene `LK_FS` todo el
+  comando, no solo durante cada llamada al fs). Una sola CPU: no hay candados
+  de giro ni atómicos entre CPUs. Los comandos que cambian el fs entero
+  (`fs format`, `rollback`, `migrate`), los de red que no son `stat`, y los
+  que arman procesos en primer plano siguen fuera con zonas en segundo plano.
+  Las otras esperas (`udp_park`, `tcp_park`, `wait_park`) siguen forjando el
+  marco con r12..r15 en 0 (solo `lk_park` los conserva).
 - **COW en fork.** fork copia cada página de usuario; no hay copia en
   escritura.
 - **Prioridades.** La ronda es pareja: no hay prioridades ni quantum por zona

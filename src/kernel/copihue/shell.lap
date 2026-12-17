@@ -82,6 +82,9 @@ fn cmd_help() -> i64 {
     puts("  irqs            keyboard IRQ count\n");
     puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
     puts("  ps              tabla de procesos y cambios de contexto\n");
+    puts("  rep <n> <cmd>   el comando n veces seguidas (procesos en bg siguen)\n");
+    puts("  lock [hold|run] candados del kernel; hold|run <fs|zone> <ticks> [cmd]\n");
+    puts("  disk rd <l> <n> lee n sectores del disco de datos (CRC)\n");
     puts("  cr3             CR3 and the bootloader page table\n");
     puts("  pf              read unmapped 0x200000\n");
     puts("  nx              bit NX, W^X y #PF de fetch\n");
@@ -388,12 +391,13 @@ fn cmd_fs() -> i64 {
 }
 
 // ZONAS-IP: con zonas en segundo plano (bg_on) los procesos ocupan las
-// ranuras de proceso, el planificador y la red. Mientras corre un comando
-// están quietos (SCHED: el shell solo cede la CPU en sus ventanas, la espera
-// de una tecla y `spin`). Solo pasan los comandos que no arman
-// procesos ni tocan el planificador, el disco entero o la red: help, echo,
-// ticks, irqs, spin, ps; zone list, ls, halt, boot, cpu, create y destroy (boot sin bg
-// da 67); fs cat, ls y stat; net, udp y tcp stat. Lo demás:
+// ranuras de proceso, el planificador y la red. SHELL-PREEMPT: mientras corre
+// un comando siguen corriendo (el PIT saca al shell en cualquier punto); lo
+// que el comando comparte con ellos lo protegen los candados (cmd_locks) o
+// secciones con IF = 0. Solo pasan los comandos que no arman procesos en
+// primer plano ni tocan el planificador o la red: help, echo, ticks, irqs,
+// spin, ps, rep, lock; zone list, ls, halt, boot, cpu, create y destroy (boot
+// sin bg da 67); fs (abajo); disk rd; net, udp y tcp stat. Lo demás:
 // `shell busy: zonas en segundo plano`.
 fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
@@ -405,14 +409,48 @@ fn bg_cmd_ok() -> i64 {
         if (fs_is("cpu") || fs_is("create") || fs_is("destroy")) { return 1; }
         return 0;
     }
+    // SHELL-PREEMPT: el fs tiene su candado (LK_FS), así que con zonas en
+    // segundo plano también se escribe: write, append, create, mkdir, rm,
+    // scrub, check, bigw y bigr. Siguen fuera format, rollback y migrate
+    // (cambian el fs entero debajo de las zonas) y las pruebas que lo rompen
+    // a propósito (corrupt, unmark, leak, blocks, snap). `disk rd` (solo
+    // lectura), `rep` (su comando se mira aparte) y `lock`.
     if (cmd_is("fs")) {
         if (fs_scan(2, fs_sub) < 0) { return 0; }
         if (fs_is("cat") || fs_is("ls") || fs_is("stat")) { return 1; }
+        if (fs_is("write") || fs_is("append") || fs_is("create") || fs_is("mkdir") || fs_is("rm")) { return 1; }
+        if (fs_is("scrub") || fs_is("check") || fs_is("bigw") || fs_is("bigr")) { return 1; }
         return 0;
     }
+    if (cmd_is("disk")) {
+        if (line_len >= 7 && line[5] == 'r' && line[6] == 'd') { return 1; }
+        return 0;
+    }
+    if (cmd_is("rep") || cmd_is("lock")) { return 1; }
     if (cmd_is("net") || cmd_is("udp") || cmd_is("tcp")) {
         if (fs_scan(3, fs_sub) < 0) { return 0; }
         if (fs_is("stat")) { return 1; }
+    }
+    return 0;
+}
+
+// SHELL-PREEMPT: los candados que toma un comando (lock.lap), antes de leer
+// sus argumentos a los búferes compartidos (fs_name, fs_path, zone_path...).
+// El fs y el disco: LK_FS. La tabla de zonas y la de procesos: LK_ZONE
+// (`zone boot` y `zone create` leen además el fs). Los demás comandos
+// permitidos con zonas en segundo plano no tocan estado compartido, o solo lo
+// leen con IF = 0 (`net/udp/tcp stat`). La consola (LK_CON) va por línea, en
+// putc. Los comandos que no se permiten con zonas en segundo plano solo
+// corren sin procesos vivos y no toman nada: si arrancan procesos lo hacen
+// con sched_go, que deja libres los candados del shell mientras corren.
+fn cmd_locks() -> i64 {
+    if (cmd_is("fs")) { return LKB_FS; }
+    if (cmd_is("disk")) { return LKB_FS; }
+    if (cmd_is("ps")) { return LKB_ZONE; }
+    if (cmd_is("zone")) {
+        if (fs_scan(4, fs_sub) < 0) { return LKB_ZONE; }
+        if (fs_is("boot") || fs_is("create")) { return LKB_FS | LKB_ZONE; }
+        return LKB_ZONE;
     }
     return 0;
 }
@@ -423,6 +461,156 @@ fn run_command() -> i64 {
         puts("shell busy: zonas en segundo plano\n");
         return 0;
     }
+    let m = cmd_locks();
+    lk_shell_take(m);
+    shell_incmd = shell_incmd + 1;
+    run_command_locked();
+    shell_incmd = shell_incmd - 1;
+    lk_shell_give(m);
+    return 0;
+}
+
+// `rep <n> <comando>[;<comando>...]`: los comandos n veces seguidas, sin
+// esperar teclas (cada uno con sus candados, como si se tecleara). Para medir
+// que los procesos avanzan con el shell ocupado en comandos reales. Imprime
+//   rep begin n=<n>
+//   rep fin n=<n> ticks=<ticks del PIT> cambios=<cambios shell -> proceso
+//     del PIT dentro de un comando> parks=<syscalls que esperaron un candado>
+// No se anida. Fuera de 1..10000, sin comando o con uno vacío: `usage: ...`;
+// un comando que no se permite con zonas en segundo plano: `shell busy: ...`
+// (y no corre ninguno).
+let rep_buf: [u8; 80];
+let rep_len: i64 = 0;
+let rep_on: i64 = 0;
+
+fn rep_usage() -> i64 {
+    puts("usage: rep <1..10000> <comando>[;<comando>...]\n");
+    return 0;
+}
+
+fn cmd_rep() -> i64 {
+    parse_pos = 3;
+    let n = parse_int();
+    while (parse_pos < line_len && line[parse_pos] == ' ') { parse_pos++; }
+    if (n < 1 || n > 10000 || parse_pos >= line_len || rep_on != 0) { return rep_usage(); }
+    rep_len = 0;
+    while (parse_pos < line_len) {
+        rep_buf[rep_len] = line[parse_pos];
+        rep_len++;
+        parse_pos++;
+    }
+    // Cada comando, antes de correr ninguno.
+    let a = 0;
+    while (a < rep_len) {
+        let b = rep_seg(a);
+        rep_line(a, b);
+        if (line_len == 0 || cmd_is("rep")) { return rep_usage(); }
+        if (bg_on != 0 && bg_cmd_ok() == 0) {
+            puts("shell busy: zonas en segundo plano\n");
+            return 0;
+        }
+        a = b + 1;
+    }
+    rep_on = 1;
+    puts("rep begin n=");
+    put_int(n);
+    putc('\n');
+    let t0 = ticks;
+    let c0 = nsw_cmd;
+    let p0 = lk_parks[0] + lk_parks[1] + lk_parks[2];
+    let i = 0;
+    while (i < n) {
+        let s = 0;
+        while (s < rep_len) {
+            let e = rep_seg(s);
+            rep_line(s, e);
+            run_command();
+            s = e + 1;
+        }
+        i++;
+    }
+    let t1 = ticks;
+    let c1 = nsw_cmd;
+    let p1 = lk_parks[0] + lk_parks[1] + lk_parks[2];
+    rep_on = 0;
+    puts("rep fin n=");
+    put_int(n);
+    puts(" ticks=");
+    put_int(t1 - t0);
+    puts(" cambios=");
+    put_int(c1 - c0);
+    puts(" parks=");
+    put_int(p1 - p0);
+    putc('\n');
+    return 0;
+}
+
+// Fin (exclusivo) del comando de rep_buf que empieza en a: el ';' o rep_len.
+fn rep_seg(a: i64) -> i64 {
+    let b = a;
+    while (b < rep_len && rep_buf[b] != ';') { b++; }
+    return b;
+}
+
+// line = rep_buf[a..b), sin los espacios del principio.
+fn rep_line(a: i64, b: i64) -> i64 {
+    while (a < b && rep_buf[a] == ' ') { a++; }
+    let i = 0;
+    while (a + i < b) {
+        line[i] = rep_buf[a + i];
+        i++;
+    }
+    line_len = i;
+    return 0;
+}
+
+// `disk rd <lba> <n>`: lee n sectores (1..256) del disco de datos desde lba
+// con el backend de bloques y da su CRC32 encadenado (con LK_FS: el disco es
+// del fs). `disk rd lba=<l> n=<n> crc=<8 hex>`, o `disk rd fail <código>`
+// (el del backend), o `usage: ...`.
+fn cmd_disk_rd() -> i64 {
+    parse_pos = 7;
+    let lba = parse_int();
+    let n = parse_int();
+    if (lba < 0 || n < 1 || n > 256) {
+        puts("usage: disk rd <lba> <1..256>\n");
+        return 0;
+    }
+    let r = blk_open();
+    if (r != 0) {
+        puts("disk rd fail ");
+        put_int(r);
+        putc('\n');
+        return 0;
+    }
+    if (lba + n > blk_sectors) {
+        puts("usage: disk rd <lba> <1..256>\n");
+        return 0;
+    }
+    let crc = 0;
+    let i = 0;
+    while (i < n) {
+        r = blk_rd(lba + i, blk_raw);
+        if (r != 0) {
+            puts("disk rd fail ");
+            put_int(r);
+            putc('\n');
+            return 0;
+        }
+        crc = crc32(blk_raw, 512) ^ ((crc << 1) & 0xFFFFFFFF);
+        i++;
+    }
+    puts("disk rd lba=");
+    put_int(lba);
+    puts(" n=");
+    put_int(n);
+    puts(" crc=");
+    put_hex(crc);
+    putc('\n');
+    return 0;
+}
+
+fn run_command_locked() -> i64 {
     if (cmd_is("help")) { cmd_help(); return 0; }
     if (cmd_is("echo")) {
         let i = 5;
@@ -463,6 +651,9 @@ fn run_command() -> i64 {
         return 0;
     }
     if (cmd_is("ps")) { cmd_ps(); return 0; }
+    // SHELL-PREEMPT: `rep <n> <comando>[;...]` y `lock [hold|run ...]` (lock.lap).
+    if (cmd_is("rep")) { cmd_rep(); return 0; }
+    if (cmd_is("lock")) { cmd_lock(); return 0; }
     if (cmd_is("cr3")) {
         let cr3 = read_cr3();
         puts("cr3=");
@@ -502,7 +693,11 @@ fn run_command() -> i64 {
     if (cmd_is("user")) { enter_user(); return 0; }
     if (cmd_is("sched")) { sched_demo(); return 0; }
     // Disco de datos: identify, bloque con CRC y un byte corrompido.
-    if (cmd_is("disk")) { disk_test(); return 0; }
+    if (cmd_is("disk")) {
+        if (line_len >= 7 && line[5] == 'r' && line[6] == 'd') { cmd_disk_rd(); return 0; }
+        disk_test();
+        return 0;
+    }
     // Backend de bloques (HR-03): `blk` elige y dice cuál; `blk ata|ahci` lo fuerza.
     if (cmd_is("blk")) {
         parse_pos = 3;

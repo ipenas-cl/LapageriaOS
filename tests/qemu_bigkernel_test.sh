@@ -19,6 +19,17 @@
 # Sin firmware UEFI la parte UEFI se informa como SKIP (igual que make
 # qemu-test), nunca como ok.
 #
+# Por qué la .bss ya no empieza pasados 3 MiB (SCHED, y sigue en
+# SHELL-PREEMPT): el fin de imagen va a 64 KiB (+ hasta 8 KiB de align) del
+# tope de 4 MiB, así que la .bss empezaría pasados 3 MiB solo si midiera menos
+# de 1 MiB - 72 KiB = 974848 bytes; mide 998457 (las pilas de las 8 ranuras de
+# proceso son 512 KiB). En su lugar, relaciones exactas que no dependen del
+# tamaño: el fin de imagen a lo sumo a 76 KiB del tope (64 KiB, 8 KiB de align y el redondeo a KiB del relleno), la .bss en el primer
+# borde de página después de kernel.bin y del tamaño que suma kernel.asm, y
+# todo lo de kernel.bin por encima de 2 MiB (2 MiB menos la .bss y el margen)
+# volcado y comparado. Sigue cubriendo: kernel.bin > 2 MiB (la segunda página
+# de 2 MiB), la .bss más allá de 3 MiB, el relleno en memoria, BIOS y UEFI.
+#
 # Uso: tests/qemu_bigkernel_test.sh <dir_build> <KERNEL_IMAGE_MIB>
 # Necesita: make, qemu-system-x86_64, socat, y el compilador (COPIHUE=).
 set -u
@@ -76,6 +87,12 @@ grep -q '^kernel_pad:' "$KB/kernel.asm" || fail "kernel.asm no tiene el relleno 
 [ "$bsize" -gt 2097152 ] || fail "kernel.bin del build grande mide $bsize: no pasa de 2 MiB"
 [ $((bsize + bbss)) -gt 3145728 ] || fail "kernel.bin + .bss = $((bsize + bbss)): no pasa de 3 MiB"
 [ "$bend" -le "$END" ] || fail "fin de imagen 0x$(printf '%x' "$bend") pasa de 0x$(printf '%x' "$END")"
+# SHELL-PREEMPT: el relleno llena de verdad la región: el fin de imagen queda
+# a lo sumo a 64 KiB + 8 KiB (los align 4096) + 4 KiB (el relleno va en KiB
+# enteros, redondeado hacia abajo) del tope, sea cual sea el tamaño
+# del kernel normal. Así toda la segunda página de 2 MiB, hasta 76 KiB del
+# tope, es kernel.bin o .bss.
+[ $((END - bend)) -le $((65536 + 8192 + 4096)) ] || fail "fin de imagen 0x$(printf '%x' "$bend") a $((END - bend)) bytes del tope: el relleno no llena la región"
 printf 'ok   kernel grande armado: relleno %s KiB, kernel.bin %s bytes (%s sectores), .bss %s, fin de imagen 0x%x (tope 0x%x)\n' \
     "$PAD" "$bsize" $(( (bsize + 511) / 512 )) "$bbss" "$bend" "$END"
 
@@ -134,9 +151,16 @@ check_kernel() {
     # nx map imprime 32 bits: 0x80400000 es la imagen. La .bss va después del
     # relleno (pasado kernel.bin, que pasa de 2 MiB) y llega más allá de 3 MiB.
     # SCHED: antes se exigía que empezara pasados 3 MiB, lo que solo vale con
-    # una .bss de menos de 1 MiB - 64 KiB; con las pilas de las 8 ranuras de
-    # proceso mide unos 974 KiB.
+    # una .bss de menos de 1 MiB - 72 KiB (974848 bytes: el fin de imagen va a
+    # 64 KiB + 8 KiB del tope de 4 MiB); con las pilas de las 8 ranuras de
+    # proceso mide 997753 bytes (a718acf) y 998457 (SHELL-PREEMPT).
+    # SHELL-PREEMPT: en vez de umbrales fijos, relaciones exactas con lo que
+    # dice el build: la .bss empieza en el primer borde de página después de
+    # kernel.bin (y no más de 8 KiB después) y mide lo que suma kernel.asm
+    # (más lo que agregan sus align 4096 internos, menos de 8 KiB).
     [ $(($1)) -ge $((0x80400000 + bsize)) ] || fail "$WHO: la .bss empieza en $1, antes del fin de kernel.bin ($bsize bytes)"
+    [ $(($1)) -lt $((0x80400000 + bsize + 8192)) ] || fail "$WHO: la .bss empieza en $1, más de 8 KiB después del fin de kernel.bin ($bsize bytes)"
+    [ $(($2 - $1)) -ge "$bbss" ] && [ $(($2 - $1)) -le $((bbss + 8192)) ] || fail "$WHO: la .bss de $1 a $2 mide $(($2 - $1)), y kernel.asm dice $bbss"
     [ $(($2)) -gt $((0x80700000)) ] || fail "$WHO: la .bss termina en $2, antes de 3 MiB de imagen"
     [ $(($2)) -le $((0x80000000 + END)) ] || fail "$WHO: la .bss termina en $2, pasado el tope"
     printf '%s\n' "$clean" | grep -Eq '^pmm edge fail' && fail "$WHO: $(printf '%s\n' "$clean" | grep '^pmm edge fail' | head -1)"
@@ -167,8 +191,12 @@ len=$((bsize - off))
 # Más de 512 KiB por encima de 2 MiB: 8 trozos de 64 KiB de la etapa 2. SCHED:
 # antes se exigía más de 1 MiB, pero el relleno se calcula para que kernel.bin
 # + .bss lleguen a 64 KiB del tope de 4 MiB, y con la .bss de 974 KiB (las pilas
-# de las 8 ranuras) quedan unos 1001 KiB.
+# de las 8 ranuras) quedan unos 1001 KiB. SHELL-PREEMPT: además, lo que hay
+# por encima de 2 MiB es exactamente lo que deja la .bss: 2 MiB menos la .bss
+# y el margen (como mucho 72 KiB y los align de la .bss, 8 KiB), así que
+# todo lo que no es .bss en la segunda página se vuelca y se compara.
 [ $((bsize - padb)) -lt "$off" ] && [ "$len" -gt 524288 ] || fail "BIOS: el relleno no cubre 2 MiB..fin del archivo"
+[ "$len" -ge $((2097152 - 65536 - 8192 - 8192 - bbss)) ] || fail "BIOS: solo $len bytes de kernel.bin por encima de 2 MiB, con .bss $bbss (esperaba al menos $((2097152 - 81920 - bbss)))"
 rm -f "$TMP/dump.bin"
 (echo "pmemsave $((0x400000 + off)) $len \"$TMP/dump.bin\""; sleep 1) | socat - UNIX-CONNECT:"$MON" >/dev/null 2>&1
 for _ in $(seq 50); do

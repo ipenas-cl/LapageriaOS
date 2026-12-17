@@ -22,6 +22,7 @@
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
+#   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona
 #              (tests/qemu_fs2_test.sh).
 #   qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh;
@@ -160,6 +161,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/gdt.lap \
                      $(KERNEL_SRC)/copihue/sched.lap \
                      $(KERNEL_SRC)/copihue/usermode.lap \
+                     $(KERNEL_SRC)/copihue/lock.lap \
                      $(KERNEL_SRC)/copihue/nx.lap \
                      $(KERNEL_SRC)/copihue/hh.lap \
                      $(KERNEL_SRC)/copihue/vm.lap \
@@ -182,6 +184,8 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/gasta_img.lap \
                      $(KERNEL_SRC)/copihue/ptab_img.lap \
                      $(KERNEL_SRC)/copihue/wblk_img.lap \
+                     $(KERNEL_SRC)/copihue/fsw_img.lap \
+                     $(KERNEL_SRC)/copihue/falla_img.lap \
                      $(KERNEL_SRC)/copihue/fork.lap \
                      $(KERNEL_SRC)/copihue/zone_img.lap \
                      $(KERNEL_SRC)/copihue/atk_img.lap \
@@ -450,6 +454,25 @@ $(WBLK_IMG): src/user/wblk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(WBLK_AXE) src/user/wblk.lap > $(BUILD_DIR)/wblk.sizes
 	scripts/chksizes.sh $(BUILD_DIR)/wblk.sizes entry=0x400000
 	scripts/mkaxe.sh -a $(WBLK_AXE) $@ wblk_fill
+
+# SHELL-PREEMPT: fsw (el fs desde una zona mientras el shell también lo usa),
+# AXE2 del compilador. `fork plant` lo escribe; tests/qemu_shellpreempt_test.sh.
+FSW_AXE = $(BUILD_DIR)/fsw.axe
+FSW_IMG = $(KERNEL_SRC)/copihue/fsw_img.lap
+
+$(FSW_IMG): src/user/fsw.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FSW_AXE) src/user/fsw.lap > $(BUILD_DIR)/fsw.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/fsw.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(FSW_AXE) $@ fsw_fill
+
+# SHELL-PREEMPT: falla (muere por un #PF de anillo 3 sin tocar fs ni zonas).
+FALLA_AXE = $(BUILD_DIR)/falla.axe
+FALLA_IMG = $(KERNEL_SRC)/copihue/falla_img.lap
+
+$(FALLA_IMG): src/user/falla.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FALLA_AXE) src/user/falla.lap > $(BUILD_DIR)/falla.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/falla.sizes entry=0x400000 data=0 bss=0
+	scripts/mkaxe.sh -a $(FALLA_AXE) $@ falla_fill
 
 # Programa de la zona. Misma cabecera AXE1; zone plant lo escribe como ztest.
 ZONE_BIN = $(BUILD_DIR)/zona.bin
@@ -731,6 +754,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -778,6 +802,12 @@ qemu-zoneip-test: $(OS_IMAGE)
 .PHONY: qemu-sched-test
 qemu-sched-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
+
+# SHELL-PREEMPT: el shell apropiable en comandos normales y los candados
+# (tests/qemu_shellpreempt_test.sh).
+.PHONY: qemu-shellpreempt-test
+qemu-shellpreempt-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
 
 # Etapa 4: fork, wait y exec desde anillo 3 (tests/qemu_fork_test.sh).
 .PHONY: qemu-fork-test
@@ -914,6 +944,7 @@ help:
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
+	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."

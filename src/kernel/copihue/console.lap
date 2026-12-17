@@ -72,8 +72,21 @@ fn con_newline() -> i64 {
 let con_nout: i64 = 0;
 
 // Print one character to screen and serial. Handles '\n' and backspace (8).
+// SHELL-PREEMPT: con IF = 0 (corto y acotado: el serial espera a lo sumo
+// 100000 vueltas por byte), así el PIT no saca al shell con con_row/con_col a
+// medias. lk_con_putc lleva la línea del shell (candado LK_CON, lock.lap).
 fn putc(c: i64) -> i64 {
+    let fl: u64 = irq_save();
+    con_putc(c);
+    irq_restore(fl);
+    // Si el '\n' soltó la línea que una zona esperaba, el shell le cede la CPU.
+    if (lk_yield_pending != 0) { lk_maybe_yield(fl); }
+    return 0;
+}
+
+fn con_putc(c: i64) -> i64 {
     let vga: *u16 = 0xB8000;
+    lk_con_putc(c);
     con_nout = con_nout + 1;
     if (c == '\n') {
         serial_putc('\r');

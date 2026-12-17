@@ -26,6 +26,30 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+SHELL-PREEMPT, el shell se puede interrumpir por el PIT en comandos normales,
+desde `a718acf` (PR 81, pin de Copihue v0.45.29). docs/zonas.md «Candados y
+shell apropiable» y «Prueba de SHELL-PREEMPT».
+
+- `lock.lap`: candados con dueño (libre, shell, ranura) para el fs y el disco
+  (`LK_FS`), las tablas de zonas y procesos (`LK_ZONE`) y la línea de la
+  consola (`LK_CON`). Una syscall los toma al entrar (`lk_sys_enter`); si el
+  shell tiene uno, `lk_park` deja el marco para volver a ejecutarla (con rbp y
+  r12..r15 del usuario) y le da la CPU al shell, sin espera activa. El shell
+  los toma por comando y nunca espera; al soltar uno que alguien espera, cede
+  la CPU (traspaso). Lo de un proceso que muere lo suelta `release_proc`.
+- Una IRQ nunca toma un candado: el retiro por `cputot` y la muerte por un
+  fallo de anillo 3 (estado `muere`) esperan a que todo esté libre.
+- `putc`, `alloc_from` y `free_page` con IF = 0. La red ya iba con IF = 0.
+- `bg_tick` saca al shell en cualquier punto con IF = 1 (se quita
+  `shell_pre`). Con zonas en segundo plano también pasan `fs write`,
+  `append`, `create`, `mkdir`, `rm`, `scrub`, `check`, `bigw`, `bigr`, y los
+  comandos nuevos `rep`, `lock` y `disk rd`.
+- Una línea de un proceso de más de 128 bytes ya no se parte en dos en
+  segundo plano (`uline_cont`).
+- `tests/qemu_shellpreempt_test.sh` (en `make qemu-test`) y los programas
+  `fsw` y `falla` (AXE2). `qemu_bigkernel_test.sh` con relaciones exactas en
+  vez de umbrales fijos.
+
 PIN29, pin de Copihue v0.45.28 → v0.45.29 (`5fefc56`), desde `171a717`.
 v0.45.29 vuelve error un enum que devuelve una llamada y queda guardado en un
 local o en un campo de un struct local sin leerse en ningún camino antes de
