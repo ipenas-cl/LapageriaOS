@@ -411,7 +411,7 @@ fn wait_park(me: i64, q: i64, pid: i64, flags: i64) -> i64 {
         resume_frame();
     }
     proc_state[me] = 6;
-    if (bg_on != 0 && shell_ksp != 0) { bg_shell(); }
+    if (bg_on != 0 && shell_ksp != 0) { bg_shell(proc_pid[cur_i], proc_zone[cur_i]); }
     idle_on = 1;
     saved_ksp = idle_forge();
     resume_frame();

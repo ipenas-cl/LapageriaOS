@@ -106,10 +106,21 @@ fn zm_state_name(z: i64) -> *u8 {
     return "sin-manifiesto";
 }
 
+// DTRACE-01: todo cambio de zone_st pasa por aquí y deja zone-state (sonda 20)
+// con la zona, el estado viejo y el nuevo. pid: quien lo causó (el proceso de
+// la global que llamó a la syscall 32 o 27, el último proceso de la zona en
+// exited, 0 si fue el shell o el PIT).
+fn zm_set_st(z: i64, st: i64, pid: i64) -> i64 {
+    let old = zone_st[z];
+    zone_st[z] = st;
+    if (tr_en[20] != 0 && old != st) { trace_zone_st(z, old, st, pid); }
+    return 0;
+}
+
 // zone_destroy_z: la ranura queda sin manifiesto.
 fn zm_clear(z: i64) -> i64 {
     if (z < 1 || z >= 8) { return 0; }
-    zone_st[z] = 0;
+    zm_set_st(z, 0, trace_cur_pid());
     zone_mcpu[z] = 0;
     zone_cputot[z] = 0;
     zone_kpend[z] = 0;
@@ -125,12 +136,12 @@ fn zm_clear(z: i64) -> i64 {
 
 // zone_release, cuando se va el último proceso de la zona z: si estaba
 // running, terminó sola (exited). halted y cpu-stopped ya se pusieron antes
-// de retirar los procesos y no cambian.
+// de retirar los procesos y no cambian. pid es el del proceso que se fue.
 // ZONAS-IP: una zona arrancada con `zone boot <nombre> bg` avisa al irse su
 // último proceso: `zone bg end <nombre> estado=<e> pag=<páginas>`.
-fn zm_last_gone(z: i64) -> i64 {
+fn zm_last_gone(z: i64, pid: i64) -> i64 {
     if (z < 1 || z >= 8) { return 0; }
-    if (zone_st[z] == ZS_RUNNING) { zone_st[z] = ZS_EXITED; }
+    if (zone_st[z] == ZS_RUNNING) { zm_set_st(z, ZS_EXITED, pid); }
     zone_kpend[z] = 0;
     if (zone_bg[z] != 0) {
         zone_bg[z] = 0;
@@ -459,7 +470,7 @@ fn zm_create(pos: i64) -> i64 {
         zone_prog[slot].b[i] = zm_prog[i];
         i = i + 1;
     }
-    zone_st[slot] = ZS_DEFINED;
+    zm_set_st(slot, ZS_DEFINED, trace_cur_pid());
     puts("zone created ");
     put_int(slot);
     putc(' ');
@@ -506,7 +517,7 @@ fn zm_start(z: i64) -> i64 {
     zcpu_q[z] = zone_mcpu[z];
     zone_kpend[z] = 0;
     zone_bg[z] = 0;
-    zone_st[z] = ZS_RUNNING;
+    zm_set_st(z, ZS_RUNNING, trace_cur_pid());
     puts("zone boot ");
     zone_puts_name(z);
     puts(" running\n");
@@ -624,7 +635,7 @@ fn zm_halt(z: i64) -> i64 {
     if (z <= 0 || z >= 8) { return ZE_NOMAN; }
     if (zone_st[z] == 0) { return ZE_NOMAN; }
     if (zone_st[z] != ZS_RUNNING) { return ZE_NOTRUN; }
-    zone_st[z] = ZS_HALTED;
+    zm_set_st(z, ZS_HALTED, trace_cur_pid());
     let i = 0;
     while (i < NPROC) {
         if (proc_state[i] != 0 && proc_zone[i] == z) { release_proc(i); }
@@ -783,7 +794,7 @@ fn zm_cpu_charge(z: i64) -> i64 {
     if (z < 1 || z >= 8) { return 0; }
     if (zone_cputot[z] <= 0 || zone_st[z] != ZS_RUNNING) { return 0; }
     if (zcpu_tot[z] < zone_cputot[z]) { return 0; }
-    zone_st[z] = ZS_CPUSTOP;
+    zm_set_st(z, ZS_CPUSTOP, 0);
     zone_kpend[z] = 1;
     zm_pend = 1;
     return 1;

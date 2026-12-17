@@ -202,8 +202,9 @@ fn switch_to(n: i64) -> i64 {
     write_cr3(proc_pml4[n]);
     saved_ksp = proc_ksp[n];
     q_used = 0;
-    // switch: el proceso es el que deja la CPU; argumentos, origen y destino.
-    if (tr_en[2] != 0) { trace_hit_z(2, from, fz, from, to); }
+    // switch: pid y zona del registro, el que deja la CPU; a y b, el pid y la
+    // zona del que entra (DTRACE-01; en OB-01, a y b eran los dos pid).
+    if (tr_en[2] != 0) { trace_hit_z(2, from, fz, to, proc_zone[n]); }
     zone_note_switch(from, fz, proc_zone[n]);
     return 0;
 }
@@ -460,7 +461,7 @@ fn release_proc(pi: i64) -> i64 {
     proc_freed[pi] = f;
     proc_state[pi] = 0;
     if (proc_held[pi] != 0) {
-        zone_release(z);
+        zone_release(z, proc_pid[pi]);
         proc_held[pi] = 0;
     }
     proc_zone[pi] = 0;
@@ -529,11 +530,13 @@ fn exit_current(code: i64) -> i64 {
         resume_frame();
     } else if (bg != 0) {
         // Al shell. Los zombis se quedan: su padre puede estar dormido.
+        // release_proc pone proc_zone en 0: la zona del switch se toma antes.
+        let mz = proc_zone[me];
         write_cr3(0x1000);
         release_proc(me);
         if (par >= 0) { proc_state[me] = 5; }
         exit_log(me);
-        bg_shell();
+        bg_shell(proc_pid[me], mz);
     } else {
         write_cr3(0x1000);
         release_proc(me);
@@ -1148,7 +1151,10 @@ fn bg_next(c: i64) -> i64 {
 
 // Proceso -> shell. El marco del proceso ya está en proc_ksp. Carga lo del
 // shell (CR3, TSS.rsp0, pila de syscall) y devuelve su marco (saved_ksp).
-fn bg_leave() -> i64 {
+// fp y fz: pid y zona del que sale, para la sonda switch (DTRACE-01; si sale
+// por exit, su ranura ya se liberó y proc_zone dice 0).
+fn bg_leave(fp: i64, fz: i64) -> i64 {
+    if (tr_en[2] != 0) { trace_hit_z(2, fp, fz, 0, 0); }
     if (proc_state[cur_i] == 2) { proc_state[cur_i] = 1; }
     sched_on = 0;
     write_cr3(shell_cr3);
@@ -1163,6 +1169,8 @@ fn bg_leave() -> i64 {
 
 // Shell -> proceso n. El marco del shell ya está en shell_ksp.
 fn bg_enter(n: i64) -> i64 {
+    // switch del shell (pid 0, zona 0) al proceso n.
+    if (tr_en[2] != 0) { trace_hit_z(2, 0, 0, proc_pid[n], proc_zone[n]); }
     cur_i = n;
     proc_state[n] = 2;
     tss.rsp0 = proc_rsp0[n];
@@ -1176,9 +1184,10 @@ fn bg_enter(n: i64) -> i64 {
 }
 
 // Vuelve al shell desde una syscall que duerme (recv, accept, wait) o desde
-// el último exit. El marco del proceso ya quedó guardado. No vuelve.
-fn bg_shell() -> i64 {
-    bg_leave();
+// el último exit. El marco del proceso ya quedó guardado. No vuelve. fp y fz:
+// pid y zona del que sale (bg_leave).
+fn bg_shell(fp: i64, fz: i64) -> i64 {
+    bg_leave(fp, fz);
     resume_frame();
     return 0;
 }
@@ -1233,7 +1242,7 @@ fn bg_tick(ksp: i64, cs: i64) -> i64 {
     }
     if (thr != 0) { zcpu_thr[z] = zcpu_thr[z] + 1; }
     proc_ksp[cur_i] = ksp;
-    if (n == BG_SHELL) { return bg_leave(); }
+    if (n == BG_SHELL) { return bg_leave(proc_pid[cur_i], proc_zone[cur_i]); }
     switch_to(n);
     q_used = 0;
     nswitch_timer = nswitch_timer + 1;
