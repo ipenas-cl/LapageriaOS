@@ -43,6 +43,16 @@ const TR_RING = 1024;
 // Registros que se copian de una vez con el anillo tomado (dump y syscall 24).
 const TR_CHUNK = 32;
 
+// DTRACE-01: códigos del trazador. Ninguno se usa para otra cosa (zonas 30..67
+// y -13/-42, fork -39..-44, exec -50..-58, wait -60..-65, red -99/-101).
+// TRACE_E_DENIED: la zona que llama no es la global (negación).
+// TRACE_E_NOZONE: la zona pedida no existe (fuera de 0..7 o sin crear).
+// TRACE_E_NOPROBE: la sonda pedida no existe.
+// Un argumento mal formado es -22 y un puntero malo -14, como en el resto.
+const TRACE_E_DENIED = -70;
+const TRACE_E_NOZONE = -71;
+const TRACE_E_NOPROBE = -72;
+
 struct TrEv {
     time: i64,
     id: i64,
@@ -74,6 +84,16 @@ let volatile tr_gen: i64 = 0;
 // Interruptor maestro: prendido al arrancar (sin sondas elegidas no graba
 // nada), como en OB-01, donde `trace on <sonda>` graba enseguida.
 let volatile tr_on: i64 = 1;
+// Descartados por el filtro antes de grabar (no ocupan lugar en el anillo).
+let volatile tr_filtered: i64 = 0;
+// Filtro (zona, pid, máscara de sondas). Cada uno con su bandera: "sin filtro"
+// es la bandera en 0, no un valor especial; zona 0 y pid 0 son filtros válidos.
+let volatile tr_fz_on: i64 = 0;
+let volatile tr_fz: i64 = 0;
+let volatile tr_fp_on: i64 = 0;
+let volatile tr_fp: i64 = 0;
+let volatile tr_fe_on: i64 = 0;
+let volatile tr_fe: i64 = 0;
 
 fn trace_save_if() {
     tr_fl_tmp = irq_save() as i64;
@@ -147,11 +167,65 @@ fn tr_master(on: i64) -> i64 {
     return 0;
 }
 
-// La zona se pasa explícita (switch_to: la del proceso que sale).
+// El evento pasa el filtro. Se llama con el anillo tomado.
+fn tr_pass(id: i64, pid: i64, zone: i64) -> i64 {
+    if (tr_fe_on != 0 && ((tr_fe >> id) & 1) == 0) { return 0; }
+    if (tr_fz_on != 0 && zone != tr_fz) { return 0; }
+    if (tr_fp_on != 0 && pid != tr_fp) { return 0; }
+    return 1;
+}
+
+// Pone un filtro. kind: 0 quita todos, 1 zona v (0..7, creada), 2 pid v (>= 0),
+// 3 máscara de sondas v (bits 0..TR_NPROBE-1, no vacía). 0, -22 (argumento o
+// tipo), TRACE_E_NOZONE, TRACE_E_NOPROBE o -16 (anillo tomado). Se cambia con
+// el anillo tomado: una sonda nunca ve la bandera sin su valor.
+fn tr_filter_set(kind: i64, v: i64) -> i64 {
+    if (kind < 0 || kind > 3) { return 0 - 22; }
+    if (kind == 1) {
+        if (v < 0 || v >= 8) { return TRACE_E_NOZONE; }
+        if (zone_live[v] == 0) { return TRACE_E_NOZONE; }
+    }
+    if (kind == 2 && v < 0) { return 0 - 22; }
+    if (kind == 3) {
+        if (v == 0) { return 0 - 22; }
+        if (v < 0 || (v >> TR_NPROBE) != 0) { return TRACE_E_NOPROBE; }
+    }
+    if (trace_lock() == 0) { return 0 - 16; }
+    if (kind == 0) {
+        tr_fz_on = 0;
+        tr_fz = 0;
+        tr_fp_on = 0;
+        tr_fp = 0;
+        tr_fe_on = 0;
+        tr_fe = 0;
+    }
+    if (kind == 1) {
+        tr_fz = v;
+        tr_fz_on = 1;
+    }
+    if (kind == 2) {
+        tr_fp = v;
+        tr_fp_on = 1;
+    }
+    if (kind == 3) {
+        tr_fe = v;
+        tr_fe_on = 1;
+    }
+    trace_unlock();
+    return 0;
+}
+
+// La zona se pasa explícita (switch_to: la del proceso que sale). El filtro se
+// aplica antes de escribir: lo que no pasa suma tr_filtered y no ocupa lugar.
 fn trace_hit_z(id: i64, pid: i64, zone: i64, a0: i64, a1: i64) -> i64 {
     if (id < 0 || id >= TR_NPROBE) { return 0; }
     if (tr_en[id] == 0) { return 0; }
     if (trace_lock() == 0) { return 0; }
+    if (tr_pass(id, pid, zone) == 0) {
+        tr_filtered = tr_filtered + 1;
+        trace_unlock();
+        return 0;
+    }
     tr_count[id] = tr_count[id] + 1;
     let e: *TrEv = &tr_ring[tr_total & 1023];
     e->time = ticks;
@@ -252,14 +326,15 @@ fn tr_word_at(pos: i64) -> i64 {
     return pos;
 }
 
-// Vacía el anillo y los contadores (grabados, pisados, anidados y por
-// sonda). 0 si lo hizo.
+// Vacía el anillo y los contadores (grabados, pisados, anidados, filtrados y
+// por sonda). Las sondas elegidas, el maestro y el filtro quedan. 0 si lo hizo.
 fn trace_reset() -> i64 {
     if (trace_lock() == 0) { return 0 - 16; }
     tr_total = 0;
     tr_used = 0;
     tr_dropped = 0;
     tr_nested = 0;
+    tr_filtered = 0;
     tr_gen = tr_gen + 1;
     let i = 0;
     while (i < TR_NPROBE) {
@@ -488,6 +563,7 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
         return r;
     }
     if (op == 4) { return TR_NPROBE; }
+    if (op == 7) { return tr_filter_set(a, b); }
     if (op == 5) {
         if (a < 0 || a >= TR_NPROBE) { return 0 - 22; }
         if (uptr_range_ok(b, 16, 1) == 0) { return 0 - 14; }
