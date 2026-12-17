@@ -121,7 +121,6 @@ el disco, así que tras un reinicio hay que volver a crearlas (los archivos de
 | `zone rm <nombre> <ruta>` | borra recursivamente dentro de la raíz de la zona | `zone rm ok` |
 | `zone cpu <nombre> [n]` | cuota de CPU (n de 0 a 20 ticks por ventana de 20) y contadores | ver «Cuota de CPU» |
 | `zone sched <nombre>` | agrega a la máscara las syscalls 4, 25, 26 y 28 (ceder, ver, matar, ticks propios) | `zone sched ok` |
-| `zone trace <nombre>` | agrega 23 y 24 (`trace_ctl`, `trace_read`), acotadas a la propia zona | `zone trace ok` |
 | `zone net <nombre>` | agrega 12..22 (UDP y TCP) | `zone net ok` |
 | `zone exec <zona> <programa>` | corre un programa AXE1 del disco (raíz global) dentro de la zona | `zone exec ok` |
 | `zone pair <za> <zb> <programa>` | dos copias a la vez, una por zona (`global` vale) | `zone pair ok` |
@@ -132,16 +131,18 @@ Receta para una zona completa, con observabilidad y tope de CPU:
 ```
 zone create web 64        # raíz /zonas/web, 64 páginas
 zone sched web            # puede ceder la CPU y ver sus procesos
-zone trace web            # puede leer su propia traza
 zone net web              # puede usar UDP y TCP
 zone cpu web 10           # como mucho 10 de cada 20 ticks (50%)
 zone ls                   # cuota y uso: cpu=10/20 tot=<ticks>
+trace filter zone 1       # (desde el shell) solo los eventos de esa zona
 zone destroy web
 ```
 
-Lo que `zone trace` no da: la zona solo ve sus eventos y no prende ni apaga
-sondas (ver la tabla de syscalls arriba). Quien las prende es la zona global
-(`trace on`, `traza ...`; ver `trace.md`).
+La observabilidad de una zona es de la zona global: el shell (`trace`,
+`trace filter zone <n>`) o un programa de la global (syscalls 23 y 24). Desde
+DTRACE-01 ninguna otra zona usa el trazador, ni para leer sus propios
+eventos: la 23 y la 24 dan `TRACE_E_DENIED` (-70) aunque estén en la máscara, y
+`zone trace` ya no existe (ver `trace.md`).
 
 ## Cuota de CPU (FS-04, etapa 7)
 
@@ -259,11 +260,11 @@ las de trazas se acotan:
 | 25 `proc_stat(pid)` | `(pid << 8) \| (zona << 4) \| estado` (1 listo, 2 corriendo, 4 dormido); `pid` 0 es el propio | `zone sched` |
 | 26 `proc_kill(pid)` | da de baja a otro proceso: sus páginas y su cupo de zona vuelven. `-22` si es el propio | `zone sched` |
 | 28 `cpu_ticks` | ticks que el kernel ha cobrado a la propia zona (el `tot` de `zone cpu`); solo lee el contador propio. Los programas de prueba lo usan para gastar CPU por ticks y no por vueltas | `zone sched` |
-| 23 `trace_ctl` | fuera de la global solo las operaciones 4 (cuántas sondas) y 5 (nombre); las demás (prender, apagar, leer contador, vaciar, estado) dan `-1` | `zone trace` |
-| 24 `trace_read` | fuera de la global el filtro de zona es siempre el propio; pedir otra zona da `-1`, y un pid de otra zona no encuentra nada (0 registros) | `zone trace` |
+| 23 `trace_ctl`, 24 `trace_read` | solo la zona global (DTRACE-01): fuera de ella, cualquier operación da `TRACE_E_DENIED` (-70), antes de mirar la máscara; deja `zone-deny` con `b` = 5 y suma `niega` | ninguna (un manifiesto no las puede pedir) |
 
-`zone sched nombre` agrega 4, 25, 26 y 28; `zone trace nombre` agrega 23 y 24. Una
-zona nueva no tiene ninguna.
+`zone sched nombre` agrega 4, 25, 26 y 28. Una zona nueva no tiene ninguna.
+Antes de DTRACE-01, `zone trace nombre` agregaba 23 y 24 y la zona leía sus
+propios eventos; se quitó (ver `trace.md`, «Cambio de semántica»).
 
 Etapa 4: `zone fork nombre` agrega 3 (getpid), 29 (fork), 30 (exec) y 31
 (wait); ver `docs/exec.md`, "Procesos: fork, exec y wait". Sin ella, fork en
@@ -274,15 +275,17 @@ resuelve el nombre en la raíz de la zona, como las syscalls 6 y 7.
 
 Un pid que existe en otra zona y uno que no existe dan lo mismo: `-3`, sin
 distinguirse. Si existe, el intento deja `zone-deny` (sonda 19) con `a` =
-syscall (25, 26, 23 o 24) y `b` = 4, con el pid y la zona de quien lo
-intentó; no suma `niega` ni `fuga`.
+syscall (25 o 26) y `b` = 4, con el pid y la zona de quien lo
+intentó; no suma `niega` ni `fuga`. La 23 y la 24 desde una zona dejan
+`zone-deny` con `b` = 5 y sí suman `niega` (DTRACE-01).
 
 La prueba es `tests/qemu_iso_test.sh` (`make qemu-iso-test`, también en
 `make qemu-test`), con dos copias del programa `par` (`zone pair`, modos
-`c`, `s` y `g`): 14 intentos negados entre `za` y `zb` (7 por proceso), los
-permitidos con la propia zona, la misma zona dos veces (se ven y uno mata al
-otro, sin ningún `zone-deny`) y la global contra `za` (ve, lee la traza de
-esa zona y la mata). En los tres `zone pair ok`: no queda una página ni un
+`c`, `s` y `g`): entre `za` y `zb`, 12 intentos negados por proceso (25 y
+26 del otro con `b` 4; diez de la 23 y la 24, propias o ajenas, con -70 y
+`b` 5), los permitidos con la propia zona, la misma zona dos veces (se ven y
+uno mata al otro; el único `zone-deny` es la lectura de la traza, -70) y la
+global contra `za` (ve, lee la traza de esa zona y la mata). En los tres `zone pair ok`: no queda una página ni un
 cupo.
 
 `max` (en `zone ls`) es la marca de agua de `pag`: lo más alto que llegó
@@ -293,6 +296,7 @@ la zona desde que se creó. Nunca pasa de `cap`; si pasara, la cuota falló.
 | Código | Qué pasó |
 |---|---|
 | -1 | syscall fuera de la máscara (denegación) |
+| -70 | syscall 23 o 24, el trazador: solo la zona global (`TRACE_E_DENIED`, DTRACE-01) |
 | -2 | quiso cambiar de zona |
 | -7 | el archivo no existe en la raíz de la zona (inexistente) |
 | -9 | largo fuera de 1..64 |
@@ -475,9 +479,10 @@ clave de hasta 15 bytes.
 | `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona») | sin IP: la zona no tiene red |
 | `procs` | tope de procesos vivos o zombis de la zona, 1..8 (`NPROC`; SCHED) | 2 |
 
-`syscalls` admite 1, 3..8, 12..26 y 28..31. No admite las que son de la
-global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 27
-(`zone_destroy`), 32 (`zone_ctl`) ni ninguna desde 33. Una lista reemplaza
+`syscalls` admite 1, 3..8, 12..22, 25, 26 y 28..31. No admite las que son de
+la global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 23
+y 24 (el trazador, DTRACE-01), 27 (`zone_destroy`), 32 (`zone_ctl`) ni
+ninguna desde 33. Una lista reemplaza
 la máscara por defecto: si no lleva 5, el programa no puede hacer `exit` y
 termina cuando lo retira el kernel (tope total) o un `halt`.
 
@@ -518,7 +523,7 @@ zone red                   escribe el programa de prueba zred (ZONAS-IP)
 (`zone create nombre paginas`) sigue siendo la de siempre, sin manifiesto.
 Una zona sin manifiesto no se arranca con `zone boot` (`zone fail 50`), y a
 una zona con manifiesto no se le aplican `zone exec`, `zone net`,
-`zone sched`, `zone fork`, `zone trace` ni `zone pair` (`zone fail 59`): su
+`zone sched`, `zone fork` ni `zone pair` (`zone fail 59`): su
 máscara y su programa son los del manifiesto.
 
 `zone boot` hace lo de `zone exec`: arma el proceso en la zona y el shell
