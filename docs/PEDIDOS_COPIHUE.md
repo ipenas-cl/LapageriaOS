@@ -37,6 +37,73 @@ Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
 
+## PIN40 (intento de pin v0.45.40, ABIERTO)
+
+El pin sigue en v0.45.34. Con v0.45.40 (`2eda6fbd81c5f35b1ec3cfc8865513c8fa2b284d`)
+no compilan `src/bootloader/boot.lap` (2 errores) ni `src/bootloader/stage2.lap`
+(4 errores); el kernel, el cargador UEFI y los programas de usuario sí. Los seis
+son la regla nueva de v0.45.39 (hallazgo 137: leer por nombre el acumulador
+después de código que lo pisó, en una función naked), que toma por "pisar" a
+tres builtins que el programa usa justamente por lo que dejan en él, o que no
+lo tocan. v0.45.39 (`9af9d0e2`) da los mismos errores; v0.45.34 compila todo.
+
+**Pedido (lenguaje): `lodsb()`, `int(n)` y `popfd()` en el seguimiento del acumulador.**
+
+1. `lodsb()` escribe `al` (REFERENCE: "`lodsb` reads `ds:si` or `rsi` into
+   `al`"). Leer `al` después tiene que ser leer ese byte, como con
+   `asm("lodsb")`, que REFERENCE ya cuenta como escritura del programa. Hoy el
+   error dice que la propia línea del `lodsb()` pisa el acumulador. También en
+   un bucle: con `asm("lodsb")`, la lectura de `al` en la misma vuelta es
+   `... before the loop comes back to this read` (con `al = 0` compila).
+2. `int(n)` devuelve en el acumulador lo que deja el servicio de la BIOS
+   (`int 0x15`/`E820` deja `'SMAP'` en `eax`). Leer `eax` después tendría que
+   ser leer ese resultado, como después de `asm("int 0x15")` o de una llamada.
+3. `popfd()` solo escribe FLAGS (en `bits 16` el `-S` es `popfd`); no
+   escribe ningún registro general y tendría que conservar el acumulador,
+   como `cli()` o `push`.
+
+Además, en `bits 16` el mensaje sobre `eax` sugiere `push(ax)`/`pop(ax)`.
+
+Ejemplos mínimos (`copihue --boot -S`):
+
+```copihue
+data msg { db 65, 0; }
+bits 16 naked fn f() {
+    si = msg;
+    lodsb();
+    let c: u8 = al as u8;   // error: ... which line 4 overwrites (la del lodsb)
+    while (1) { hlt(); }
+}
+bits 16 naked fn _start() { f(); }
+```
+
+```copihue
+bits 16 naked fn f() {
+    let sig: u32 = 0;
+    eax = 0xE820;
+    int(0x15);
+    sig = eax as u32;       // error: ... which line 4 overwrites (la del int)
+    if (sig != 0x534D4150) { hlt(); }
+}
+bits 16 naked fn _start() { f(); }
+```
+
+```copihue
+bits 16 naked fn f() {
+    pushfd();
+    pop(eax);
+    push(ecx);
+    popfd();
+    if (eax == ecx) { hlt(); }  // error: ... which line 5 overwrites (la del popfd)
+}
+bits 16 naked fn _start() { f(); }
+```
+
+En el árbol: `boot.lap:41`, `:47` (`load_fail`) y `stage2.lap:172`, `:178`
+(`print_string`): `lodsb()`; `stage2.lap:243` (`get_e820`): `int(0x15)`;
+`stage2.lap:270` (`check_long_mode`): `popfd()`. No se reescribió el código
+para esquivar la regla.
+
 ## PIN34 (pin v0.45.34)
 
 Pin de Copihue v0.45.29 → v0.45.34 (`bd1650abd8a710b4a2719677eb194a569e8ba5ff`),
