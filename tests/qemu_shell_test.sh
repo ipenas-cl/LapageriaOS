@@ -1039,7 +1039,8 @@ echo "ok   net arp, ping, drop"
 typefs "trace clear"
 typefs "trace on pit"
 overflow=0
-for _ in $(seq 20); do
+# DTRACE-01: el anillo es de 1024; pit lo llena en 10,24 s (antes 64, 0,64 s).
+for _ in $(seq 60); do
     sleep 0.25
     typefs "trace count"
     lost=$(tr -d '\r' < "$SERIAL" | sed -n 's/^trace count lost \([0-9][0-9]*\)$/\1/p' | tail -1)

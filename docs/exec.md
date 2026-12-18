@@ -268,7 +268,7 @@ kernel, en la mitad alta o con el bit 63; magic `AXE3`.
 | `o` | dirección no canónica | `#GP` o `#PF`, según el QEMU |
 | `w` en `atk2w` | escribir la segunda página (texto) | `err=0x7` en `0x401000` |
 | `w` en `atk2` | escribir la segunda página (datos) | nada: `atk2 w ok` (control) |
-| `p` | 16 punteros malos en la syscall 23 op 5 (texto, hueco, guarda, E/S a guarda, fin de imagen, tope de pila, kernel, enormes) | nadie muere: `-14` y el texto igual; 5 rangos válidos (datos a bss, dentro de la E/S y de la pila) funcionan. Necesita `zone trace` (la syscall 23 está fuera de la máscara de una zona nueva) |
+| `p` | 16 punteros malos en la syscall 23 op 5 (texto, hueco, guarda, E/S a guarda, fin de imagen, tope de pila, kernel, enormes) | nadie muere: `-14` y el texto igual; 5 rangos válidos (datos a bss, dentro de la E/S y de la pila) funcionan. Corre en la zona global: desde DTRACE-01 una zona recibe `-70` en la 23 antes de que se mire el puntero (`zone trace` ya no existe) |
 
 Todos los que matan dejan `zone ls` con `pag=0` y sin procesos.
 

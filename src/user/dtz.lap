@@ -1,0 +1,227 @@
+// dtz: el trazador desde anillo 3 (DTRACE-01). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o dtz.axe dtz.lap
+//
+// `trace plant` lo escribe en la raíz como dtz. Sabe dónde corre por la
+// syscall 23 op 4 (cuántas sondas): la zona global recibe 21; una zona no
+// global, TRACE_E_DENIED (-70).
+//
+// En una zona (`zone boot` de un manifiesto con program=dtz, syscalls=1,3,5):
+// una secuencia fija de syscalls con resultados conocidos, para compararlos
+// con lo que dejan sys-enter y sys-exit en el anillo:
+//
+//   getpid (3)                    -> el pid
+//   23 op 4, 0 (prender todo), 6 (apagar el maestro), 7 (quitar filtros),
+//      2 (vaciar)                 -> -70 cada una
+//   24 sin filtro y con el filtro de su propia zona -> -70, y el búfer queda
+//      como estaba (no ve ningún evento, ni de la global ni de la suya)
+//   exit(42)
+//
+// Imprime `dtz z <pid> ` y una cadena de 1 (bien) y 0 (mal), y `dtz z ok` si
+// todo dio lo esperado.
+//
+// En la zona global (`exec dtz`): los bordes de las syscalls 23 y 24. Cada
+// error, negación e inexistente tiene su código: -22 argumento, -14 puntero,
+// -72 sonda inexistente (TRACE_E_NOPROBE), -71 zona inexistente
+// (TRACE_E_NOZONE). El estado del trazador (maestro, filtros, contadores) no
+// cambia con ninguno. Imprime `dtz g ok` o `dtz g bad <n>` (la primera
+// comprobación que falló).
+//
+// Sin cadenas: cada palabra es una constante de hasta 8 bytes.
+
+let nck: i64 = 0;
+let tbuf: [i64; 224];
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say8(w: i64) {
+    let x: i64 = w;
+    while (x != 0) {
+        emit(x & 255);
+        x = x >> 8;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn buf() -> i64 {
+    return tbuf as i64;
+}
+
+// Llena el búfer con 0x5A5A... (224 i64: 32 registros de 7).
+fn fill() {
+    let i: i64 = 0;
+    while (i < 224) {
+        tbuf[i] = 0x5A5A5A5A5A5A5A5A;
+        i = i + 1;
+    }
+}
+
+// 1 si el búfer sigue como lo dejó fill.
+fn intact() -> i64 {
+    let i: i64 = 0;
+    while (i < 224) {
+        if (tbuf[i] != 0x5A5A5A5A5A5A5A5A) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// «dtz z » o «dtz g »
+fn head(m: i64) {
+    say8(0x207a7464);
+    emit(m);
+    emit(32);
+}
+
+// Una comprobación: un 1 o un 0 en la línea, y cuenta la primera mala.
+let bad: i64 = 0;
+
+fn ck(c: i64) {
+    nck = nck + 1;
+    if (c != 0) { emit('1'); }
+    else {
+        emit('0');
+        if (bad == 0) { bad = nck; }
+    }
+}
+
+fn in_zone() {
+    let pid: i64 = syscall(3);
+    head('z');
+    put_num(pid);
+    emit(32);
+    fill();
+    ck(syscall(23, 4, 0, 0) == 0 - 70);
+    ck(syscall(23, 0, 255, 1) == 0 - 70);
+    ck(syscall(23, 6, 0, 0) == 0 - 70);
+    ck(syscall(23, 7, 0, 0) == 0 - 70);
+    ck(syscall(23, 2, 0, 0) == 0 - 70);
+    ck(syscall(24, buf(), 32, 0) == 0 - 70);
+    ck(syscall(24, buf(), 32, 2 << 8) == 0 - 70);
+    ck(intact() == 1);
+    emit(10);
+    head('z');
+    if (bad == 0) { say8(0x6b6f); }
+    else {
+        say8(0x646162);
+        emit(32);
+        put_num(bad);
+    }
+    emit(10);
+}
+
+// e: el código esperado (negativo).
+fn c23(op: i64, a: i64, b: i64, e: i64) {
+    ck(syscall(23, op, a, b) == e);
+}
+
+fn c24(p: i64, m: i64, s: i64, e: i64) {
+    ck(syscall(24, p, m, s) == e);
+}
+
+// Estado del trazador: maestro, banderas de filtro y sus valores (op 8, campos
+// 0, 8, 9, 10 y 11) en una suma con pesos. Los contadores no: con una sonda
+// prendida, las propias syscalls de dtz los mueven.
+fn state() -> i64 {
+    let s: i64 = syscall(23, 8, 0, 0);
+    s = s * 7 + syscall(23, 8, 8, 0);
+    s = s * 7 + syscall(23, 8, 9, 0);
+    s = s * 7 + syscall(23, 8, 10, 0);
+    s = s * 7 + syscall(23, 8, 11, 0);
+    return s;
+}
+
+fn in_global() {
+    head('g');
+    let s0: i64 = state();
+    // Sondas: 0..20 existen; 21, 99 y -1 no.
+    c23(0, 21, 1, 0 - 72);
+    c23(0, 0 - 1, 1, 0 - 72);
+    c23(1, 99, 0, 0 - 72);
+    c23(5, 21, buf(), 0 - 72);
+    // Maestro, estado y operación: argumentos malos.
+    c23(6, 2, 0, 0 - 22);
+    c23(6, 0 - 1, 0, 0 - 22);
+    c23(8, 99, 0, 0 - 22);
+    c23(8, 0 - 1, 0, 0 - 22);
+    c23(99, 0, 0, 0 - 22);
+    c23(0 - 1, 0, 0, 0 - 22);
+    // Filtro (op 7): zona fuera de 0..7 o sin crear, pid negativo, máscara
+    // vacía, máscara con una sonda que no existe, tipo desconocido.
+    c23(7, 1, 8, 0 - 71);
+    c23(7, 1, 0 - 1, 0 - 71);
+    c23(7, 1, 7, 0 - 71);
+    c23(7, 2, 0 - 5, 0 - 22);
+    c23(7, 3, 0, 0 - 22);
+    c23(7, 3, 1 << 21, 0 - 72);
+    c23(7, 3, 0 - 1, 0 - 72);
+    c23(7, 9, 0, 0 - 22);
+    // Lectura (24): max fuera de 1..32, selector negativo o con bits de más,
+    // sonda o zona inexistentes en el selector, punteros malos.
+    c24(buf(), 0, 0, 0 - 22);
+    c24(buf(), 33, 0, 0 - 22);
+    c24(buf(), 0 - 1, 0, 0 - 22);
+    c24(buf(), 1, 0 - 1, 0 - 22);
+    c24(buf(), 1, 1 << 40, 0 - 22);
+    c24(buf(), 1, 22, 0 - 72);
+    c24(buf(), 1, 10 << 8, 0 - 71);
+    c24(0xFFFFFFFF80400000, 1, 0, 0 - 14);
+    c24(0, 1, 0, 0 - 14);
+    c24(0x400000, 1, 0, 0 - 14);
+    c23(5, 0, 0xFFFFFFFF80400000, 0 - 14);
+    // Nada de lo anterior cambió el estado.
+    ck(state() == s0);
+    // Y los válidos andan: 21 sondas, el nombre de la 20, una lectura.
+    ck(syscall(23, 4, 0, 0) == 21);
+    ck(syscall(23, 5, 20, buf()) == 10);
+    ck(syscall(24, buf(), 1, 0) >= 0);
+    emit(10);
+    head('g');
+    if (bad == 0) { say8(0x6b6f); }
+    else {
+        say8(0x646162);
+        emit(32);
+        put_num(bad);
+    }
+    emit(10);
+}
+
+fn dtz_main() {
+    if (syscall(23, 4, 0, 0) == 0 - 70) {
+        in_zone();
+        syscall(5, 42);
+    }
+    in_global();
+    syscall(5, 0);
+}
+
+naked fn _start() {
+    dtz_main();
+    hlt();
+}
