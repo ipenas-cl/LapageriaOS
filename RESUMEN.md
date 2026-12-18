@@ -220,3 +220,28 @@ Quedan los ejemplos mínimos (`*.lap`) y los scripts de shell de la comparación
 comparar. **No pude borrar `/tmp/pin40-cnew`** (un clon de Copihue v0.45.40 que
 hice para leer su CHANGELOG): borrarlo fuera de los directorios de trabajo
 pedía un permiso que esta sesión no tenía. Se puede borrar sin riesgo.
+
+## Prueba con v0.45.41 (18-dic-2026)
+
+Copihue publicó v0.45.41 (`391e9cff41b0db52227ee7c37550498bbbb099de`, Latest).
+Compilado aparte en la VM (clon `pin40-c41`, `./copihue --version` =
+`Copihue 0.45.41`), sin tocar el `Makefile`:
+
+- `copihue --boot src/bootloader/boot.lap`: **2 errores**, los mismos de v0.45.40:
+  `boot.lap:41:17` y `boot.lap:47:13`, `'al' is part of ax, the accumulator,
+  which line 40` / `line 45 overwrites before this read` (`lodsb()`).
+- `copihue --flat 0x8200 build/stage2.lap`: **4 errores**, los mismos:
+  `stage2.lap:172:17` y `:178:13` (`lodsb()`), `:243:19` (`int(0x15)`,
+  `'eax' is the accumulator, which line 239 overwrites`) y `:270:9`
+  (`popfd()`, `... which line 269 overwrites`).
+- Los ejemplos mínimos de `../pin40-base/scratch` (`lodsb_min`, `lodsb_64`,
+  `lodsb_asm`, `int_min`, `popfd_min`) dan con v0.45.41 los mismos errores
+  que con v0.45.39 y v0.45.40.
+- Todo lo demás (`-S` con `genS.sh`): el kernel, el cargador UEFI, los
+  programas de usuario y `storevol` compilan. El `-S` del kernel con v0.45.41
+  es igual al de v0.45.40: solo el `sar`→`shr` de `shell.lap:666`, mismo
+  resultado. El resto de los `-S` es igual a v0.45.34 salvo la línea de versión.
+
+Conclusión: v0.45.41 no corrige la regla del acumulador para `lodsb()`,
+`int(n)` y `popfd()`. No se reescribió el arranque. **El pin sigue en
+v0.45.34.** Rama de respaldo, sin PR ni merge.

@@ -1444,3 +1444,9 @@ sigue abierto y es lo que falta para que un programa use datos de verdad:
    de texto pagaría unos 380 KiB (estimación, no se midió). Sigue siendo el pedido de OB-03: una salida que
    no pague una asignación por palabra al embeber, o un cargador desde el
    anfitrión.
+
+### PIN40, prueba con v0.45.41
+
+v0.45.41 (`391e9cf`) da los mismos 6 errores en `boot.lap` (2) y `stage2.lap` (4)
+que v0.45.39 y v0.45.40: el pedido de arriba (acumulador tras `lodsb()`,
+`int(n)` y `popfd()` en funciones naked) sigue abierto. El pin sigue en v0.45.34.
