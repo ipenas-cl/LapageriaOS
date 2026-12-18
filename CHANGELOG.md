@@ -26,6 +26,55 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+DTRACE-01, primera etapa de observabilidad estilo DTrace sobre el trazador de
+OB-01, desde `a718acf` y rebasada sobre `e585e50` (PR 83, SHELL-PREEMPT; pin
+de Copihue v0.45.34, sin cambiarlo). docs/trace.md. Sin segundo anillo ni
+syscalls nuevas: se extienden la 23 y la 24.
+
+- Anillo de 1024 registros (`TR_RING`, antes 64) en la `.bss`, sin
+  asignación; el registro número `s` va en la ranura `s & 1023`. `tr_lost`
+  (que sumaba dos cosas) se parte en `dropped` (pisados por desborde) y
+  `nested` (perdidos por anidamiento); `rec` cuenta los grabados. `trace
+  dump` copia de a 32 con el anillo tomado: el lector nunca ve un registro a
+  medio escribir.
+- Interruptor maestro (`trace on` / `trace off` sin sonda) combinado con la
+  sonda elegida en el mismo `tr_en[id]`: una sonda apagada sigue siendo un solo
+  chequeo. Sonda nueva 20 `zone-state` (create, boot, exited, halt,
+  cpu-stopped, destroy) por `zm_set_st`. `switch` guarda el pid y la zona del
+  que entra (antes `a`/`b` eran los dos pid) y también los pasos shell ↔
+  proceso con zonas en segundo plano (incluidos los de SHELL-PREEMPT: una
+  syscall que espera un candado del shell y un proceso que muere mientras el
+  shell tiene candados).
+- Filtros en el kernel antes de grabar, por zona, pid y tipos de sonda, cada
+  uno con su bandera (zona 0 y pid 0 son filtros válidos, distintos de «sin
+  filtro»); lo descartado suma `filtered` y no ocupa lugar.
+- Shell: `trace stat`, `trace filter [off|zone <n>|pid <n>|ev <s,s,...>]`,
+  `trace dump [n]` estricto (0, negativo o no numérico: `trace fail -22
+  argumento`). Errores `trace fail <código> <nombre>`.
+- Syscalls 23 y 24 solo para la zona global: `zone_gate` niega las dos a toda
+  otra zona con `TRACE_E_DENIED` (-70), antes de la máscara, con `zone-deny`
+  b 5. **Cambio de semántica**: una zona ya no lee ni sus propios eventos (en
+  OB-01 leía los suyos y la negación era -1). `zone trace` se quitó y un
+  manifiesto no puede pedir 23 ni 24. Códigos nuevos `TRACE_E_NOZONE` (-71) y
+  `TRACE_E_NOPROBE` (-72). Ops nuevas de la 23: 6 maestro, 7 filtro, 8
+  estado; op 3 da `usados | (dropped << 16)` (antes `<< 8`).
+- Programa nuevo `dtz` (AXE2, `trace plant`) y prueba
+  `tests/qemu_dtrace_test.sh` (`make qemu-dtrace-test`, también en `make
+  qemu-test`). Se adaptaron `qemu_iso_test.sh` y `par.lap` (-70 en vez de -1 y
+  de la lectura propia), `zona.lap` (ztest: 23 y 24 dan -70 en su barrido de
+  syscalls), `qemu_axe2_test.sh` (el ataque de punteros con la 23
+  op 5 corre en la global), `qemu_trace_test.sh` (21 sondas, `traza zone`
+  da -70) y el lazo de desborde de `qemu_shell_test.sh` (el anillo tarda
+  10,24 s en llenarse con `pit`).
+- Tamaños, con Copihue v0.45.34 (`e585e50` → DTRACE-01): `kernel.bin`
+  782539 → 811573 B, `.bss` 998521 → 1050673 B, fin de imagen `0x5b2d44` →
+  `0x5c6a66` (tope `0x800000`), `stage2.bin` 2521 B sin cambio. `traza`
+  3927 B de código (tope 4080), `par` 3911 → 3629 B, `zona` 3680 → 3759 B,
+  `dtz` 4144 B (AXE2, 2 páginas).
+- `tests/qemu_dtrace_test.sh` contra `e585e50`: 84 fallas en todas las
+  secciones. `make qemu-test` completo: **325 `ok`** (316 de
+  `e585e50` y 9 nuevas), ningún `FAIL`, UEFI incluido.
+
 SHELL-PREEMPT, el shell se puede interrumpir por el PIT en comandos normales,
 desde `a718acf` (PR 81, pin de Copihue v0.45.29). docs/zonas.md «Candados y
 shell apropiable» y «Prueba de SHELL-PREEMPT».

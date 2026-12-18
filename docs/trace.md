@@ -1,166 +1,356 @@
-# Trazas (OB-01)
+# Trazas (OB-01, DTRACE-01)
 
-Veinte sondas estáticas, un anillo fijo de 64 registros en memoria, dos
-syscalls para usarlo desde anillo 3 y un programa de usuario, `traza`.
-No hay asignación en el camino de la sonda y no se agregó `asm()`.
+Veintiuna sondas estáticas, un anillo fijo de 1024 registros en memoria con
+filtros que actúan **antes de grabar**, un interruptor maestro, el comando
+`trace` del shell, dos syscalls (23 y 24) que solo la zona global puede usar y
+un programa de usuario, `traza`. No hay asignación en el camino de la sonda y
+no se agregó `asm()`.
+
+DTRACE-01 es la primera etapa de una observabilidad al estilo de DTrace sobre
+lo que ya hacía OB-01: el mismo anillo (más grande), las mismas sondas (una
+más) y las mismas syscalls (con operaciones nuevas). No hay un segundo anillo
+ni otro juego de syscalls.
+
+## Modelo
+
+```
+  sonda (llamador)                     trace_hit_z (trace.lap)
+  if (tr_en[id] != 0) ──► toma el anillo (cli) ──► ¿pasa el filtro? ──no──► filtered++
+        │                       │                        │ sí
+        │ apagada: nada más     │ ya tomado: nested++    ▼
+        ▼                       ▼                 escribe el registro s en s & 1023
+                                                  total++; lleno: dropped++
+```
+
+- **Elegir** una sonda (`trace on <sonda>`) y el **interruptor maestro**
+  (`trace on` / `trace off`) se combinan en un solo indicador por sonda,
+  `tr_en[id]` = maestro y elegida. El llamador mira solo ese entero: con la
+  sonda apagada (o el maestro apagado) el costo es una comparación y no se
+  llama a nada. El maestro arranca prendido y ninguna sonda elegida: nada se
+  graba hasta elegir una (lo mismo que en OB-01, donde `trace on <sonda>`
+  grababa enseguida). Con el maestro apagado, elegir sondas no graba; `trace
+  on` las arma todas juntas.
+- El **filtro** (zona, pid, tipos de evento) se aplica en el kernel, con el
+  anillo tomado, antes de escribir. Un evento que no pasa no ocupa lugar en el
+  anillo y suma `filtered`.
+- El anillo se escribe y se lee siempre tomado (IRQ apagadas, `irq_save` /
+  `irq_restore`): el lector nunca ve un registro a medio escribir.
 
 ## Sondas
 
-Apagadas al arranque; cada una se prende y se apaga sola. El llamador
-hace un solo chequeo del indicador (`tr_en[id] != 0`); si está en cero no
-llama a `trace_hit`. El contador sube solo cuando la sonda está prendida y
-el evento entra al anillo.
+Cada una se elige sola. El contador por sonda sube cuando el evento entra al
+anillo (no si lo descarta el filtro).
 
-| Id | Nombre | Dónde | a | b |
-|---|---|---|---|---|
-| 0 | `sys-enter` | entrada de `sys_user` | número | argumento |
-| 1 | `sys-exit` | vuelta de `sys_user` | número | resultado |
-| 2 | `switch` | `switch_to` | pid que sale | pid que entra |
-| 3 | `pf` | `#PF` | CR2 | código de error |
-| 4 | `pit` | IRQ0, un evento por tick | tick | 0 |
-| 5 | `pg-alloc` | página entregada | dirección física | 0 |
-| 6 | `pg-free` | página devuelta | dirección física | 0 |
-| 7 | `blk-read` | lectura de bloque | bloque | código |
-| 8 | `blk-write` | escritura de bloque | bloque | código |
-| 9 | `net-rx` | descriptor de recepción listo | largo | error |
-| 10 | `net-tx` | paquete entregado al e1000 | largo | estado |
-| 11 | `irq-kbd` | IRQ1 | scancode (make; break = make + 128) | 0 |
-| 12 | `irq-net` | IRQ del e1000 con ICR ≠ 0 | ICR | 0 |
-| 13 | `udp-rx` | datagrama puesto en la cola de un socket | puerto destino | largo de la carga |
-| 14 | `udp-tx` | datagrama entregado al e1000 | puerto destino | largo de la carga |
-| 15 | `tcp-state` | cada cambio de estado de un TCB | índice del TCB | `(viejo << 8) \| nuevo` |
-| 16 | `tcp-retx` | retransmisión (timer o rápida) | índice del TCB | reintentos del TCB |
-| 17 | `tcp-rst` | RST enviado (a = 0) o recibido (a = 1) | 0 / 1 | puerto del par |
-| 18 | `zone-switch` | `syscall 9` que cambia la zona del proceso; `switch_to` entre procesos de zonas distintas; y la salida de un proceso con el otro vivo en otra zona (pid = el que sale) | zona vieja | zona nueva |
-| 19 | `zone-deny` | acceso denegado por la zona | número de syscall (o 3 = ruta) | 1 máscara, 2 escape, 4 proceso o traza de otra zona, errno si es ruta |
+| Id | Nombre | Dónde | pid / z | a | b |
+|---|---|---|---|---|---|
+| 0 | `sys-enter` | entrada de `sys_user` | el proceso | número de syscall | primer argumento (rdi) |
+| 1 | `sys-exit` | vuelta de `sys_user` | el proceso | número de syscall | resultado (rax) |
+| 2 | `switch` | cambio de contexto: `switch_to` (cesión, PIT, cuota) y shell ↔ proceso con zonas en segundo plano (`bg_enter`, `bg_leave`) | el que **sale** (pid 0, zona 0 = el shell) | pid que **entra** (0 = el shell) | zona que **entra** |
+| 3 | `pf` | `#PF` | | CR2 | código de error |
+| 4 | `pit` | IRQ0, un evento por tick | | tick | 0 |
+| 5 | `pg-alloc` | página entregada | | dirección física | 0 |
+| 6 | `pg-free` | página devuelta | | dirección física | 0 |
+| 7 | `blk-read` | lectura de bloque | | bloque | código |
+| 8 | `blk-write` | escritura de bloque | | bloque | código |
+| 9 | `net-rx` | descriptor de recepción listo | | largo | error |
+| 10 | `net-tx` | paquete entregado al e1000 | | largo | estado |
+| 11 | `irq-kbd` | IRQ1 | | scancode (make; break = make + 128) | 0 |
+| 12 | `irq-net` | IRQ del e1000 con ICR ≠ 0 | | ICR | 0 |
+| 13 | `udp-rx` | datagrama puesto en la cola de un socket | | puerto destino | largo de la carga |
+| 14 | `udp-tx` | datagrama entregado al e1000 | | puerto destino | largo de la carga |
+| 15 | `tcp-state` | cada cambio de estado de un TCB | | índice del TCB | `(viejo << 8) \| nuevo` |
+| 16 | `tcp-retx` | retransmisión (timer o rápida) | | índice del TCB | reintentos del TCB |
+| 17 | `tcp-rst` | RST enviado (a = 0) o recibido (a = 1) | | 0 / 1 | puerto del par |
+| 18 | `zone-switch` | `syscall 9` que cambia la zona del proceso; `switch_to` entre procesos de zonas distintas; y la salida de un proceso con el otro vivo en otra zona (pid = el que sale) | | zona vieja | zona nueva |
+| 19 | `zone-deny` | acceso denegado por la zona | | número de syscall (o 3 = ruta) | 1 máscara, 2 escape, 4 proceso de otra zona, 5 trazador (23/24 fuera de la global), errno si es ruta |
+| 20 | `zone-state` | cambio de estado de una zona con manifiesto (`zone_st`, `zman.lap`) | quien lo causó (ver abajo); z = la zona que cambia | estado viejo | estado nuevo |
+
+Estados de `zone-state` (los `ZS_*` de `zone.lap`): 0 sin manifiesto, 1
+defined, 2 running, 3 exited, 4 halted, 5 cpu-stopped. Las transiciones son
+`create` (0 → 1), `boot` (1, 3, 4 o 5 → 2), `exited` (2 → 3, se fue el último
+proceso), `halt` (2 → 4), `cpu-stopped` (2 → 5) y `destroy` (→ 0). El pid es
+el del proceso que llamó (la syscall 32 desde la global) o 0 si fue el shell;
+en `exited`, el del último proceso de la zona; en `cpu-stopped` siempre 0 (lo
+decide el PIT, no el proceso que estaba corriendo). Las zonas sin manifiesto
+(`zone create <nombre> <páginas>`) no tienen estado y no dejan `zone-state`.
 
 Estados de TCP en `tcp-state`: 0 libre, 1 LISTEN, 2 SYN_SENT, 3 SYN_RCVD,
 4 ESTABLISHED, 5 FIN_WAIT_1, 6 FIN_WAIT_2, 7 CLOSE_WAIT, 8 CLOSING,
 9 LAST_ACK, 10 TIME_WAIT, 11 cerrado por error.
 
-`yield` y `exit` no vuelven al epílogo del syscall, así que queda la
-entrada y no la salida. `pit` es el reloj de muestreo. En el shell, o en
-una IRQ entre dos `exec`, el pid y la zona del registro son 0.
+`yield` y `exit` no vuelven al epílogo del syscall, así que queda la entrada
+y no la salida; tampoco un `exec` que sale bien ni un `wait` que duerme. `pit`
+es el reloj de muestreo. En el shell, o en una IRQ entre dos `exec`, el pid y
+la zona del registro son 0.
 
-## Anillo
+`switch` queda en cada cambio de contexto del planificador entre dos procesos
+(`switch_to`: cesión, PIT, cuota de CPU) y, con zonas en segundo plano, en
+cada paso del shell a un proceso y de un proceso al shell (`bg_enter`,
+`bg_leave`, que recibe el pid y la zona del que sale porque, si sale por
+`exit`, su ranura ya se liberó). No dejan `switch`: la salida de un proceso
+que le pasa la CPU a otro (`exit_current`, como en OB-01: deja `zone-switch`
+si cambia la zona, `sys-enter` 5 y `zone-state`), ni el comienzo y el final de
+una corrida en primer plano (`sched_go`, `resume_shell`).
 
-64 registros, potencia de 2. Cada uno es un struct de siete `i64`
-(56 bytes, `trace_layout` lo chequea): tick, id de sonda, pid, zona, dos
-argumentos y la marca de ciclos. Vive en la `.bss`. El tick es el contador `ticks` del PIT
-(100 Hz). Al llenarse pisa el más viejo y `tr_lost` cuenta ese piso. Un
-anidamiento (la sonda ya estaba tomada) también suma un perdido y no
-escribe.
+## Anillo y contadores
 
-La marca de ciclos es `rdtsc()` (Copihue v0.42.5), leído dentro del anillo
-ya tomado, después de los demás campos. El tick tiene resolución de 10 ms;
-la marca ordena eventos del mismo tick. No es una hora: la frecuencia del
-TSC depende de la máquina (QEMU entrega el reloj virtual) y no se calibró.
+`TR_RING` = 1024 registros (potencia de 2), en la `.bss`. Cada uno es un
+struct de siete `i64` (56 bytes, `trace_layout` lo chequea): tick, id de
+sonda, pid, zona, dos argumentos y la marca de ciclos. El registro número `s`
+(desde el último `clear`) va en la ranura `s & 1023`. El tick es el contador
+`ticks` del PIT (100 Hz).
+
+Costo: 1024 × 56 = 57344 bytes de `.bss` (antes 64 × 56 = 3584; la copia de
+trabajo `tr_show` bajó de 3584 a 1792 bytes), contra los 4 MiB de la región de
+la imagen: sobre `e585e50` la `.bss` pasa de 998521 a 1050673 bytes y el fin
+de imagen de `0x5b2d44` a `0x5c6a66` (ver RESUMEN.md); quedan más de 2 MiB
+libres. 1024
+alcanza para una corrida entera de un programa chico con entrada y salida de
+cada syscall (dtz en una zona deja unos 80 registros, `traza ls` unos 800) y
+para 10 s de `pit`; 4096 costaría 224 KiB sin que ninguna prueba lo necesite,
+y un `trace dump` completo de 4096 líneas por la consola serie ya es lento.
+
+Contadores, cada uno con un solo significado (`trace stat`, syscall 23 op 8):
+
+| Nombre | Qué cuenta |
+|---|---|
+| `rec` (`tr_total`) | registros grabados (entraron al anillo) desde el último `clear` |
+| `dropped` (`tr_dropped`) | registros pisados por desborde: el anillo estaba lleno y uno nuevo pisó al más viejo. Siempre `rec - used` |
+| `nested` (`tr_nested`) | eventos perdidos por anidamiento: el anillo ya estaba tomado (una `#PF` en medio de un registro) o la pila de flags (cuatro niveles) llena. No se escribieron |
+| `filtered` (`tr_filtered`) | eventos de sondas prendidas que el filtro descartó antes de grabar |
+| `used` (`tr_used`) | registros en el anillo, `min(rec, 1024)` |
+
+`dropped` y `nested` van separados: uno es un registro que existió y se pisó,
+el otro un evento que nunca se escribió. El `lost` de OB-01 (en `trace count`,
+`trace ls`, `trace dump` y `traza`) es ahora `dropped`: antes sumaba también
+los anidados.
+
+La marca de ciclos es `rdtsc()` (Copihue v0.42.5), leído dentro del anillo ya
+tomado, después de los demás campos. El tick tiene resolución de 10 ms; la
+marca ordena eventos del mismo tick. No es una hora: la frecuencia del TSC
+depende de la máquina (QEMU entrega el reloj virtual) y no se calibró.
 
 El registro guarda los flags con `irq_save()` (RFLAGS y `cli`) y los devuelve
-con `irq_restore(f)`. No hace `sti()` a ciegas: el syscall entra con IF en 0 y el
-PIT también. Si la pila de flags (cuatro niveles) se llena, el evento se
-cuenta perdido y se sale. No hay ciclo de espera.
+con `irq_restore(f)`. No hace `sti()` a ciegas: el syscall entra con IF en 0 y
+el PIT también. No hay ciclo de espera.
 
-## Syscalls (anillo 3)
+Con el shell apropiable de SHELL-PREEMPT (`lock.lap`, docs/zonas.md
+«Candados y shell apropiable») el anillo no es uno de los candados que
+duermen (`LK_FS`, `LK_ZONE`, `LK_CON`): es una sección corta con IF = 0, como
+el PMM o el planificador. Nadie lo tiene tomado con IF = 1, así que el PIT no
+puede sacar a quien lo tiene y ningún cambio de contexto ocurre con el anillo
+tomado; quien lo encuentra tomado (solo una excepción dentro de un registro)
+no espera, suma `nested`. `trace_dump` copia con el anillo tomado e imprime
+con el anillo libre, así que `putc` (que toma `LK_CON` por línea) nunca corre
+con el anillo tomado. Los comandos `trace` y `traza` no están en `bg_cmd_ok`:
+con zonas en segundo plano dan `shell busy` y el shell solo los corre sin
+procesos vivos (o con `sched_go`, que suelta sus candados). Las syscalls 23 y
+24 corren enteras con IF = 0 y toman `LK_CON` al entrar (`lk_sys_enter`,
+antes de `zone_gate`, que después da -70 a toda zona que no sea la global). Las sondas `switch` de
+`bg_leave` también se graban cuando una syscall espera un candado del shell
+(`lk_park`) o un proceso muere con el shell tomando candados (`user_doom`).
 
-Las valida el kernel como a UDP y TCP (`uptr_range_ok`): el buffer tiene
-que caer en las páginas de escritura del proceso. Las zonas las niegan por
-la máscara (no están en `zone_user_mask`), y eso deja un `zone-deny`.
+## Filtros
+
+Tres filtros, cada uno con su bandera: zona (0..7, una zona creada), pid
+(≥ 0; 0 son los eventos del shell y del kernel fuera de un proceso) y máscara
+de sondas. **Sin filtro** es la bandera en 0, no un valor especial: `trace
+filter zone 0` filtra la zona global y `trace filter pid 0` el shell, y los dos
+se distinguen de `zone=-` / `pid=-`. Un evento pasa si cumple todos los filtros
+puestos. Se cambian con el anillo tomado (una sonda nunca ve la bandera sin su
+valor).
+
+El filtro de tipos y las sondas elegidas son cosas distintas: una sonda no
+elegida no llega a mirar el filtro (costo cero), y una elegida que el filtro de
+tipos no deja pasar cuenta en `filtered`. El filtro se quita entero con
+`trace filter off`; las sondas se eligen una por una.
+
+El filtro no cambia con `trace clear` ni con `trace off`.
+
+## Comando `trace` del shell
+
+`trace` es un comando del kernel y no un proceso: sus consultas no dejan
+eventos.
+
+```
+trace ls                 sondas: id, nombre, elegida (on/off), contador; y `trace lost <dropped>`
+trace on                 prende el interruptor maestro (con las sondas elegidas)
+trace off                lo apaga
+trace on <sonda>         elige una sonda (con el maestro prendido, graba enseguida)
+trace off <sonda>        la deja
+trace clear              vacía el anillo y los contadores (rec, dropped, nested, filtered, por sonda)
+trace stat               una línea con el estado
+trace filter             muestra el filtro
+trace filter off         quita los tres filtros
+trace filter zone <n>    solo eventos de la zona n
+trace filter pid <n>     solo eventos del pid n
+trace filter ev <sonda,sonda,...>   solo esos tipos (sin espacios)
+trace dump               todo lo que hay, del más viejo al más nuevo
+trace dump <n>           los últimos n
+trace count              contador por sonda
+trace plant              escribe los programas traza y dtz en el disco
+```
+
+`trace stat`:
+
+```
+trace stat on rec=118 dropped=0 nested=0 filtered=0 used=118/1024 zone=- pid=- ev=-
+trace stat off rec=2140 dropped=1116 nested=0 filtered=0 used=1024/1024 zone=1 pid=- ev=sys-exit,zone-state
+```
+
+`trace filter` y cada `trace filter ...` que sale bien imprimen
+`trace filter zone=<n|-> pid=<n|-> ev=<lista|->`.
+
+`trace dump`:
+
+```
+trace begin
+t <tick> <sonda> pid <pid> a <a> b <b> z <zona> c <tsc>
+...
+trace end n <cuántos> lost <dropped>
+```
+
+Para `sys-enter` y `sys-exit`, `a` es el número de syscall y `b` el primer
+argumento o el retorno (rax); para el resto, la tabla de arriba. El dump copia
+de a 32 registros con el anillo tomado e imprime con el anillo libre: las
+sondas siguen grabando mientras imprime (conviene `trace off` antes). Si el
+desborde pisó registros que faltaba imprimir, los salta y lo dice
+(`trace dump skipped <k>`); si alguien vació el anillo, `trace dump cleared`.
+
+Errores del comando (no cambian nada), `trace fail <código> <nombre>`:
+
+| Código | Nombre | Cuándo |
+|---|---|---|
+| -22 | `argumento` | `trace dump 0`, negativo o no numérico; `trace filter pid` negativo o no numérico; `trace filter zone` no numérico; lista de sondas vacía, con un elemento vacío o con algo después; `trace filter <otra cosa>` |
+| -71 | `zona-inexistente` | `trace filter zone` fuera de 0..7 (incluido negativo) o de una zona sin crear |
+| -72 | `sonda-inexistente` | un nombre de la lista que no es una sonda |
+| -16 | `ocupado` | el anillo estaba tomado (no pasa desde el shell salvo un error del kernel) |
+
+`trace dump <n>` con n mayor que los que hay (por enorme que sea: más de 12
+cifras se toma como 10^12) da todos. `trace on <sonda>` con una sonda que no
+existe sigue diciendo `trace bad probe` (OB-01), y un subcomando desconocido
+`trace bad cmd`.
+
+## Syscalls (anillo 3): solo la zona global
+
+La 23 y la 24 son de la zona global. `zone_gate` (`zone.lap`) las niega a
+cualquier otra zona **antes** de mirar la máscara, con un código propio,
+`TRACE_E_DENIED` (-70), y deja `zone-deny` con `b` = 5 (y suma `niega` de la
+zona). Da igual que la zona tenga la 23 o la 24 en su máscara: un manifiesto
+ya no las puede pedir (`syscalls=23` es `zone fail 49 syscall-no-permitida`) y
+`zone trace` ya no existe.
+
+-70 no se usa para otra cosa: es distinto de `-1` (syscall fuera de la máscara
+de una zona), de `-22` (argumento), `-14` (puntero), `-16` (ocupado), de los
+inexistentes del trazador (-71, -72) y de todos los códigos de zonas (30..67 y
+-13/-42), fork (-39..-44), exec (-50..-58), wait (-60..-65) y red (-99/-101).
+
+**Cambio de semántica respecto de OB-01.** Antes una zona con `zone trace`
+podía leer los eventos de su propia zona con la 24, y preguntar con la 23 cuántas
+sondas hay y sus nombres (op 4 y 5); lo demás se negaba con `-1`, el mismo
+valor que una syscall fuera de la máscara. Ahora una zona no lee nada, ni sus
+propios eventos, y la negación tiene su código. El trazador ve todo el sistema
+(otras zonas, el shell, el kernel); delegar una vista acotada a una zona queda
+para después (ver «Qué queda fuera»).
+
+Las dos validan los punteros de usuario antes de tocarlos (`uptr_range_ok`):
+el buffer tiene que caer en las páginas de escritura del proceso. Copian a
+anillo 3 solo registros del anillo (los siete campos), nunca otra memoria del
+kernel.
 
 `23 trace_ctl(op, a, b)`
 
 | op | Qué hace | Devuelve |
 |---|---|---|
-| 0 | `a` = sonda (255 = todas), `b` = 1 prende, 0 apaga | 0 |
-| 1 | lee la sonda `a` | `(contador << 1) \| prendida` |
-| 2 | vacía el anillo, los perdidos y los contadores | 0 |
-| 3 | estado del anillo | `usados \| (perdidos << 8)` |
-| 4 | cuántas sondas | 20 |
+| 0 | elige (`b` ≠ 0) o deja (`b` = 0) la sonda `a` (255 = todas) | 0 |
+| 1 | lee la sonda `a` | `(contador << 1) \| elegida` |
+| 2 | vacía el anillo y los contadores | 0 |
+| 3 | estado del anillo | `usados \| (dropped << 16)` (antes `<< 8`: 1024 no cabe en 8 bits) |
+| 4 | cuántas sondas | 21 |
 | 5 | nombre de la sonda `a` en el buffer `b` (16 bytes, escritura) | largo |
+| 6 | interruptor maestro: `a` = 1 prende, 0 apaga | 0 |
+| 7 | filtro: `a` = 0 quita todos, 1 zona `b`, 2 pid `b`, 3 máscara de sondas `b` | 0 |
+| 8 | campo `a` del estado: 0 maestro, 1 rec, 2 dropped, 3 nested, 4 filtered, 5 usados, 6 capacidad, 7 sondas elegidas (máscara), 8 banderas de filtro (1 zona, 2 pid, 4 sondas), 9 zona, 10 pid, 11 máscara | valor |
 
-`24 trace_read(buf, max, sel)`: copia a `buf` hasta `max` (1..32)
-registros, los más nuevos que pasan el filtro `sel`, del más viejo al más
-nuevo. Son 7 `i64` por registro: tick, sonda, pid, zona, a, b, tsc. Devuelve
-cuántos. `sel`: bits 0..7 = sonda + 1, bits 8..15 = zona + 1, bits 16..39 =
-pid + 1; un campo en 0 no filtra.
+`24 trace_read(buf, max, sel)`: copia a `buf` hasta `max` (1..32) registros,
+los más nuevos que pasan el selector `sel`, del más viejo al más nuevo. Son 7
+`i64` por registro: tick, sonda, pid, zona, a, b, tsc. Devuelve cuántos. `sel`
+es un filtro **al leer** (el del kernel ya actuó al grabar): bits 0..7 = sonda
++ 1, bits 8..15 = zona + 1, bits 16..39 = pid + 1; un campo en 0 no filtra.
 
-Desde una zona distinta de la global (con `zone trace`): `trace_read` solo
-devuelve eventos de la zona del que llama (el filtro de zona es el suyo;
-pedir otra da `-1`) y `trace_ctl` solo contesta las operaciones 4 y 5. El
-anillo y las sondas son de todos, así que lo demás (prender o apagar una
-sonda, vaciar, leer contadores o el estado) se niega con `-1`. Cada negación
-deja `zone-deny` con `b` = 4. Ver `docs/zonas.md`.
+Errores de las dos:
 
-Errores de las dos: `-22` argumento, `-14` puntero fuera del rango
-permitido (kernel, MMIO, página de código al escribir, cruzando el final de
-la pila, no canónico), `-16` anillo tomado.
+| Código | Cuándo |
+|---|---|
+| -70 `TRACE_E_DENIED` | la llama una zona que no es la global (negación) |
+| -72 `TRACE_E_NOPROBE` | sonda fuera de 0..20 (op 0, 1, 5; máscara con bits de más o negativa en op 7; sonda del selector mayor que 21 en la 24) |
+| -71 `TRACE_E_NOZONE` | zona fuera de 0..7 o sin crear (op 7 tipo 1); zona del selector mayor que 8 en la 24 |
+| -22 | argumento: op desconocida, maestro que no es 0 o 1, campo de estado fuera de 0..11, tipo de filtro fuera de 0..3, pid negativo, máscara 0, `max` fuera de 1..32, `sel` negativo o con bits sobre el 39 |
+| -14 | puntero fuera del rango permitido (kernel, MMIO, página de código al escribir, cruzando el final de la pila, no canónico, nulo) |
+| -16 | anillo tomado |
 
-## Comandos del shell
+Error, negación e inexistente son resultados distintos; ninguno cambia el
+estado del trazador.
 
-`trace` es el comando del kernel y no es un proceso (sirve para contar sin
-que la herramienta deje eventos):
+## `traza` (programa de anillo 3)
 
-```
-trace ls
-trace on sys-enter
-trace off sys-enter
-trace dump          (todo lo que hay, del más viejo al más nuevo)
-trace dump 8        (los últimos 8)
-trace count
-trace clear
-trace plant         (escribe el programa traza en el disco)
-```
-
-`traza` corre el programa de anillo 3 (`src/user/traza.lap`, 3981 bytes de 4080, sin
-cadenas). El shell arma una petición de 8 bytes en el archivo `tzq` y el
-programa la lee con la syscall 7. Hace falta `fs format` y `trace plant`
-antes (`traza` y `tzq` quedan en la raíz).
+`traza` corre el programa `src/user/traza.lap` (3927 bytes de 4080, sin
+cadenas) en la zona global. El shell arma una petición de 8 bytes en el archivo
+`tzq` y el programa la lee con la syscall 7. Hace falta `fs format` y `trace
+plant` antes (`traza`, `dtz` y `tzq` quedan en la raíz). No conoce el maestro,
+el filtro ni `trace stat` (no hay lugar en el AXE1): eso es del shell.
 
 ```
 traza ls                        sondas: id, nombre, on/off, contador
-traza count                     contador por sonda y perdidos
+traza count                     contador por sonda y `lost` (dropped)
 traza on  <sonda|all>
 traza off <sonda|all>
 traza dump [ev=<sonda>] [zone=<n>] [pid=<n>] [n=<k>]    k = 1..32, por defecto 16
 traza clear
 traza ptr                       punteros y argumentos malos: «ptr ok»
-traza zone <n>                  pasa el proceso a la zona n y pide la syscall 23
+traza zone <n>                  pasa el proceso a la zona n y pide la syscall 23: «traza zone 0 deny -70»
 ```
 
-Los formatos son los de `trace`: `traza dump` imprime `trace begin`, una
-línea `t <tick> <nombre> pid <pid> a <a> b <b> z <zona> c <tsc>` por evento y
-`trace end n <cuántos> lost <perdidos>`.
+Los formatos son los de `trace`.
 
-El costo de una sonda apagada se midió (antes de OB-01, con 11 sondas) en
-QEMU 8.2.2, con el PIT a 100 Hz. Ocho millones de veces el chequeo
-`tr_en[4] != 0` tardaron 6 o 7 ticks contra 4 del mismo lazo sin el
-chequeo: del orden de 3 ns por chequeo. El tick mide 10 ms: el número no
-es más fino que eso. OB-01 no cambió el chequeo y no se volvió a medir.
+## `dtz` (programa de prueba)
 
-## Prueba
+`src/user/dtz.lap` (AXE2 del compilador; `trace plant` lo escribe). En la zona
+global (`exec dtz`) prueba los bordes de la 23 y la 24 y que ninguno cambie el
+estado: `dtz g ok`. En una zona (un manifiesto con `program=dtz` y
+`syscalls=1,3,5`) hace una secuencia fija (getpid, 23 y 24 que tienen que dar
+-70, con su búfer intacto, y `exit(42)`): `dtz z <pid> 11111111` y `dtz z ok`.
+`tests/qemu_dtrace_test.sh` compara eso con lo que quedó en el anillo.
 
-`make qemu-test` corre `tests/qemu_shell_test.sh` (las cuatro líneas de
-`trace counters`, `trace syscall`, `trace off`, `trace overflow`) y
-`tests/qemu_trace_test.sh` (también `make qemu-trace-test`). La segunda
-activa y lee todo desde `traza` y compara con los contadores propios del
-kernel:
+## Costo de una sonda apagada
 
-| Línea | Qué comprueba |
+Se midió antes de OB-01, con 11 sondas, en QEMU 8.2.2, con el PIT a 100 Hz.
+Ocho millones de veces el chequeo `tr_en[4] != 0` tardaron 6 o 7 ticks contra
+4 del mismo lazo sin el chequeo: del orden de 3 ns por chequeo. El tick mide
+10 ms: el número no es más fino que eso. DTRACE-01 no cambió el chequeo (sigue
+siendo un `i64` por sonda; el maestro está adentro) y no se volvió a medir.
+
+## Pruebas
+
+| Prueba | Qué |
 |---|---|
-| `traza ls` | 20 sondas, todas apagadas |
-| punteros | `traza ptr`: -14 y -22 donde corresponde |
-| `sys-enter/sys-exit` | `exec hola`: 13 entradas y 12 salidas exactas; una sonda prendida no prende las otras |
-| filtros | `exec2 hola hola`: `pid=2` 25 eventos, `pid=1 ev=sys-exit` 12, `ev=sys-enter zone=0` 26, `zone=1` 0 |
-| `irq-kbd` | teclear un comando deja 2 IRQ por tecla, con los scancodes make y break |
-| anillo | `pit` da la vuelta al anillo (lost > 0) y los últimos 32 son ticks consecutivos |
-| rdtsc | cada evento trae `c <tsc>`; en los 32 `pit` seguidos es positivo y estrictamente creciente, y `trace dump` también lo imprime |
-| UDP | `udp-rx` y `udp-tx` == los contadores de `udp stat`; largos 12, 4 y 5 al puerto 7777 |
-| TCP | `tcp-retx` == `retx` de `tcp stat` (con un segmento perdido con `tcp fault`); `tcp-rst` == `rstout` + `rstin`; transiciones a ESTABLISHED == `est`; `lost 0` |
-| zonas | `zone-deny` > `niega` + `fuga` de `zone ls` (el resto son rutas), todos con zona 1; `zone-switch` 0 → 1 |
-| apagado | con `traza off all` no se graba nada |
+| `tests/qemu_dtrace_test.sh` (`make qemu-dtrace-test`, también en `make qemu-test`) | DTRACE-01: estado inicial, un programa en una zona con sus syscalls, pid, zona y retornos reales, switch, zone-state (create, boot, exited, halt, cpu-stopped, destroy), filtros por zona, tipo y pid antes de grabar, desborde (`dropped`, 1024 completas y en orden), bordes del comando y de las syscalls, negación desde una zona |
+| `tests/qemu_trace_test.sh` | OB-01: `traza` contra los contadores propios del kernel (syscalls, filtros al leer, teclado, anillo, rdtsc, UDP, TCP, zonas) |
+| `tests/qemu_shell_test.sh` | líneas `trace counters`, `trace syscall`, `trace off`, `trace overflow` |
+| `tests/qemu_zswitch_test.sh` | `switch` y `zone-switch` con dos procesos de zonas distintas (`zone pair`) |
+| `tests/qemu_iso_test.sh` | la 23 y la 24 negadas con -70 desde dos zonas, permitidas a la global |
 
-El `zone-switch` de `switch_to` (dos procesos en zonas distintas que se
-alternan) tiene su prueba en `tests/qemu_zswitch_test.sh`
-(`make qemu-zswitch-test`, también en `make qemu-test`). Se arma con
-`zone sched` (da `yield` a una zona) y `zone pair` (dos copias del programa
-`par` a la vez, una por zona). Ver `docs/zonas.md`.
+## Qué queda fuera
+
+- Predicados y acciones al estilo D (`/pid == 3/ { ... }`), agregaciones
+  (`count()`, `quantize()`), variables, especulaciones: el filtro es una
+  conjunción fija de zona, pid y tipo.
+- Sondas dinámicas (fbt, pid): solo hay sondas estáticas compiladas en el kernel.
+- Lectura delegada: una zona no puede ver ni sus propios eventos. Una vista por
+  zona (el filtro de zona forzado, sin poder cambiar el estado) sería un permiso
+  aparte, no la negación de hoy.
+- Varios consumidores: hay un solo filtro y un solo anillo para todo el sistema.
+- Argumentos de más (rsi, rdx...) en `sys-enter`, marcas de tiempo calibradas y
+  un `switch` en la salida de un proceso.
+- `traza` no maneja el maestro, el filtro ni el estado (el AXE1 ya está casi
+  lleno); el shell sí, y la syscall 23 también.
