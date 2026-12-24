@@ -71,6 +71,27 @@ const ZE_MODE = 63;
 // (WAIT_E_ARG) son de wait.
 const ZE_PTFULL = 66;
 const ZE_BGBUSY = 67;
+// ZONA-PERSIST-01 (zpersist.lap, docs/zonas.md «Persistencia»): manifiestos
+// guardados en /etc/zonas/<nombre>. Cada hecho con su código: no existe (68),
+// error de E/S al leer o sin poder leer el disco (69), no es un manifiesto
+// guardado (70), versión desconocida (71), truncado (72), corrupto: CRC que no
+// calza o estructura mala (73), el nombre de adentro no es el del archivo
+// (74), es un directorio (75), no se pudo escribir (76), base= que apunta a
+// los manifiestos (77), sin FS v2 en el disco (78) y autoboot que no es 0 ni
+// 1 (79). Las demás fallas de un campo usan los códigos de siempre (37, 40,
+// 42, 43, 47, 49, 60...).
+const ZE_PNOENT = 68;
+const ZE_PIO = 69;
+const ZE_PMAGIC = 70;
+const ZE_PVER = 71;
+const ZE_PTRUNC = 72;
+const ZE_PCORRUPT = 73;
+const ZE_PNAMEMIS = 74;
+const ZE_PNOTFILE = 75;
+const ZE_PWRITE = 76;
+const ZE_BASECFG = 77;
+const ZE_NOFS = 78;
+const ZE_PAUTO = 79;
 
 // Código de salida de un proceso retirado por el tope total de CPU de su
 // zona (EXIT_KILLED + vector va de 256 a 287).
@@ -112,6 +133,8 @@ let zone_kpend: [i64; 8];
 // zone_bg: la zona se arrancó con `zone boot <nombre> bg`.
 let zone_ip: [i64; 8];
 let zone_bg: [i64; 8];
+// ZONA-PERSIST-01: autoboot del manifiesto guardado (0 o 1; zpersist.lap).
+let zone_auto: [i64; 8];
 
 fn zone_fail(n: i64) -> i64 {
     puts("zone fail ");
@@ -541,7 +564,9 @@ fn zone_sys_set(target: i64) -> i64 {
 
 // Libera la ranura de la zona z. 0, 11 si no existe (o es la global) y 16
 // si todavía tiene procesos vivos. Los archivos de /zonas/<nombre> quedan
-// donde estaban: crear otra zona con ese nombre los vuelve a ver.
+// donde estaban: crear otra zona con ese nombre los vuelve a ver. ZONA-PERSIST-01:
+// el manifiesto guardado en /etc/zonas/<nombre> también queda (`zone load` la
+// vuelve a cargar; `zone unsave` lo borra).
 fn zone_destroy_z(z: i64) -> i64 {
     if (z <= 0 || z >= 8) { return 11; }
     if (zone_live[z] == 0) { return 11; }
@@ -1106,5 +1131,13 @@ fn cmd_zone() -> i64 {
     if (fs_is("list")) { return zm_list(); }
     if (fs_is("ctl")) { return zm_plant_ctl(); }
     if (fs_is("red")) { return zm_plant_red(); }
+    // ZONA-PERSIST-01 (zpersist.lap): manifiestos guardados en /etc/zonas.
+    if (fs_is("save")) { return zp_save_cmd(pos); }
+    if (fs_is("unsave")) { return zp_unsave_cmd(pos); }
+    if (fs_is("load")) { return zp_load_cmd(); }
+    if (fs_is("autoboot")) { return zp_auto_cmd(pos); }
+    if (fs_is("disk")) { return zp_disk_cmd(); }
+    if (fs_is("show")) { return zp_show_cmd(pos); }
+    if (fs_is("pget")) { return zp_plant_pget(); }
     return zone_fail(11);
 }

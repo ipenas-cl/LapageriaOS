@@ -1,0 +1,711 @@
+// ZONA-PERSIST-01: manifiestos de zona guardados en el disco, entre reinicios.
+// docs/zonas.md, «Persistencia de manifiestos».
+//
+// Un manifiesto guardado es un archivo normal de FS v2 en /etc/zonas/<nombre>
+// (el formato del disco no cambia: snapshots, rollback y scrub lo ven como a
+// cualquier archivo). /etc/zonas queda fuera de toda raíz de zona (/zonas/<n>):
+// una zona no global no lo alcanza con las syscalls 6 y 7 (ruta absoluta o
+// "..": -13; relativa: cae dentro de su raíz) ni con base= (77
+// base-protegida). Solo la zona global (el shell) guarda, borra y carga.
+//
+// Formato, versión 1. Texto, una clave por línea, todas obligatorias y en este
+// orden, sin comentarios ni líneas vacías; termina en '\n':
+//
+//   lzm=1                  cabecera y versión
+//   name=<nombre>          1 a 8 letras o dígitos; igual al nombre del archivo
+//   program=<archivo AXE>  1 a 15 bytes, sin '/'
+//   mem=<1..4096>          tope de páginas
+//   procs=<1..NPROC>       tope de procesos
+//   cpu=<1..20|->          ticks por ventana de 20 ('-' sin límite)
+//   cputot=<1..100000|->   tope total de ticks ('-' sin tope)
+//   syscalls=<n,n,...>     máscara; las mismas reglas que un manifiesto de
+//                          `zone create` (zm_sys_allowed): ni 0, 2, 9, 10, 11,
+//                          23, 24, 27, 32 ni desde 33
+//   ip=<A.B.C.D|->         IP local ('-' sin red)
+//   autoboot=<0|1>         arrancar la zona al cargar el kernel
+//   crc=<8 hex>            CRC-32 (el de blk.lap, en minúsculas) de todos los
+//                          bytes anteriores a esta línea
+//
+// Lectura estricta (zp_parse), cada hecho con su código (ZE_P*, zone.lap):
+// inexistente 68, error de E/S 69, cabecera que no es lzm=<cifras> 70,
+// versión distinta de 1 71, truncado (sin '\n' final o sin línea crc) 72,
+// corrupto (CRC que no calza, clave fuera de orden, sobra o falta una línea)
+// 73, nombre distinto del archivo 74, directorio 75, más de 512 bytes 33.
+// Los valores pasan por las mismas pruebas que `zone create` (zm_value): 40,
+// 47, 37, 42, 43, 49, 60, 61, 62; autoboot que no es 0 ni 1, 79.
+//
+// El CRC detecta daño accidental (un byte cambiado que todavía parece un
+// manifiesto), no a quien escribe a propósito: eso lo impide el aislamiento
+// (solo la zona global escribe /etc/zonas) y, aun así, un archivo con CRC
+// bueno pasa por todas las pruebas de los campos.
+
+let zp_buf: [u8; 520];
+let zp_n: i64 = 0;
+let zp_pos: i64 = 0;
+let zp_end: i64 = 0;
+let zp_auto: i64 = 0;
+let zp_path: [u8; 32];
+// Entradas de /etc/zonas: nombre (16 bytes) y tipo (1 archivo, 2 directorio).
+let zp_names: [u8; 1024];
+let zp_kind: [i64; 64];
+let zp_nn: i64 = 0;
+let zp_saved: i64 = 0;
+
+// Código de fs_open como código de zona: sin disco (3), sin superbloque v2
+// válido (8) o disco v1 (12) es 78 sin-fs-v2; lo demás es E/S (69).
+fn zp_fs_err(r: i64) -> i64 {
+    if (r == 3 || r == 8 || r == 12) { return ZE_NOFS; }
+    return ZE_PIO;
+}
+
+// zp_path = "/etc/zonas/" + nombre (hasta 15 bytes, como un nombre de FS v2).
+fn zp_setpath(nm: *u8) -> i64 {
+    let pre: *u8 = "/etc/zonas/";
+    let i = 0;
+    while (i < 11) {
+        zp_path[i] = pre[i];
+        i = i + 1;
+    }
+    let j = 0;
+    while (j < 15 && (nm[j] & 255) != 0) {
+        zp_path[i + j] = nm[j];
+        j = j + 1;
+    }
+    zp_path[i + j] = 0;
+    return 0;
+}
+
+// Nombre de la zona z (ZoneStr de 16 bytes, zone_layout).
+fn zp_zname(z: i64) -> *u8 {
+    return (zone_name as i64 + z * 16) as *u8;
+}
+
+fn zp_name_eq(a: *u8, b: *u8) -> i64 {
+    let i = 0;
+    while (i < 16) {
+        let x = a[i] & 255;
+        if (x != (b[i] & 255)) { return 0; }
+        if (x == 0) { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ---- escritura del manifiesto en zp_buf ----
+
+fn zp_putc(c: i64) -> i64 {
+    if (zp_n < 512) { zp_buf[zp_n] = c as u8; }
+    zp_n = zp_n + 1;
+    return 0;
+}
+
+fn zp_puts(s: *u8) -> i64 {
+    let i = 0;
+    while ((s[i] & 255) != 0) {
+        zp_putc(s[i] & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn zp_putn(v: i64) -> i64 {
+    if (v == 0) { return zp_putc(48); }
+    let d: [u8; 24];
+    let k = 0;
+    let x = v;
+    while (x > 0 && k < 24) {
+        d[k] = (48 + x % 10) as u8;
+        x = x / 10;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        zp_putc(d[k] & 255);
+    }
+    return 0;
+}
+
+fn zp_putz(s: *u8) -> i64 {
+    let i = 0;
+    while (i < 15 && (s[i] & 255) != 0) {
+        zp_putc(s[i] & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// n, o '-' si es 0 (sin límite).
+fn zp_putlim(v: i64) -> i64 {
+    if (v <= 0) { return zp_putc(45); }
+    return zp_putn(v);
+}
+
+// Las líneas de los campos de la zona z, de name a autoboot.
+fn zp_body(z: i64) -> i64 {
+    zp_puts("name=");
+    zp_putz(zp_zname(z));
+    zp_puts("\nprogram=");
+    zp_putz((zone_prog as i64 + z * 16) as *u8);
+    zp_puts("\nmem=");
+    zp_putn(zone_cap[z]);
+    zp_puts("\nprocs=");
+    zp_putn(zone_maxproc[z]);
+    zp_puts("\ncpu=");
+    zp_putlim(zone_mcpu[z]);
+    zp_puts("\ncputot=");
+    zp_putlim(zone_cputot[z]);
+    zp_puts("\nsyscalls=");
+    let m = zone_mask[z];
+    let first = 1;
+    let nr = 0;
+    while (nr < 62) {
+        if ((m & (1 << nr)) != 0) {
+            if (first == 0) { zp_putc(44); }
+            zp_putn(nr);
+            first = 0;
+        }
+        nr = nr + 1;
+    }
+    zp_puts("\nip=");
+    let ip = zone_ip[z];
+    if (ip == 0) { zp_putc(45); }
+    else {
+        zp_putn((ip >> 24) & 255);
+        zp_putc(46);
+        zp_putn((ip >> 16) & 255);
+        zp_putc(46);
+        zp_putn((ip >> 8) & 255);
+        zp_putc(46);
+        zp_putn(ip & 255);
+    }
+    zp_puts("\nautoboot=");
+    zp_putn(zone_auto[z]);
+    zp_putc(10);
+    return 0;
+}
+
+// El manifiesto completo de z en zp_buf; devuelve su largo.
+fn zp_emit(z: i64) -> i64 {
+    zp_n = 0;
+    zp_puts("lzm=1\n");
+    zp_body(z);
+    let c = crc32(zp_buf, zp_n);
+    zp_puts("crc=");
+    let sh = 28;
+    while (sh >= 0) {
+        let d = (c >> sh) & 15;
+        if (d < 10) { zp_putc(48 + d); } else { zp_putc(87 + d); }
+        sh = sh - 4;
+    }
+    zp_putc(10);
+    return zp_n;
+}
+
+// ---- lectura estricta ----
+
+// La línea `<key>=<valor>` en zp_pos (antes de zp_end, la línea crc). Deja el
+// valor en zm_val / zm_vlen (para zm_value) y avanza. 0, ZE_PCORRUPT (otra
+// clave, sin '=', sin línea) o ZE_TOOBIG (más de 80 bytes).
+fn zp_field(key: *u8) -> i64 {
+    let s = zp_pos;
+    let k = 0;
+    while ((key[k] & 255) != 0) {
+        if (s + k >= zp_end) { return ZE_PCORRUPT; }
+        if ((zp_buf[s + k] & 255) != (key[k] & 255)) { return ZE_PCORRUPT; }
+        k = k + 1;
+    }
+    if (s + k >= zp_end || (zp_buf[s + k] & 255) != 61) { return ZE_PCORRUPT; }
+    let v = s + k + 1;
+    let e = v;
+    while (e < zp_end && (zp_buf[e] & 255) != 10) { e = e + 1; }
+    if (e >= zp_end) { return ZE_PCORRUPT; }
+    if (e - s > 80) { return ZE_TOOBIG; }
+    zm_vlen = e - v;
+    fs_zero(zm_val, 96);
+    fs_copy(zm_val, (zp_buf as i64 + v) as *u8, zm_vlen);
+    zp_pos = e + 1;
+    return 0;
+}
+
+fn zp_dash() -> i64 {
+    if (zm_vlen == 1 && (zm_val[0] & 255) == 45) { return 1; }
+    return 0;
+}
+
+// Un campo con tope ('-' = 0) validado con zm_value(bit).
+fn zp_limfield(key: *u8, bit: i64) -> i64 {
+    let r = zp_field(key);
+    if (r != 0) { return r; }
+    if (zp_dash() != 0) { return 0; }
+    return zm_value(bit);
+}
+
+// Lee y valida el manifiesto guardado `path`. 0 o un código; los campos quedan
+// en zm_* (como zm_parse) y autoboot en zp_auto.
+fn zp_parse(path: *u8) -> i64 {
+    zm_have = 0;
+    zm_mem = 16;
+    zm_cpu = 0;
+    zm_cputot = 0;
+    zm_procs = 2;
+    zm_mask = 0;
+    zm_ipv = 0;
+    zp_auto = 0;
+    fs_zero(zm_name, 16);
+    fs_zero(zm_prog, 16);
+    fs_zero(zm_base, 64);
+    let n = fs_read(path, zp_buf, 513);
+    if (n == 0 - 7) { return ZE_PNOENT; }
+    if (n == 0 - 13) { return ZE_PNOTFILE; }
+    if (n < 0) { return ZE_PIO; }
+    if (n > 512) { return ZE_TOOBIG; }
+    // Cabecera: lzm=<1 a 3 cifras>\n, y la versión tiene que ser 1.
+    let hdr: *u8 = "lzm=";
+    let i = 0;
+    while (i < 4) {
+        if (i >= n) { return ZE_PTRUNC; }
+        if ((zp_buf[i] & 255) != (hdr[i] & 255)) { return ZE_PMAGIC; }
+        i = i + 1;
+    }
+    let e = 4;
+    let ver = 0;
+    while (e < n && (zp_buf[e] & 255) != 10) {
+        let c = zp_buf[e] & 255;
+        if (c < 48 || c > 57 || e >= 7) { return ZE_PMAGIC; }
+        ver = ver * 10 + (c - 48);
+        e = e + 1;
+    }
+    if (e >= n) { return ZE_PTRUNC; }
+    if (e == 4) { return ZE_PMAGIC; }
+    if (ver != 1) { return ZE_PVER; }
+    // Cola: '\n' al final y una línea crc=, que tiene que ser la última.
+    if ((zp_buf[n - 1] & 255) != 10) { return ZE_PTRUNC; }
+    let cl = 0 - 1;
+    let ls = e + 1;
+    while (ls < n && cl < 0) {
+        if (ls + 4 <= n && (zp_buf[ls] & 255) == 99 && (zp_buf[ls + 1] & 255) == 114
+            && (zp_buf[ls + 2] & 255) == 99 && (zp_buf[ls + 3] & 255) == 61) {
+            cl = ls;
+        } else {
+            while (ls < n && (zp_buf[ls] & 255) != 10) { ls = ls + 1; }
+            ls = ls + 1;
+        }
+    }
+    if (cl < 0) { return ZE_PTRUNC; }
+    if (n - cl != 13) { return ZE_PCORRUPT; }
+    let want = 0;
+    let k = 0;
+    while (k < 8) {
+        let h = zp_buf[cl + 4 + k] & 255;
+        let d = 0;
+        if (h >= 48 && h <= 57) { d = h - 48; }
+        else if (h >= 97 && h <= 102) { d = h - 87; }
+        else { return ZE_PCORRUPT; }
+        want = (want << 4) | d;
+        k = k + 1;
+    }
+    if (crc32(zp_buf, cl) != want) { return ZE_PCORRUPT; }
+    // Campos, en orden.
+    zp_pos = e + 1;
+    zp_end = cl;
+    let r = zp_field("name");
+    if (r != 0) { return r; }
+    r = zm_value(1);
+    if (r != 0) { return r; }
+    r = zp_field("program");
+    if (r != 0) { return r; }
+    r = zm_value(2);
+    if (r != 0) { return r; }
+    r = zp_field("mem");
+    if (r != 0) { return r; }
+    r = zm_value(4);
+    if (r != 0) { return r; }
+    r = zp_field("procs");
+    if (r != 0) { return r; }
+    r = zm_value(256);
+    if (r != 0) { return r; }
+    r = zp_limfield("cpu", 8);
+    if (r != 0) { return r; }
+    r = zp_limfield("cputot", 16);
+    if (r != 0) { return r; }
+    r = zp_field("syscalls");
+    if (r != 0) { return r; }
+    r = zm_value(32);
+    if (r != 0) { return r; }
+    r = zp_limfield("ip", 64);
+    if (r != 0) { return r; }
+    r = zp_field("autoboot");
+    if (r != 0) { return r; }
+    if (zm_vlen != 1) { return ZE_PAUTO; }
+    let a = zm_val[0] & 255;
+    if (a != 48 && a != 49) { return ZE_PAUTO; }
+    zp_auto = a - 48;
+    if (zp_pos != zp_end) { return ZE_PCORRUPT; }
+    return 0;
+}
+
+// ---- guardar ----
+
+// Escribe el manifiesto de la zona z en /etc/zonas/<nombre> (crea /etc y
+// /etc/zonas si faltan) y lo relee con zp_parse: lo que queda en el disco
+// tiene que poder cargarse. 0 o un código; zp_saved es el largo.
+fn zp_save(z: i64) -> i64 {
+    let r = fs_open();
+    if (r != 0) { return zp_fs_err(r); }
+    if (fs_ensure_dir("/etc") != 0) { return ZE_PWRITE; }
+    if (fs_ensure_dir("/etc/zonas") != 0) { return ZE_PWRITE; }
+    let n = zp_emit(z);
+    if (n > 512) { return ZE_TOOBIG; }
+    zp_setpath(zp_zname(z));
+    if (fs_isdir(zp_path) != 0) { return ZE_PNOTFILE; }
+    r = fs_write(zp_path, zp_buf, n);
+    if (r != 0) { return ZE_PWRITE; }
+    zm_ipskip = z + 1;
+    r = zp_parse(zp_path);
+    zm_ipskip = 0;
+    if (r != 0) { return r; }
+    zp_saved = n;
+    return 0;
+}
+
+// Nombre de zona de la línea, con la zona viva que tiene manifiesto. Deja la
+// ranura en zp_z, o devuelve un código (30 no existe, 50 sin manifiesto).
+let zp_z: i64 = 0;
+fn zp_arg_zone(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_name);
+    if (p < 0 || fs_name[0] == 0) { return 0 - ZE_NOZONE; }
+    let z = zone_by_name(fs_name);
+    if (z < 0) { return 0 - ZE_NOZONE; }
+    if (z == 0 || zone_st[z] == 0) { return 0 - ZE_NOMAN; }
+    zp_z = z;
+    return p;
+}
+
+// zone save <nombre>
+//   zone save <nombre> ok autoboot=<0|1> bytes=<n>
+fn zp_save_cmd(pos: i64) -> i64 {
+    let p = zp_arg_zone(pos);
+    if (p < 0) { return zm_fail(0 - p); }
+    let z = zp_z;
+    let r = zp_save(z);
+    if (r != 0) { return zm_fail(r); }
+    puts("zone save ");
+    zone_puts_name(z);
+    puts(" ok autoboot=");
+    put_int(zone_auto[z]);
+    puts(" bytes=");
+    put_int(zp_saved);
+    putc('\n');
+    return 0;
+}
+
+// zone unsave <nombre>: borra /etc/zonas/<nombre>. No toca la zona en memoria
+// (si está definida sigue igual, y su raíz /zonas/<nombre> tampoco se borra).
+// Sirve aunque la zona no esté cargada (un manifiesto que no carga).
+//   zone unsave <nombre> ok
+fn zp_unsave_cmd(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_name);
+    if (p < 0 || zone_ident_ok(fs_name) == 0) { return zm_fail(ZE_NAME); }
+    let r = fs_open();
+    if (r != 0) { return zm_fail(zp_fs_err(r)); }
+    zp_setpath(fs_name);
+    if (fs_isdir(zp_path) != 0) { return zm_fail(ZE_PNOTFILE); }
+    r = fs_remove(zp_path);
+    if (r == 7) { return zm_fail(ZE_PNOENT); }
+    if (r != 0) { return zm_fail(ZE_PWRITE); }
+    puts("zone unsave ");
+    puts(fs_name);
+    puts(" ok\n");
+    return 0;
+}
+
+// zone autoboot <nombre> on|off: cambia el flag y vuelve a guardar el
+// manifiesto (la zona tiene que estar guardada: 68 si no). Otra palabra: 63.
+//   zone autoboot <nombre> on|off ok
+fn zp_auto_cmd(pos: i64) -> i64 {
+    let p = zp_arg_zone(pos);
+    if (p < 0) { return zm_fail(0 - p); }
+    let z = zp_z;
+    let q = fs_scan(p, fs_name2);
+    if (q < 0) { return zm_fail(ZE_MODE); }
+    let v = 0 - 1;
+    if ((fs_name2[0] & 255) == 111 && (fs_name2[1] & 255) == 110 && fs_name2[2] == 0) { v = 1; }
+    if ((fs_name2[0] & 255) == 111 && (fs_name2[1] & 255) == 102 && (fs_name2[2] & 255) == 102 && fs_name2[3] == 0) { v = 0; }
+    if (v < 0) { return zm_fail(ZE_MODE); }
+    let r = fs_open();
+    if (r != 0) { return zm_fail(zp_fs_err(r)); }
+    zp_setpath(zp_zname(z));
+    let n = fs_read(zp_path, zp_buf, 1);
+    if (n == 0 - 7) { return zm_fail(ZE_PNOENT); }
+    if (n == 0 - 13) { return zm_fail(ZE_PNOTFILE); }
+    if (n < 0) { return zm_fail(ZE_PIO); }
+    let old = zone_auto[z];
+    zone_auto[z] = v;
+    r = zp_save(z);
+    if (r != 0) {
+        zone_auto[z] = old;
+        return zm_fail(r);
+    }
+    puts("zone autoboot ");
+    zone_puts_name(z);
+    if (v != 0) { puts(" on ok\n"); } else { puts(" off ok\n"); }
+    return 0;
+}
+
+// zone show <nombre>: el manifiesto que `zone save` escribiría, en una línea.
+//   zone show <nombre> name=... program=... mem=... ... autoboot=<0|1>
+fn zp_show_cmd(pos: i64) -> i64 {
+    let p = zp_arg_zone(pos);
+    if (p < 0) { return zm_fail(0 - p); }
+    let z = zp_z;
+    zp_n = 0;
+    zp_body(z);
+    puts("zone show ");
+    zone_puts_name(z);
+    putc(32);
+    let i = 0;
+    while (i < zp_n - 1 && i < 512) {
+        let c = zp_buf[i] & 255;
+        if (c == 10) { c = 32; }
+        putc(c);
+        i = i + 1;
+    }
+    putc(10);
+    return 0;
+}
+
+// ---- cargar ----
+
+// Copia las entradas de /etc/zonas a zp_names / zp_kind. 0, 7 si no existe,
+// 13 si no es un directorio, o un código de fs.
+fn zp_scan_dir() -> i64 {
+    zp_nn = 0;
+    let r = fs_open();
+    if (r != 0) { return r; }
+    r = fs_walk("/etc/zonas");
+    if (r != 0) { return r; }
+    let idx = fs_dt_find(fs_leaf);
+    if (idx < 0) { return 7; }
+    let e: *FsDe = fs_de(fs_dt, idx);
+    if (e.kind != 2) { return 13; }
+    r = fs_dt_load(e.ino);
+    if (r != 0) { return r; }
+    let i = 0;
+    while (i < fs_dn && i < 64) {
+        let d: *FsDe = fs_de(fs_dt, i);
+        fs_copy((zp_names as i64 + i * 16) as *u8, d as *u8, 16);
+        zp_names[i * 16 + 15] = 0;
+        zp_kind[i] = d.kind;
+        i = i + 1;
+    }
+    zp_nn = i;
+    return 0;
+}
+
+fn zp_ent(i: i64) -> *u8 {
+    return (zp_names as i64 + i * 16) as *u8;
+}
+
+fn zp_say_fail(c: i64) -> i64 {
+    puts(" fail ");
+    put_int(c);
+    putc(' ');
+    puts(zm_slug(c));
+    putc('\n');
+    return 0;
+}
+
+// La entrada i de /etc/zonas. Imprime `<pre> <archivo> ...` y devuelve 1
+// (cargada), 2 (ya había una zona con ese nombre: no se lee) o 0 (rechazada;
+// no se crea nada).
+fn zp_load_one(pre: *u8, i: i64) -> i64 {
+    let nm = zp_ent(i);
+    puts(pre);
+    putc(' ');
+    puts(nm);
+    if (zp_kind[i] != 1) {
+        zp_say_fail(ZE_PNOTFILE);
+        return 0;
+    }
+    if (zone_ident_ok(nm) == 0) {
+        zp_say_fail(ZE_NAME);
+        return 0;
+    }
+    if (zone_by_name(nm) >= 0) {
+        puts(" skip ya-definida\n");
+        return 2;
+    }
+    zp_setpath(nm);
+    let r = zp_parse(zp_path);
+    if (r == 0 && zp_name_eq(zm_name, nm) == 0) { r = ZE_PNAMEMIS; }
+    if (r != 0) {
+        zp_say_fail(r);
+        return 0;
+    }
+    let slot = 0 - 1;
+    let z = 1;
+    while (z < 8) {
+        if (slot < 0 && zone_live[z] == 0) { slot = z; }
+        z = z + 1;
+    }
+    if (slot < 0) {
+        zp_say_fail(ZE_NOSLOT);
+        return 0;
+    }
+    zone_set_name(slot, zm_name);
+    if (zone_mkroot(slot) != 0) {
+        zone_set_name(slot, "");
+        zp_say_fail(ZE_ROOTFS);
+        return 0;
+    }
+    zm_fill(slot);
+    zone_auto[slot] = zp_auto;
+    puts(" loaded ");
+    put_int(slot);
+    puts(" autoboot=");
+    put_int(zp_auto);
+    putc('\n');
+    return 1;
+}
+
+// Carga las zonas guardadas que no están definidas. Un manifiesto malo no
+// corta la carga de los demás. 0, o un código si no se pudo leer el
+// directorio. Sin /etc/zonas no hay nada que cargar (0).
+//   <pre> ok cargadas=<a> ya=<b> rechazadas=<c>
+fn zp_load_all(pre: *u8) -> i64 {
+    let r = fs_open();
+    if (r != 0) { return zp_fs_err(r); }
+    r = zp_scan_dir();
+    if (r == 7) { zp_nn = 0; }
+    else if (r == 13) { return ZE_PNOTFILE; }
+    else if (r != 0) { return ZE_PIO; }
+    let a = 0;
+    let b = 0;
+    let c = 0;
+    let i = 0;
+    while (i < zp_nn) {
+        let k = zp_load_one(pre, i);
+        if (k == 1) { a = a + 1; }
+        else if (k == 2) { b = b + 1; }
+        else { c = c + 1; }
+        i = i + 1;
+    }
+    puts(pre);
+    puts(" ok cargadas=");
+    put_int(a);
+    puts(" ya=");
+    put_int(b);
+    puts(" rechazadas=");
+    put_int(c);
+    putc('\n');
+    return 0;
+}
+
+// zone load
+fn zp_load_cmd() -> i64 {
+    let r = zp_load_all("zone load");
+    if (r != 0) { return zm_fail(r); }
+    return 0;
+}
+
+// zone disk: los manifiestos de /etc/zonas, sin cargar nada.
+//   zone disk <archivo> ok autoboot=<0|1> <definida|sin-cargar>
+//   zone disk <archivo> fail <n> <nombre del código>
+//   zone disk total=<n>
+fn zp_disk_cmd() -> i64 {
+    let r = fs_open();
+    if (r != 0) { return zm_fail(zp_fs_err(r)); }
+    r = zp_scan_dir();
+    if (r == 7) { zp_nn = 0; }
+    else if (r == 13) { return zm_fail(ZE_PNOTFILE); }
+    else if (r != 0) { return zm_fail(ZE_PIO); }
+    let i = 0;
+    while (i < zp_nn) {
+        let nm = zp_ent(i);
+        puts("zone disk ");
+        puts(nm);
+        let v = 0;
+        let z = 0 - 1;
+        if (zp_kind[i] != 1) { v = ZE_PNOTFILE; }
+        else if (zone_ident_ok(nm) == 0) { v = ZE_NAME; }
+        else {
+            z = zone_by_name(nm);
+            zm_ipskip = z + 1;
+            zp_setpath(nm);
+            v = zp_parse(zp_path);
+            zm_ipskip = 0;
+            if (v == 0 && zp_name_eq(zm_name, nm) == 0) { v = ZE_PNAMEMIS; }
+        }
+        if (v != 0) { zp_say_fail(v); }
+        else {
+            puts(" ok autoboot=");
+            put_int(zp_auto);
+            if (z >= 0) { puts(" definida\n"); } else { puts(" sin-cargar\n"); }
+        }
+        i = i + 1;
+    }
+    puts("zone disk total=");
+    put_int(zp_nn);
+    putc('\n');
+    return 0;
+}
+
+// Al arrancar el kernel, antes del primer prompt. Si el disco de datos tiene
+// un FS v2 válido con /etc/zonas, carga los manifiestos (`zone autoload ...`,
+// las mismas líneas que `zone load`) y arranca en segundo plano las zonas con
+// autoboot=1 (`zone autoboot <nombre> bg` y lo de `zone boot <nombre> bg`; un
+// programa que no carga deja la zona defined con su `zone fail`). Sin disco,
+// sin FS v2 o sin /etc/zonas no imprime nada. Sin nada que cargar deja el backend de
+// bloques sin elegir, como si no hubiera mirado. Toma los candados del fs y de
+// las zonas, como un comando del shell.
+fn zp_autoload() -> i64 {
+    // Sin nada que cargar, el backend de bloques vuelve a quedar sin elegir:
+    // el primer `blk` del shell elige como siempre (ATA primero, después AHCI).
+    let had = blk_dev;
+    blk_quiet = 1;
+    // Sin esclavo IDE (BIOS con un solo disco, o q35) el IDENTIFY de blk_open
+    // esperaría 60 s: se mira el estado una vez y se pasa directo a AHCI.
+    if (had == 0) {
+        if (ata_present() != 0) { blk_set_dev(1); }
+        if (blk_dev == 0) { blk_set_dev(2); }
+    }
+    let r = 1;
+    if (blk_dev != 0) { r = fs_open(); }
+    blk_quiet = 0;
+    if (r == 0 && fs_isdir("/etc/zonas") != 0) { r = 0; } else { r = 1; }
+    if (r != 0) {
+        if (had == 0) {
+            blk_dev = 0;
+            blk_sectors = 0;
+        }
+        return 0;
+    }
+    lk_shell_take(LKB_FS | LKB_ZONE);
+    shell_incmd = shell_incmd + 1;
+    r = zp_load_all("zone autoload");
+    if (r != 0) { zm_fail(r); }
+    let z = 1;
+    while (z < 8) {
+        if (zone_live[z] != 0 && zone_auto[z] != 0 && zone_st[z] == ZS_DEFINED) {
+            puts("zone autoboot ");
+            zone_puts_name(z);
+            puts(" bg\n");
+            zm_boot_bg(z);
+        }
+        z = z + 1;
+    }
+    shell_incmd = shell_incmd - 1;
+    lk_shell_give(LKB_FS | LKB_ZONE);
+    return 0;
+}
+
+// `zone pget`: escribe en el disco el programa de prueba zpget
+// (src/user/zpget.lap): una zona intenta leer y escribir /etc/zonas.
+fn zp_plant_pget() -> i64 {
+    let n = zpget_fill(exec_buf);
+    if (n < 32 || n > 65568) { return exec_fail(9); }
+    let r = fs_write("zpget", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    puts("zone pget plant ok\n");
+    return 0;
+}

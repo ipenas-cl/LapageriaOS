@@ -189,3 +189,18 @@ fn ata_write(lba: i64, src: *u8) -> i64 {
     ata_pio_out(src);
     return ata_wait_done();
 }
+
+// ZONA-PERSIST-01: 1 si parece haber un esclavo en el canal primario. Se elige
+// el esclavo y se lee el estado una vez, sin esperar: 0xFF es un bus sin nada
+// (q35 sin IDE) y 0 un bus con maestro y sin esclavo. En ese caso ata_identify
+// esperaría el tope de 60 s (DRQ nunca sube). Solo lo usa la carga de zonas al
+// arrancar (zp_autoload), que no puede demorar el prompt; `blk`, `disk` y `fs`
+// siguen con blk_open de siempre.
+fn ata_present() -> i64 {
+    ata_init();
+    outb(0x1F6, 0xF0);
+    ata_delay();
+    let s = inb(0x1F7) & 255;
+    if (s == 0 || s == 0xFF) { return 0; }
+    return 1;
+}
