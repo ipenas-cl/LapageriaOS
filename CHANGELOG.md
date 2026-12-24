@@ -26,6 +26,43 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+ZONA-PERSIST-01, persistencia de manifiestos de zonas entre reinicios, desde
+`41128de` (PR 84, DTRACE-01). Pin de Copihue sin cambios (v0.45.34). Formato
+del disco de FS v2 sin cambios. docs/zonas.md, «Persistencia de manifiestos».
+
+- `src/kernel/copihue/zpersist.lap`: un manifiesto guardado es un archivo
+  normal en `/etc/zonas/<nombre>` (entra en `fs snap`/`rollback`/`scrub`),
+  fuera de toda raíz de zona: una zona no lee ni cambia el suyo ni el de otra
+  (syscalls 6 y 7: -13 con ruta absoluta o `..`, -7 con ruta relativa, que cae
+  en su raíz). `base=` en `/etc`, `/etc/zonas` o debajo: 77
+  `base-protegida`.
+- Formato versionado de texto: `lzm=1`, después `name`, `program`, `mem`,
+  `procs`, `cpu`, `cputot`, `syscalls`, `ip` y `autoboot`, todos obligatorios
+  y en ese orden, y `crc=<8 hex>` (CRC-32 de blk.lap) al final. Lectura
+  estricta con un código por hecho: inexistente 68, E/S 69, sin cabecera 70,
+  versión desconocida 71, truncado 72, corrupto 73, nombre distinto del
+  archivo 74, directorio 75, no escrito 76, sin FS v2 78, autoboot inválido
+  79. Cada campo pasa por las pruebas de `zone create` (`zm_value`): una
+  syscall prohibida (23, 24, 9, 27, 32...) da 49 aunque el CRC sea bueno.
+- Shell (solo zona global): `zone save`, `zone unsave`, `zone load` (no
+  repite las definidas; un manifiesto malo no corta los demás ni crea nada),
+  `zone autoboot <nombre> on|off`, `zone disk` y `zone show`. `zone destroy`
+  deja el manifiesto guardado (la zona vuelve con `zone load` o al arrancar);
+  `zone unsave` no toca la zona en memoria.
+- Al arrancar, antes del prompt: si el disco tiene FS v2 con `/etc/zonas`, el
+  kernel carga las zonas guardadas y arranca en segundo plano las de
+  `autoboot=1`. Sin disco o sin FS v2 no imprime nada y deja el backend de
+  bloques sin elegir; el sondeo no imprime `ahci dbg` (`blk_quiet`) y mira el
+  esclavo IDE con una sola lectura (`ata_present`) para no esperar 60 s sin él.
+- `zm_create` separa `zm_fill` (lo comparte la carga); `zm_ip` puede no contar
+  la zona misma (`zm_ipskip`) al releer su manifiesto.
+- Programa de prueba `src/user/zpget.lap` (`zone pget`) y
+  `tests/qemu_zpersist_test.sh` (`make qemu-zpersist-test`, en `make
+  qemu-test`): tres arranques de QEMU sobre el mismo disco.
+- `make qemu-test` completo con UEFI: **338 `ok`**, 0 `FAIL`, 0 `SKIP`.
+  `kernel.bin` 837169 B, `.bss` 1052825 B, fin de imagen `0x5cd6ca`, `stage2.bin`
+  2521 B.
+
 DTRACE-01, primera etapa de observabilidad estilo DTrace sobre el trazador de
 OB-01, desde `a718acf` y rebasada sobre `e585e50` (PR 83, SHELL-PREEMPT; pin
 de Copihue v0.45.34, sin cambiarlo). docs/trace.md. Sin segundo anillo ni

@@ -1,337 +1,164 @@
-# DTRACE-01: primera etapa de observabilidad estilo DTrace
+# ZONA-PERSIST-01: persistencia de manifiestos de zonas entre reinicios
 
-Rama `dtrace-01`, empezada desde `a718acf` (main, PR 81: planificador
-apropiativo, pin de Copihue v0.45.29) y rebasada sobre `e585e50` (main, PR 82:
-pin de Copihue v0.45.34; PR 83: shell apropiable con candados `lock.lap`).
-Sin push ni PR. Pin de Copihue sin cambios (v0.45.34, el de `e585e50`).
+Rama `zona-persist-01`, desde `41128de` (main, PR 84: DTRACE-01). Sin push ni
+PR. Pin de Copihue sin cambios (v0.45.34). Formato del disco de FS v2 sin
+cambios. Nada de Python: el kernel y el programa de prueba en Copihue, la
+prueba en bash (el CRC del lado del anfitrión sale del trailer de `gzip`).
 
-## Paso 0: inventario (cómo estaba en `a718acf`)
+## Inventario (cómo estaba en `41128de`)
 
-- **Sondas.** 20 sondas estáticas en `src/kernel/copihue/trace.lap` (OB-01):
-  0 sys-enter, 1 sys-exit, 2 switch, 3 pf, 4 pit, 5 pg-alloc, 6 pg-free,
-  7 blk-read, 8 blk-write, 9 net-rx, 10 net-tx, 11 irq-kbd, 12 irq-net,
-  13 udp-rx, 14 udp-tx, 15 tcp-state, 16 tcp-retx, 17 tcp-rst,
-  18 zone-switch, 19 zone-deny. Cada llamador mira `tr_en[id]` (un `i64`) y
-  solo si está en 1 llama a `trace_hit(id, pid, a, b)` o a `trace_hit_z`
-  (zona explícita). `trace_hit` pone pid y zona en 0 si `sched_on == 0`.
-  No había interruptor maestro: cada sonda se prendía sola.
-- **sys-enter/sys-exit** (`sys_user`, `usermode.lap`): a = número de syscall,
-  b = primer argumento (entrada) o resultado (salida). yield, exit, un exec
-  que sale bien y un wait que duerme no dejan salida.
-- **switch** (`switch_to`, `sched.lap`): pid y zona = el que sale, a = pid
-  que sale, b = pid que entra (la zona que entra no quedaba). Los pasos
-  shell ↔ proceso con zonas en segundo plano (`bg_enter`, `bg_leave`) y la
-  salida de un proceso a otro (`exit_current`) no dejaban `switch`.
-- **Estados de zona** (`zman.lap`): `zone_st[z]` = `ZS_DEFINED` 1,
-  `ZS_RUNNING` 2, `ZS_EXITED` 3, `ZS_HALTED` 4, `ZS_CPUSTOP` 5 (0 = sin
-  manifiesto). Se asignaban directo en `zm_create`, `zm_start`, `zm_halt`,
-  `zm_cpu_charge` (desde el PIT), `zm_last_gone` (`zone_release`, al irse el
-  último proceso) y `zm_clear` (destroy). Ninguna sonda los veía.
-- **Anillo.** 64 registros de 7 `i64` (`TrEv`: tick, id, pid, zona, a, b,
-  tsc) en la `.bss`; `tr_head`, `tr_used` y un solo contador `tr_lost` que
-  sumaba dos cosas: registros pisados por desborde y eventos perdidos por
-  anidamiento (anillo tomado o pila de flags llena). Escritura y lectura con
-  `trace_lock` (irq_save/cli, sin espera).
-- **Dónde se filtraba.** Solo **al leer**: la syscall 24 `trace_read(buf, max,
-  sel)` con un selector (sonda+1, zona+1, pid+1). Al grabar no había filtro:
-  todo evento de una sonda prendida ocupaba lugar.
-- **Syscalls.** 23 `trace_ctl` (op 0 set, 1 get, 2 clear, 3 info
-  `usados | perdidos << 8`, 4 nprobes, 5 name) y 24 `trace_read`. -22, -14,
-  -16.
-- **Qué veía una zona.** La máscara de una zona nueva no tiene 23 ni 24
-  (`zone_gate` da -1 y `zone-deny` b 1). Con `zone trace` (o `syscalls=23,24`
-  en un manifiesto) una zona podía leer con la 24 los eventos **de su propia
-  zona** (el kernel forzaba el selector de zona) y usar la 23 op 4 y 5; lo
-  demás se negaba con **-1** (`zone_other_denied`), el mismo valor que una
-  syscall fuera de la máscara, con `zone-deny` b 4.
-- **Shell.** `trace ls|on <sonda>|off <sonda>|dump [n]|count|clear|plant` y
-  `traza ...` (programa de anillo 3 `src/user/traza.lap`, 3927 B de código de
-  4080).
-- **Pruebas.** `tests/qemu_trace_test.sh` (OB-01, con `traza`),
-  `tests/qemu_shell_test.sh` (líneas trace), `tests/qemu_zswitch_test.sh`
-  (switch/zone-switch con `zone pair`), y además `tests/qemu_iso_test.sh`
-  (par.lap lee su propia traza desde una zona, -1 al pedir otra) y
-  `tests/qemu_axe2_test.sh` (atk2 'p' usa la 23 op 5 desde la zona k, con
-  `zone trace k`, para probar punteros malos).
-- **Otros.** `irq_timer` (`idt.lap`) deja `pit` y llama a `bg_tick` o a
-  `timer_should_switch`. Códigos de fork -39..-44, exec -50..-58, wait
-  -60..-65, zonas 30..67 (y -13, -42), red -99/-101. pid = ranura + 1 para
-  `exec` y `zone boot`, `next_pid` (desde 9) para los hijos de fork.
+- **zman.lap** (ZONAS-01): `zone create <manifiesto>` lee un archivo de texto
+  `clave=valor` (`zm_parse`, hasta 256 bytes) con `name`, `program`, `mem`,
+  `cpu`, `cputot`, `syscalls`, `base`, `ip` y `procs`; `zm_value` valida cada
+  valor y `zm_sys_allowed` deja fuera 0, 2, 9, 10, 11, 23, 24, 27, 32 y desde
+  33. `zm_create` llenaba la ranura directo. Códigos 30..67 (`zm_slug`).
+- **zone.lap**: la tabla de zonas (8 ranuras, `zone_live`, `zone_cap`,
+  `zone_mask`, `zone_maxproc`, `zone_st`, `zone_prog`, `zone_mcpu`,
+  `zone_cputot`, `zone_ip`...) vive en la `.bss`: se perdía al reiniciar. La
+  raíz `/zonas/<nombre>` sí quedaba en el disco. `zone_resolve` niega rutas
+  absolutas y `..` con -13; `zone destroy` deja la raíz.
+- **fs.lap**: FS v2 copy-on-write; nombres de hasta 15 bytes, rutas de 63,
+  archivos de hasta 72 KiB; `fs_read`/`fs_write`/`fs_remove`/`fs_ensure_dir`;
+  snapshots y rollback cambian la raíz entera. El kernel no montaba nada al
+  arrancar: cada comando hace `fs_open`.
+- **kernel.lap**: `kmain` → `pmm_init`, `zone_init`, `idt_init`, `nx_init`,
+  dos esperas del PIT y `shell_run`. Ningún acceso al disco antes del prompt.
+- **shell.lap**: `cmd_locks` (candados por comando) y `bg_cmd_ok` (lo que se
+  permite con zonas en segundo plano).
+- **Pruebas**: `tests/qemu_zones_test.sh` arma manifiestos con `fs append` y
+  mira cada `zone fail <n> <nombre>`; ninguna prueba reiniciaba con zonas.
 
-### Línea base (`a718acf`)
+## Diseño
 
-`make all` y `make qemu-test` completo en este clon:
+- **Dónde**: `/etc/zonas/<nombre>`, un archivo normal de FS v2 (como
+  `/etc/zones/` de Solaris). No toca el formato del disco y entra solo en
+  `fs snap`, `fs rollback` y `fs scrub`. Está fuera de toda raíz de zona, así
+  que una zona no lo alcanza con las syscalls 6 y 7 (-13 con ruta absoluta o
+  `..`; una ruta relativa cae dentro de su raíz: -7). El hueco que quedaba era
+  `base=`: un clon de `/etc` o `/etc/zonas` le daba a la zona una copia de los
+  manifiestos; ahora es 77 `base-protegida`. Se descartó `/zonas/.cfg`:
+  queda dentro del árbol que `base=/zonas` clonaría.
+- **Formato v1**: texto, `lzm=1`, después `name`, `program`, `mem`, `procs`,
+  `cpu`, `cputot`, `syscalls`, `ip`, `autoboot`, todos obligatorios y en ese
+  orden (`-` para sin límite o sin IP), y `crc=<8 hex>` con el CRC-32 de
+  blk.lap de todo lo anterior. No se guarda `base=` (solo sirve al crear la
+  raíz). Orden fijo y CRC al final permiten separar truncado (falta la cola),
+  corrupto (CRC o estructura) y versión desconocida (se mira antes del CRC).
+  Los valores pasan por `zm_value`: un archivo armado a mano con CRC bueno y
+  `syscalls=...,23` da 49 igual.
+- **Comandos** (solo el shell, la zona global; se permiten con zonas en
+  segundo plano, con `LK_FS | LK_ZONE`): `zone save`, `zone unsave`, `zone
+  load`, `zone autoboot <n> on|off` (exige el manifiesto guardado y lo
+  reescribe), `zone disk` (valida cada archivo sin cargar) y `zone show` (el
+  manifiesto en una línea, desde la memoria: sirve para comparar antes y
+  después del reinicio, también la máscara, que ningún otro comando muestra).
+  `zone save` relee lo que escribió con la lectura estricta.
+- **`zone destroy`**: libera la ranura y deja el manifiesto y la raíz; la zona
+  vuelve con `zone load` o al arrancar. `zone unsave` borra solo el archivo.
+- **Al arrancar** (`zp_autoload`, en `kmain` antes de `shell_run`): elige el
+  backend con `blk_quiet` (un AHCI que falta no imprime `ahci dbg`) y, para el
+  ATA, primero `ata_present` (una lectura del estado del esclavo: sin esclavo
+  el IDENTIFY esperaba 60 s); sin FS v2 o sin `/etc/zonas`, nada, y el backend
+  vuelve a quedar sin elegir. Si hay, carga como `zone load` (`zone autoload ...`) y
+  arranca en segundo plano (`zm_boot_bg`) las de `autoboot=1`, con los
+  candados del shell tomados, como un comando. Un programa que no carga deja
+  la zona `defined` con su `zone fail`. En segundo plano el shell queda libre
+  y el fin de la zona sale como `zone bg end`.
+- **Refactor mínimo**: `zm_fill` sale de `zm_create`; `zm_ip` puede saltarse
+  la zona misma (`zm_ipskip`) al releer su manifiesto (si no, su propia IP
+  daba 61).
 
-| | `a718acf` |
+## Códigos nuevos
+
+| n | nombre |
 |---|---|
-| `stage2.bin` | 2521 B (tope 4096) |
-| `kernel.bin` | 744613 B |
-| `.bss` | 997753 B |
-| fin de imagen | `0x5a961e` (tope `0x800000`) |
-| `make qemu-test` | **307 `ok`**, ningún `FAIL`, UEFI incluido |
+| 68 | `manifiesto-no-guardado` |
+| 69 | `manifiesto-error-es` |
+| 70 | `manifiesto-sin-cabecera` |
+| 71 | `manifiesto-version-desconocida` |
+| 72 | `manifiesto-truncado` |
+| 73 | `manifiesto-corrupto` |
+| 74 | `manifiesto-nombre-distinto` |
+| 75 | `manifiesto-no-es-archivo` |
+| 76 | `manifiesto-no-escrito` |
+| 77 | `base-protegida` |
+| 78 | `sin-fs-v2` |
+| 79 | `autoboot-invalido` |
 
-### Base nueva (`e585e50`, Copihue v0.45.34)
+Inexistente (68), E/S (69), negación de ruta en una zona (-13), corrupto (73),
+truncado (72) y syscall prohibida (49) son valores distintos; la negación de
+un comando fuera de la global sigue siendo `zone denied`.
 
-`make clean && make all` en `../dtrace-base` (worktree en `e585e50`), con un
-Copihue v0.45.34 (`bd1650a`) compilado de nuevo. Coincide con el RESUMEN de
-PR 83:
+## Archivos
 
-| | `e585e50` |
-|---|---|
-| `stage2.bin` | 2521 B (tope 4096) |
-| `kernel.bin` | 782539 B |
-| `.bss` | 998521 B |
-| fin de imagen | `0x5b2d44` (tope `0x800000`) |
-| `make qemu-test` | **316 `ok`**, 0 FAIL, UEFI incluido (según PR 83; no se volvió a correr aquí) |
+- `src/kernel/copihue/zpersist.lap` (nuevo), `zone.lap` (códigos,
+  `zone_auto`, despacho), `zman.lap` (`zm_fill`, `zm_base_cfg`, `zm_ipskip`,
+  nombres), `blk.lap` (`blk_quiet`), `ata.lap` (`ata_present`), `kernel.lap` (import y `zp_autoload`),
+  `shell.lap` (candados, `bg_cmd_ok`, `help`).
+- `src/user/zpget.lap` (nuevo, AXE2): desde la zona pz intenta leer y escribir
+  `/etc/zonas/pz` y lee el archivo del arranque anterior.
+- `tests/qemu_zpersist_test.sh` (nuevo), `Makefile` (fuente, regla de
+  `zpget_img.lap`, `qemu-zpersist-test`, `qemu-test`, `clean`, `help`),
+  `.gitignore`.
+- `docs/zonas.md` («Persistencia de manifiestos»), `docs/fs.md`, `README.md`,
+  `CHANGELOG.md` y este `RESUMEN.md`.
 
-## Rebase sobre `e585e50`
+## Prueba
 
-`git rebase origin/main`. Conflictos y cómo se resolvieron:
+`tests/qemu_zpersist_test.sh`: tres arranques de QEMU sobre el mismo
+`data.img` (el disco se crea en cero y no se toca entre arranques).
 
-- `RESUMEN.md` (paso 0): se queda el de DTRACE-01 (cada rama reescribe el
-  suyo; el de SHELL-PREEMPT sigue en el historial de `e585e50`).
-- `fork.lap` (`wait_park`) y `sched.lap` (`bg_leave`), commit 2: se juntan los
-  dos lados. `bg_leave(fp, fz)` suelta primero los candados de la ranura
-  (`lk_drop_owner(cur_i)`, PR 83) y después graba `switch`;
-  `wait_park` llama a `bg_shell(pid, zona)` y luego `lk_drop_owner(me)`.
-- Dos llamadores nuevos de `bg_shell()` que trajo PR 83 y que el commit 2 no
-  conocía, adaptados en el mismo commit 2 a `bg_shell(proc_pid[me],
-  proc_zone[me])`: `lk_park` (`lock.lap`, una syscall que espera un candado
-  del shell) y `user_doom` (`sched.lap`, un proceso que muere con el shell
-  tomando candados; su ranura aún no se libera, así que la zona es la suya).
-- `CHANGELOG.md`, commit 6: la entrada de DTRACE-01 va arriba de la de
-  SHELL-PREEMPT en «0.8».
-- `Makefile`, `.gitignore`, `shell.lap`, `usermode.lap`, `udp.lap`, `tcp.lap`,
-  `README.md` y `docs/zonas.md` se fusionaron solos; se revisaron a mano.
+1. Disco en cero: nada de `zone autoload`. Bordes (30, 50, 68, 40, 63). pz
+   con `mem=12 procs=2 cpu=10 cputot=5000 syscalls=1,5,6,7,8 ip=10.0.2.31
+   program=zpget`; `/zonas/pz/f`; `zone save` escribe exactamente el archivo
+   esperado, con el mismo CRC que calcula `gzip`; `zone autoboot pz on`. zpget
+   en pz: -13, -13, -7, -13, -13, lee `f`, escribe `g`. `base=` 77. Un archivo
+   malo por código: E/S (`fs corrupt`) 69, 70, 71, 72, 73, 74 con CRC bueno,
+   75, 49 con syscall 23 y con 24 (CRC bueno), 79. `fs scrub ok` y apagado.
+2. El kernel carga pz y qz, rechaza los 10 malos con su código sin crear zona,
+   y arranca pz en segundo plano: zpget lee `f` del arranque 1. `zone show`
+   igual al del arranque 1 (cuota, procs, cpu, cputot, máscara, IP, programa,
+   autoboot), `zone list`, `zone ls`, la raíz. `zone load` (ya=2), `zone
+   destroy qz` + `zone load`, `fs snap` + `zone unsave qz` + `fs rollback`,
+   `zone autoboot pz off`, limpieza y `fs scrub ok`.
+3. pz y qz cargadas con autoboot=0: ninguna arranca.
 
-Interacción de `trace.lap` con los candados de `lock.lap` (revisada; sin
-cambios de código):
+## Verificación
 
-- El anillo no es un candado que duerme: `trace_lock` es `irq_save`/`cli`
-  sin espera y nadie lo tiene con IF = 1, así que el PIT nunca saca a quien lo
-  tiene. Quien lo encuentra tomado suma `nested` y sigue: no hay deadlock.
-- `trace_dump` imprime con el anillo libre: `putc` (que toma `LK_CON` por
-  línea) nunca corre con el anillo tomado, y el orden anillo → `LK_CON` no
-  puede cruzarse.
-- `trace` y `traza` no están en `bg_cmd_ok`: con zonas en segundo plano dan
-  `shell busy`; sin ellas el shell no es apropiable. Las syscalls 23/24 (solo
-  la global) corren con IF = 0 y toman `LK_CON` en `lk_sys_enter`, antes de
-  `zone_gate`. El estado del trazador (maestro, filtro, `tr_en`) solo lo
-  cambian el shell sin procesos vivos o una syscall de la global con IF = 0:
-  no hay carrera con el shell apropiable.
-- docs/trace.md «Anillo y contadores» lo dice.
-
-Copihue v0.45.34 compila el código de DTRACE-01 sin cambios (`make clean &&
-make all` limpio, ningún error de R3 ni de escape del marco: ningún `.lap`
-usa `enum`, y las dos funciones `naked` de `dtz.lap` (`emit`, `_start`) solo
-se llaman, nadie carga su dirección con `asm` ni `label_addr`).
-
-## Commits
-
-| Commit | Qué |
-|---|---|
-| `1455e70` | paso 0: inventario y línea base (la de `a718acf`, donde se hizo) |
-| `d5adbde` | 1: anillo de 1024 con contadores separados |
-| `de81744` | 2: sondas (maestro, zone-state, switch); en el rebase, también `lk_park` y `user_doom` |
-| `64d7da5` | 3: filtros en el kernel antes de grabar |
-| `7dadc07` | 4: interfaz (`trace stat`/`filter`, 23/24 solo la global, dtz) y pruebas viejas adaptadas |
-| `061b0d0` | 5: `tests/qemu_dtrace_test.sh` |
-| `aff66cf` | 5b: la prueba se sincroniza con un `echo` tras el fin de las zonas en segundo plano |
-| (este) | 6: docs, CHANGELOG, README y este resumen |
-
-## Qué se hizo, por punto
-
-### 1) Anillo más grande con `dropped` (`trace.lap`)
-
-- `TR_RING` = 1024 registros de 56 bytes en la `.bss` (57344 B; antes 64,
-  3584 B). Potencia de 2: el registro número `s` (desde el último clear) va en
-  la ranura `s & 1023` (`trace_hit_z`). Sin asignación en el camino de la
-  sonda. Por qué 1024: alcanza para una corrida entera de un programa chico
-  con entrada y salida de cada syscall (dtz en una zona deja ~80 registros,
-  `traza ls` ~800) y para 10,24 s de `pit`; cuesta 56 KiB de la región de
-  4 MiB, que queda con más de 2 MiB libres. 4096 serían 224 KiB sin que nada
-  lo use, y un dump de 4096 líneas por la serie ya es lento.
-- Contadores separados, cada uno con un significado: `tr_total` (grabados,
-  `rec`), `tr_dropped` (pisados por desborde: siempre `rec - used`),
-  `tr_nested` (perdidos por anidamiento: anillo tomado o pila de flags llena,
-  nunca escritos). Van separados porque son hechos distintos; `tr_lost`
-  sumaba los dos. El `lost` que siguen imprimiendo `trace count`, `trace ls`,
-  `trace dump` y `traza` es ahora `dropped`.
-- Escritura y lectura siempre con el anillo tomado (`trace_lock`, cli sin
-  espera). `trace_dump` copia de a 32 (`tr_copy`) con el anillo tomado e
-  imprime con el anillo libre; si el desborde pisó lo que faltaba imprimir lo
-  salta y lo cuenta (`trace dump skipped k`), y si alguien vació el anillo lo
-  dice (`tr_gen`). Nunca se ve un registro a medio escribir.
-- La 23 op 3 da `usados | (dropped << 16)` (antes `<< 8`: 1024 no cabe en 8
-  bits); `traza` lee `>> 16`.
-
-### 2) Sondas (`trace.lap`, `sched.lap`, `zman.lap`, `zone.lap`)
-
-- Costo apagado: el llamador sigue con un solo chequeo, `tr_en[id] != 0`.
-  `tr_en` es ahora el indicador efectivo = maestro (`tr_on`) y sonda elegida
-  (`tr_want`), recalculado por `tr_recompute` en cada cambio; no se agregó
-  ningún chequeo al camino caliente.
-- `sys-enter`/`sys-exit` (`sys_user`): ya tenían tick, zona, pid, número y
-  rax; se comprobó en QEMU que con un programa en una zona el pid y la zona son
-  los del proceso (dtz en la zona 1: todo con `pid 1 ... z 1`, getpid devuelve
-  1, las 23/24 devuelven -70, exit lleva 42).
-- `switch`: `a` y `b` son ahora el pid y la zona del que entra (antes los dos
-  pid); el pid y la zona del registro son los del que sale. Además de
-  `switch_to` (cesión, PIT, cuota), quedan los pasos shell ↔ proceso con
-  zonas en segundo plano (`bg_enter`; `bg_leave(fp, fz)`, que recibe el pid y
-  la zona del que sale porque, si sale por exit, `release_proc` ya puso su
-  zona en 0; `bg_shell` igual, y sus llamadores en `fork.lap`, `udp.lap`,
-  `tcp.lap`). El shell es pid 0, zona 0.
-- Sonda nueva 20 `zone-state` (`zm_set_st`, `trace_zone_st`): todo cambio de
-  `zone_st` pasa por ahí. create (0→1), boot (→2), halt (2→4), cpu-stopped
-  (2→5, pid 0: lo decide el PIT), exited (2→3, pid del último proceso:
-  `zone_release(z, pid)` y `zm_last_gone(z, pid)`), destroy (→0).
-- No se agregaron sondas de red con zona (opcional): no quedaba limpio sin
-  tocar más código de red.
-- No se escribe en xmm con asm propio: no se agregó asm.
-
-### 3) Filtros en el kernel antes de grabar (`trace.lap`)
-
-- `tr_pass` en `trace_hit_z`, con el anillo tomado y antes de escribir: zona,
-  pid y máscara de sondas. Lo que no pasa suma `tr_filtered` (su propio
-  contador, `filtered`) y no ocupa lugar.
-- Cada filtro tiene su bandera (`tr_fz_on`, `tr_fp_on`, `tr_fe_on`): "sin
-  filtro" es la bandera en 0, nunca un valor. `zone 0` y `pid 0` son filtros
-  válidos (la global y el shell) y se ven distintos de `zone=-`/`pid=-`.
-- `tr_filter_set` valida (zona 0..7 creada, pid ≥ 0, máscara no vacía de
-  sondas existentes) y cambia con el anillo tomado.
-
-### 4) Interfaz (`trace.lap`, `zone.lap`, `zman.lap`)
-
-- Shell: `trace on`/`trace off` sin sonda (maestro), `trace on|off <sonda>`,
-  `trace clear`, `trace filter [off|zone <n>|pid <n>|ev <s,s,...>]`, `trace
-  stat` (una línea: `trace stat on rec=.. dropped=.. nested=.. filtered=..
-  used=../1024 zone=.. pid=.. ev=..`), `trace dump [n]` (el formato de línea
-  de OB-01, con tick, sonda, pid, a = número de syscall, b = argumento o rax,
-  zona y tsc), `ls`, `count`, `plant`. Errores `trace fail <código>
-  <nombre>`.
-- Syscalls 23/24 solo la global: `zone_gate` niega las dos a toda otra zona
-  con `TRACE_E_DENIED` (-70) antes de mirar la máscara, deja `zone-deny` con
-  `b` = 5 y suma `niega`. -70 no coincide con -22, -14, -16, -1 (máscara), los
-  inexistentes del trazador (-71 `TRACE_E_NOZONE`, -72 `TRACE_E_NOPROBE`) ni
-  ningún código de zonas, fork, exec, wait o red. En ese camino el `-1` de
-  OB-01 significaba lo mismo que una syscall fuera de la máscara: ya no se usa
-  para el trazador.
-- **Cambio de semántica de OB-01**: una zona ya no lee ni sus propios eventos
-  (antes, con `zone trace`, leía los suyos y la 23 op 4 y 5). `zone trace` se
-  quitó y un manifiesto no puede pedir 23 ni 24 (`zm_sys_allowed`: `zone fail
-  49`). Dicho en docs/trace.md, docs/zonas.md y CHANGELOG.
-- 23: ops nuevas 6 (maestro), 7 (filtro), 8 (campo del estado); sonda
-  inexistente -72. 24: `max` 1..32, `sel` sin bits sobre el 39, sonda y zona
-  del selector existentes; el puntero se valida con `uptr_range_ok` antes de
-  copiar, y solo se copian registros del anillo.
-- Programas: `traza` sigue en 3927 B de código (tope 4080): no maneja maestro,
-  filtro ni estado, eso es del shell (y de la 23). `dtz` es un AXE2 nuevo
-  (`src/user/dtz.lap`, `trace plant`).
-
-### 5) Prueba (`tests/qemu_dtrace_test.sh`, `make qemu-dtrace-test`, en `make qemu-test`)
-
-| Qué | Sección |
-|---|---|
-| estado inicial, sin filtro distinto de zona 0/pid 0, 21 sondas | (a) |
-| trace on, programa (dtz) en una zona en segundo plano, trace off, dump: syscalls con pid, zona y retornos reales (getpid = pid, 23/24 = -70, exit 42; los caracteres de la syscall 1 forman la salida de dtz), switch shell ↔ dtz, zone-state create/boot/exited | (b) |
-| la zona llamó a 23 y 24 (apagar maestro, prender todo, quitar filtro, vaciar, leer): -70, búfer intacto, estado igual (`trace stat` y sondas elegidas) | (b) |
-| switch entre procesos con pares (pid, zona) correctos; zone-state cpu-stopped, halt, destroy | (c) |
-| filtro por zona, por tipo, por pid (1 y 0): nada de otro, más de cero de lo pedido, `filtered` > 0 | (d1), (d2), (d3) |
-| desborde: `dropped = rec - 1024`, `used=1024/1024`, `nested=0`, 1024 líneas bien formadas, sondas válidas, tick y tsc que no bajan; `dump 5` | (e) |
-| bordes: sonda, zona, comando inexistentes; pid negativo; listas mal formadas; dump 0/-4/x/enorme; syscalls (dtz g): punteros malos, max fuera de rango, selector malo, op y campos malos, estado intacto; `traza ptr`; `traza zone` -70 | (f) |
-| `regs` | sigue en `tests/qemu_fork_test.sh` dentro de `make qemu-test` |
-
-Pruebas viejas adaptadas (en el commit 4, con la razón en cada una):
-`qemu_iso_test.sh` y `par.lap` (todo -70; 24 zone-deny en vez de 14, 1 en la
-misma zona en vez de 0), `zona.lap` (el barrido de syscalls espera -70 en 23 y
-24), `qemu_axe2_test.sh` (el ataque de punteros con la 23 op 5 corre en la
-global: en una zona ahora da -70 antes de mirar el puntero),
-`qemu_trace_test.sh` (21 sondas, `traza zone` da -70 y b 5) y
-`qemu_shell_test.sh` (el lazo de desborde con `pit` espera hasta 60 vueltas:
-1024 registros tardan 10,24 s).
-
-**Contra la base.** `tests/qemu_dtrace_test.sh ../dtrace-base/build/lapageriaos.img`
-(worktree `../dtrace-base` en `e585e50`, compilado con Copihue v0.45.34)
-da **84 fallas** (93 líneas `FAIL`, contando las de resumen de cada sección)
-y termina en 1; fallan todas las secciones (a)–(f) y solo pasa «shell vivo».
-Por sección: (a) 4, (b) 15, (c) 3, (d1) 8, (d2) 6, (d3) 15, (e) 8, (f) 25.
-Líneas reales (las largas, recortadas con `...`):
-
-```
-FAIL: 'trace stat' debía dar 'trace stat on rec=0 dropped=0 nested=0 filtered=0 used=0/1024 zone=- pid=- ev=-': trace bad cmd|
-FAIL: 'trace filter' debía dar 'trace filter zone=- pid=- ev=-': trace bad cmd|
-FAIL: trace ls sin '20 zone-state off 0': 18 zone-switch off 0|19 zone-deny off 0|trace lost 0|
-FAIL: 'trace off' debía dar 'trace off': trace bad probe|
-FAIL: dz no terminó: lapageria> zone create /m/dz|zone created 1 dz defined|lapageria> zone boot dz bg|zone fail 51 programa-inexistente|lapageria> 
-FAIL: (c) anillo: switch: el que entra (pid 2, zona 1) no es un par válido: t 5397 switch pid 2 a 2 b 1 z 3 c 54170321000|...
-FAIL: filtro pid 0: 0 eventos (esperaba el switch shell -> dtz y el boot)
-FAIL: desborde: el dump trajo 64 líneas, esperaba 1024
-FAIL: 'trace dump 0' debía dar 'trace fail -22 argumento': trace begin|t 14306 sys-exit pid 1 a 1 b 0 z 0 c 143332897000|...
-FAIL: traza zone 1: run begin|traza zone 0 deny -1||exit pid=1 freed=7||run end|exec ok|
-FAIL: traza zone 1: falta zone-deny a 23 b 5 en la zona 1
-ok   shell vivo, nadie muerto por un fallo, sin fugas
-FAIL: qemu_dtrace_test: 84 fallas
-```
-
-Después (este árbol, sobre `e585e50`): las 9 líneas `ok` de la prueba,
-ninguna FAIL.
-
-Una intermitencia de la prueba, no del kernel: en la primera `make
-qemu-test` completa la sección (c) leyó un `trace dump` vacío. Al terminar
-las zonas en segundo plano, la primera tecla hace que el shell imprima `zone
-bg fin ...` y vuelva a mostrar el prompt, y ese prompt de más adelantaba a
-`typewait`. El commit 5b agrega `sync_shell` (`echo syncN` y esperar esa
-línea) tras cada fin de zona en segundo plano; después, tres corridas
-seguidas de la prueba y la batería completa en verde.
-
-## Qué NO se hizo
-
-- Predicados y acciones tipo D, agregaciones, sondas dinámicas, varios
-  consumidores, lectura delegada a una zona (una vista propia acotada sería un
-  permiso aparte; hoy la zona no ve nada).
-- Sondas de red con zona (opcional): no.
-- `switch` en la salida de un proceso que le pasa la CPU a otro
-  (`exit_current`) y en el comienzo/fin de una corrida en primer plano
-  (`sched_go`): no dejan `switch` (como en OB-01); la salida se ve con
-  `sys-enter` 5, `zone-switch` y `zone-state`. Agregarlo cambiaba las
-  cuentas de `qemu_zswitch_test.sh` y `qemu_shell_test.sh`.
-- `traza` no maneja maestro, filtro ni estado (no hay lugar en el AXE1).
-- No se volvió a medir el costo de una sonda apagada (el chequeo no cambió).
-- Ninguna syscall nueva: se extendieron la 23 y la 24.
-
-## Tamaños
-
-Antes = `e585e50` (`../dtrace-base`), después = este árbol; los dos con
-Copihue v0.45.34 y `make clean && make all`.
-
-| | `e585e50` | DTRACE-01 sobre `e585e50` |
-|---|---|---|
-| `stage2.bin` | 2521 B | 2521 B (tope 4096) |
-| `kernel.bin` | 782539 B | 811573 B (+29034), 1586 sectores (tope 8192) |
-| `.bss` | 998521 B | 1050673 B (+52152) |
-| fin de imagen | `0x5b2d44` | `0x5c6a66` (tope `0x800000`) |
-| `traza` (AXE1, código) | 3927 B | 3927 B (tope 4080) |
-| `par` (AXE1, código) | 3911 B | 3629 B |
-| `zona`/ztest (AXE1, código) | 3680 B | 3759 B |
-| `dtz` (AXE2) | — | 4144 B (texto 4096, imagen 4112, memoria 5904, 2 páginas, 983 escrituras) |
-
-(Antes del rebase, sobre `a718acf` con v0.45.29: `kernel.bin` 744613 →
-777743 B, `.bss` 997753 → 1049905 B, fin `0x5a961e` → `0x5be340`.)
-
-## Batería
-
-`make qemu-test` completo sobre `e585e50` + DTRACE-01 (Copihue v0.45.34),
-UEFI incluido: **325 `ok`**, 0 FAIL, salida 0. Son los 316 de `e585e50` más
-las 9 de `qemu_dtrace_test.sh`. Pasan también `qemu_shellpreempt_test.sh`
-(`PASS`), `qemu_bigkernel_test.sh`, `qemu_uefi_test.sh` y
-`qemu_uefi_blk_test.sh`. Las únicas apariciones de «FAIL» en la salida están
+`make qemu-test` completo (Copihue v0.45.34, OVMF de Homebrew, UEFI
+incluido): **338 `ok`**, 0 FAIL, 0 SKIP, salida 0. Son los 325 de `41128de`
+más los 13 de `qemu_zpersist_test.sh`. Las únicas apariciones de «FAIL» están
 dentro de líneas `ok` (la de `-icount` «sin FAIL» y las tres `uefi: FAIL
 step=...` que la prueba de UEFI espera a propósito).
 
+Dos corridas anteriores fallaron y se corrigió el kernel, no las pruebas:
+
+1. `qemu_ahci_fs_test` esperaba `blk dev=none` tras un `blk ahci` fallido: el
+   sondeo del arranque había dejado elegido el ATA. Ahora, sin nada que
+   cargar, el backend vuelve a quedar sin elegir.
+2. `stage2_big_test` (BIOS sin disco de datos) no llegó al prompt en 20 s: el
+   IDENTIFY a un esclavo IDE que no existe espera el tope de 60 s. Ahora el
+   sondeo del arranque lee una vez el estado del esclavo (`ata_present`) y,
+   sin esclavo, pasa directo a AHCI.
+
+| | `41128de` | ZONA-PERSIST-01 |
+|---|---|---|
+| `stage2.bin` | 2521 B | 2521 B (tope 4096) |
+| `kernel.bin` | 811573 B | 837169 B (+25596), 1636 sectores (tope 8192) |
+| `.bss` | 1050673 B | 1052825 B (+2152) |
+| fin de imagen | `0x5c6a66` | `0x5cd6ca` (tope `0x800000`) |
+| `zpget` (AXE2) | — | nuevo |
+
+
+## Qué NO se hizo
+
+- No se guarda el estado (`running`, `exited`...), los contadores ni la cuota
+  de `zone cpu` de la corrida: una zona cargada empieza `defined`.
+- Las zonas sin manifiesto (`zone create <nombre> <páginas>`) no se guardan.
+- El CRC no autentica (no hay firma); protege el aislamiento.
+- Ninguna syscall nueva: los manifiestos se manejan solo desde el shell.
+
 ## Pedidos a Copihue
 
-Ninguno: no hizo falta nada que el compilador fijado (v0.45.29 al empezar,
-v0.45.34 tras el rebase) no tuviera; `docs/PEDIDOS_COPIHUE.md` sin cambios.
-Se encontró, sin que sea del compilador, que `sin` es una función de `awk`
-(la prueba usaba esa variable).
+Ninguno: Copihue v0.45.34 compiló todo sin cambios ni rodeos;
+`docs/PEDIDOS_COPIHUE.md` sin cambios.

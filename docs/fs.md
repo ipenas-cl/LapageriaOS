@@ -262,6 +262,9 @@ libres.
   zona vacía sí la borra y deja a la zona sin raíz.
 - El barrido de `fs_gc` lee todos los directorios e inodos alcanzables en
   cada escritura: cuesta tiempo con muchos archivos.
+- No tiene nada especial para las zonas: los manifiestos guardados
+  (ZONA-PERSIST-01, `/etc/zonas/<nombre>`, ver docs/zonas.md) son archivos
+  normales, con snapshots y rollback como cualquier otro.
 
 ## Prueba
 

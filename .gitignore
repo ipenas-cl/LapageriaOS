@@ -30,6 +30,7 @@ src/kernel/copihue/fexec_img.lap
 src/kernel/copihue/fhijo_img.lap
 src/kernel/copihue/zctl_img.lap
 src/kernel/copihue/zred_img.lap
+src/kernel/copihue/zpget_img.lap
 src/kernel/copihue/regs_img.lap
 src/kernel/copihue/gasta_img.lap
 src/kernel/copihue/ptab_img.lap
