@@ -473,6 +473,8 @@ okif "(e3) zone halt con el proceso esperando el candado del fs: [$lh], halted p
 # Errores del comando (con una zona en segundo plano, para `shell busy`).
 mf /m/gb "name=gb" "program=gasta" "mem=16"
 want "zone create /m/gb" "zone created 1 gb defined"
+# FS-03: snapshot para el fs diff de abajo (fs snap no corre con bg).
+want "fs snap pre" "fs snap ok"
 wantbg gb 1
 want "lock hold xx 5" "lock fail 1 candado-desconocido"
 want "lock hold con 5" "lock fail 1 candado-desconocido"
@@ -488,10 +490,15 @@ win "rep 2 ps;fs format" | grep -q "^ps " && bad "rep con un comando no permitid
 want "fs format" "shell busy: zonas en segundo plano"
 want "disk rd 0 0" "usage: disk rd <lba> <1..256>"
 want "disk rd 5 1" "disk rd lba=5 n=1 crc=0x[0-9a-f]*"
+# FS-03: fs diff y fs stat solo leen (LK_FS) y corren con bg; fs snap del no.
+want "fs diff pre" "fs diff ok cambios=[0-9]*"
+want "fs stat" "fs stat total=[0-9]* usados=[0-9]* libres=[0-9]* snaps=1"
+want "fs snap del pre" "shell busy: zonas en segundo plano"
 want "zone halt gb" "zone halted gb pag=0"
 settle
 typewait "zone destroy gb" 30
-okif "(e4) errores: candado inexistente (1), ticks (2), run sin comando (3), usage, rep anidado o vacío, comando no permitido: líneas distintas"
+want "fs snap del pre" "fs snap del ok"
+okif "(e4) errores: candado inexistente (1), ticks (2), run sin comando (3), usage, rep anidado o vacío, comando no permitido: líneas distintas; fs diff y fs stat con bg, fs snap del no"
 
 # ---- (f) cierre ----
 want "lock" "lock fs=libre zone=libre con=libre .* viejos=0 bug=0 .* espera=0"
