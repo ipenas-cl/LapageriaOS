@@ -65,7 +65,7 @@ anillo (no si lo descarta el filtro).
 | 16 | `tcp-retx` | retransmisión (timer o rápida) | | índice del TCB | reintentos del TCB |
 | 17 | `tcp-rst` | RST enviado (a = 0) o recibido (a = 1) | | 0 / 1 | puerto del par |
 | 18 | `zone-switch` | `syscall 9` que cambia la zona del proceso; `switch_to` entre procesos de zonas distintas; y la salida de un proceso con el otro vivo en otra zona (pid = el que sale) | | zona vieja | zona nueva |
-| 19 | `zone-deny` | acceso denegado por la zona | | número de syscall (o 3 = ruta) | 1 máscara, 2 escape, 4 proceso de otra zona, 5 trazador (23/24 fuera de la global), errno si es ruta |
+| 19 | `zone-deny` | acceso denegado por la zona | | número de syscall (o 3 = ruta) | 1 máscara, 2 escape, 4 proceso de otra zona, 5 trazador (23/24 fuera de la global), 6 cuota de disco (syscall 6 que devuelve -122, ZONA-QUOTA-01), errno si es ruta |
 | 20 | `zone-state` | cambio de estado de una zona con manifiesto (`zone_st`, `zman.lap`) | quien lo causó (ver abajo); z = la zona que cambia | estado viejo | estado nuevo |
 
 Estados de `zone-state` (los `ZS_*` de `zone.lap`): 0 sin manifiesto, 1

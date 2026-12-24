@@ -60,7 +60,7 @@ La máscara de una zona nueva deja pasar solo estas:
 |---|---|
 | 1 | escribe un carácter |
 | 5 | `exit` |
-| 6 | escribe un archivo en la raíz de la zona. El nombre está en `0x401800` y los datos en `0x401C00`. `rdi` es el largo |
+| 6 | escribe un archivo en la raíz de la zona. El nombre está en `0x401800` y los datos en `0x401C00`. `rdi` es el largo. Si la zona tiene cuota de disco y la escritura la haría pasar, -122 (`ZONE_E_DQUOTA`, ver «Cuota de disco») |
 | 7 | lee con el mismo convenio. El nombre `@estado` no es un archivo: en una zona da -13 (ver `docs/red.md`, «Servidor HTTP») |
 | 8 | pide una página. Si pasa el tope, devuelve -42 (`ZONE_E_QUOTA`, el mismo valor que `FORK_E_QUOTA`; antes de ZONAS-01, -1) y no toma el marco |
 
@@ -480,6 +480,7 @@ clave de hasta 15 bytes.
 | `base` | directorio del que la raíz nace como clon | raíz vacía |
 | `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona») | sin IP: la zona no tiene red |
 | `procs` | tope de procesos vivos o zombis de la zona, 1..8 (`NPROC`; SCHED) | 2 |
+| `dquota` | cuota de bloques en disco de `/zonas/<nombre>`, 1..1024 (ZONA-QUOTA-01, ver «Cuota de disco»); otro valor: 80 | sin tope |
 
 `syscalls` admite 1, 3..8, 12..22, 25, 26 y 28..31. No admite las que son de
 la global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 23
@@ -635,10 +636,10 @@ global, como en `zone exec`.
 
 `zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
 signo menos. Son 30..63, más 66 y 67 (SCHED) y 68..79 (ZONA-PERSIST-01, ver
-«Persistencia de manifiestos»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
+«Persistencia de manifiestos»), y 80 (ZONA-QUOTA-01, ver «Cuota de disco»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
 16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
 compañía. Son el canal del shell y de la 32: no se confunden con los
-códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42), que son otro
+códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42, -122), que son otro
 camino (la 32 nunca devuelve -42 ni -13).
 
 | n | nombre | cuándo |
@@ -680,6 +681,7 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 64, 65 | — | sin usar (SCHED): la syscall 32 da los códigos con signo menos, y -64 (retirado) y -65 (`WAIT_E_ARG`) son de wait |
 | 66 | `tabla-llena` | la tabla de procesos del kernel está llena (las 8 ranuras, vivos o zombis): `zone boot <z> bg`, y -66 en la syscall 32 (SCHED) |
 | 67 | `zonas-en-segundo-plano` | `zone boot <z>` sin `bg` con zonas en segundo plano vivas (SCHED) |
+| 80 | `dquota-invalida` | cuota de disco mal formada: `zone dquota <z> <algo>` fuera de 0..1024, sin cifras o con algo más; `dquota=` de un manifiesto fuera de 1..1024 (ZONA-QUOTA-01) |
 
 Hasta ZONAS-IP no tenían prueba propia 52, 53, 54 (desde el shell), 57 y
 58; ahora las tiene `tests/qemu_zoneip_test.sh` (ver «Prueba de ZONAS-IP»).
@@ -1148,7 +1150,7 @@ Una zona tampoco ve su propio manifiesto: ni leerlo ni cambiarlo.
 
 ### Formato (versión 1)
 
-Texto, una clave por línea, **todas obligatorias y en este orden**, sin
+Texto, una clave por línea, **todas obligatorias (salvo `dquota`) y en este orden**, sin
 comentarios ni líneas vacías, y `\n` al final:
 
 ```
@@ -1177,6 +1179,7 @@ crc=390a49de
 | `syscalls` | la máscara, con las reglas de `zone create`: ni 0, 2, 9, 10, 11, 23, 24, 27, 32 ni desde 33 (49) |
 | `ip` | IP local, o `-` (sin red) |
 | `autoboot` | `0` o `1` |
+| `dquota` | opcional (ZONA-QUOTA-01): cuota de bloques en disco, 1..1024. Se escribe solo si la zona tiene cuota; un manifiesto sin ella (también los de antes) carga sin cuota. Un valor malo (`abc`, `0`, `-`, `2000`) es 80 |
 | `crc` | CRC-32 de blk.lap (el de gzip y Ethernet), 8 hex en minúsculas, de todos los bytes anteriores a esta línea |
 
 No se guarda `base=`: solo sirve al crear la raíz, y la raíz ya está en
@@ -1252,6 +1255,7 @@ compartidos:
 | 77 | `base-protegida` | `base=` en `/etc`, `/etc/zonas` o debajo |
 | 78 | `sin-fs-v2` | sin disco de datos, sin superbloque v2 válido, o disco v1 |
 | 79 | `autoboot-invalido` | `autoboot=` que no es `0` ni `1` |
+| 80 | `dquota-invalida` | `dquota=` que no es un número de 1 a 1024 (ZONA-QUOTA-01). Una clave de más después de `autoboot` (o `dquota` dos veces) sigue siendo 73 |
 
 Los valores malos de un campo dan los códigos de siempre: 33 (más de 512
 bytes o línea de más de 80), 37, 40, 42, 43, 47, 49, 60, 61, 62. 30 y 50
@@ -1279,3 +1283,77 @@ qemu-test`): tres arranques de QEMU sobre el mismo disco de datos.
   global escribe `/etc/zonas`.
 - Un cambio al archivo no cambia una zona ya definida: hay que `zone destroy`
   y `zone load`.
+
+## Cuota de disco (ZONA-QUOTA-01)
+
+Cada zona puede tener un tope de **bloques en disco** para su árbol
+`/zonas/<nombre>`, como `zfs set quota`. `0` es sin tope (lo que traen todas
+las zonas al nacer). La cuota vive en la tabla de zonas (`zone_dquota`,
+`zone.lap`) y viaja en el manifiesto (`dquota=`).
+
+### Comando
+
+Solo desde el shell (la zona global); fuera de ella, `zone denied` como todo
+`zone`. Se permite con zonas en segundo plano.
+
+| Comando | Salida |
+|---|---|
+| `zone dquota <nombre> <bloques>` (0..1024; 0 = sin tope) | `zone dquota <n> <bloques> ok` |
+| `zone dquota <nombre>` (lee el disco) | `zone dquota <n> usados=<u> cuota=<bloques o ->` |
+
+Errores: 30 `zona-inexistente`, 50 `zona-sin-manifiesto` para la global (no
+tiene cuota, como en `zone save global`), 80 `dquota-invalida` (sin cifras,
+`-1`, más de 1024, o algo más después del número) y 58 `raiz-error-fs` si no
+se pudo contar la raíz. Sirve también para las zonas sin manifiesto (`zone
+create <nombre> <páginas>`), pero esas no se guardan.
+
+La cuota es de la zona en memoria: `zone save` la escribe en
+`/etc/zonas/<nombre>` y al arrancar vuelve con el manifiesto. Un manifiesto
+sin `dquota=` (los de antes de ZONA-QUOTA-01) carga sin cuota, y una zona sin
+cuota se guarda byte a byte como antes (sin la línea).
+
+Se ve en:
+
+- `zone ls`: ` dquota=<bloques>` al final de la línea, solo si hay cuota;
+- `fs stat`: `fs stat zona <nombre> bloques=<usados> cuota=<bloques>` (el
+  `cuota=` solo si la zona viva de ese nombre tiene cuota);
+- `zone show` y el manifiesto guardado: `dquota=<bloques>`.
+
+### Qué cuenta y cuándo se niega
+
+El uso es lo mismo que `fs stat zona`: los bloques alcanzables desde
+`/zonas/<nombre>` en el árbol vivo, con el inodo del directorio (una raíz
+vacía usa 1). Los snapshots no cuentan. Una zona clonada con `base=` cuenta
+también los bloques que comparte con su base.
+
+Se aplica en la **syscall 6** de una zona no global, antes de asignar un solo
+bloque: el kernel calcula cuánto crecería el árbol (inodo y datos del archivo
+nuevo, menos los del archivo que reemplaza, más un bloque si el directorio
+necesita otro para la entrada nueva) y, si `usados + crecimiento > cuota`:
+
+- devuelve **-122 `ZONE_E_DQUOTA`**, que ningún otro hecho usa (-42 es la
+  cuota de páginas, -13 una ruta negada, -7 un archivo o directorio que no
+  existe, y los errores del disco o de E/S son los códigos de fs con signo
+  menos, como -5 o -8);
+- suma `niega` de la zona y deja `zone-deny` (sonda 19) con `a` = 6 (la
+  syscall) y **`b` = 6** (cuota de disco);
+- no toca el disco: el archivo de antes queda igual, no se asigna ningún
+  bloque y `fs scrub` sigue limpio.
+
+Una escritura que no hace crecer el árbol (reescribir un archivo con el mismo
+tamaño o menos) pasa siempre, aunque la zona ya esté sobre la cuota (por
+ejemplo, si se bajó después): así la zona puede achicarse. La zona global
+(el shell, `fs write`, `zone rm`) no está sujeta a la cuota: es la que
+administra.
+
+### Prueba
+
+`tests/qemu_zquota_test.sh` (`make qemu-zquota-test`, también en `make
+qemu-test`), dos arranques sobre el mismo disco. El programa de la zona es
+`fsw` en modo `q` (`src/user/fsw.lap`): `modo` = `q<s><nombre>` escribe
+`<nombre>` con 48 bytes y lo relee.
+
+| Arranque | Qué mira |
+|---|---|
+| 1 | bordes 30, 50 y 80; cuota 6 con 4 usados: `a` entra justo (6/6), `b` da -122 con `niega=1` y un `zone-deny` `a 6 b 6`, `b` no existe, `a` intacto, `fs scrub ok` y `fs stat` sin cambios; reescribir `a` pasa; `zone save` escribe `dquota=6`; manifiestos guardados sin `dquota` (cargan), con `abc`, `0`, `-`, `2000` (80), clave extra o repetida (73); `zone create` con `dquota=4` y `dquota=x` (80) |
+| 2 | zq vuelve con `dquota=6` (`zone ls`, `zone dquota`, `fs stat`, `zone show`) y `b` sigue negada; cuota 8: `b` pasa y se lee; cuota 0: `c` pasa; `zone save` sin cuota es el formato de antes |
