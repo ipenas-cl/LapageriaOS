@@ -505,3 +505,157 @@ fn cmd_vm() -> i64 {
     puts("usage: vm map|null|nullhalt|kguard|kovf\n");
     return 0;
 }
+
+// ---- COW-01: copia en escritura ----
+//
+// fork (fork_page, fork.lap) comparte las páginas de usuario: el mismo marco
+// en el padre y en el hijo, una referencia más (pmm_ref_inc) y, si la hoja era
+// escribible, RW en 0 y PTE_COW en las dos. La primera escritura es un #PF
+// presente y de escritura (código de error P = 1, W = 1) sobre una hoja con
+// PTE_COW, que exc14 (idt.lap) pasa a cow_fault antes que nada:
+//
+//   1 referencia   el marco ya es solo de este proceso (el otro escribió antes
+//                  y se llevó una copia, o salió): RW en 1, sin PTE_COW,
+//                  invlpg y sigue. No se pide marco ni se cobra cuota.
+//   > 1            marco nuevo cobrado a la zona del proceso (charge_zone): si
+//                  la zona está en su cuota o no quedan marcos, COW_DENY y
+//                  exc14 termina al proceso (user_kill, vector 14) sin tocar
+//                  el marco compartido ni al otro proceso. Si hay marco: copia
+//                  de 4 KiB (por cow_buf, leída por la va de solo lectura y
+//                  escrita por la va nueva), la hoja apunta al marco nuevo con
+//                  RW y sin PTE_COW, invlpg, la lista del proceso
+//                  (proc_pages) cambia el marco viejo por el nuevo y el viejo
+//                  suelta una referencia (pmm_unref).
+//
+// También de anillo 0 (U/S = 0): una syscall que escribe en el búfer del
+// proceso (trace_ctl 5, zone_read, recv) toca una página COW con CR0.WP
+// prendido. El caso es el mismo; si no hay cuota, muere el proceso que hizo la
+// syscall. Las sondas: pf ve todo #PF (exc14), pg-alloc el marco de la copia y
+// pg-free solo un marco que vuelve al pool (un pmm_unref que deja referencias
+// no es pg-free).
+
+// Resultados de cow_fault. Cada uno dice una sola cosa.
+// No es un fallo COW (no es escritura a una hoja presente con PTE_COW del
+// proceso en curso): exc14 sigue con sus otros casos.
+const COW_NOT = 0;
+// Resuelto (copia o la hoja pasó a escribible): se reintenta la instrucción.
+const COW_DONE = 1;
+// Es COW y no se pudo copiar (cow_why dice por qué): muere el proceso.
+const COW_DENY = 2;
+
+// Por qué COW_DENY (cow_why).
+// La zona del proceso está en su cuota de páginas.
+const COW_WHY_QUOTA = 1;
+// No queda marco libre en el PMM.
+const COW_WHY_NOMEM = 2;
+// La hoja COW apunta a un marco que el PMM no tiene en uso: error del kernel.
+const COW_WHY_BADFRAME = 3;
+// El marco no está en la lista del proceso (proc_pages): error del kernel.
+const COW_WHY_UNTRACKED = 4;
+
+let cow_buf: [u8; 4096];
+let cow_why: i64 = 0;
+// Contadores desde el arranque (`fork cow`, syscall 33).
+// Páginas que fork compartió en vez de copiar.
+let cow_shared_n: i64 = 0;
+// Fallos COW resueltos con un marco nuevo (copia de 4 KiB).
+let cow_copies: i64 = 0;
+// Fallos COW resueltos sin copiar (el marco tenía 1 referencia).
+let cow_reuse: i64 = 0;
+// Fallos COW negados (cuota o sin marcos).
+let cow_denied: i64 = 0;
+
+fn cow_why_name(w: i64) -> *u8 {
+    if (w == COW_WHY_QUOTA) { return "quota"; }
+    if (w == COW_WHY_NOMEM) { return "nomem"; }
+    if (w == COW_WHY_BADFRAME) { return "badframe"; }
+    if (w == COW_WHY_UNTRACKED) { return "untracked"; }
+    return "?";
+}
+
+// Índice de pa en la lista de páginas de pi, o -1.
+fn cow_track_slot(pi: i64, pa: i64) -> i64 {
+    let n = proc_npages[pi];
+    let k = 0;
+    while (k < n) {
+        if (proc_pages[pi * 32 + k] == pa) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn cow_deny(va: i64, why: i64) -> i64 {
+    cow_why = why;
+    cow_denied = cow_denied + 1;
+    uline_flush(cur_i);
+    putc('\n');
+    puts("cow deny pid=");
+    put_int(proc_pid[cur_i]);
+    puts(" va=");
+    put_hex64(va);
+    puts(" why=");
+    puts(cow_why_name(why));
+    puts("\n");
+    return COW_DENY;
+}
+
+// #PF con código err en la dirección va (CR2). COW_NOT, COW_DONE o COW_DENY.
+// Corre con IF = 0 (puerta de interrupción).
+fn cow_fault(va: i64, err: i64) -> i64 {
+    if (sched_on == 0) { return COW_NOT; }
+    if ((err & 3) != 3 || (err & 8) != 0) { return COW_NOT; }
+    if (va < 0 || va >= 0x800000000000) { return COW_NOT; }
+    let pi = cur_i;
+    if (pi < 0 || pi >= NPROC) { return COW_NOT; }
+    let root = proc_pml4[pi];
+    if (root == 0 || root != cr3_root()) { return COW_NOT; }
+    let page = (va >> 12) << 12;
+    let code: i64 = 0;
+    let slot = map_leaf_slot(root, page, &code);
+    if (code != MAP_OK) { return COW_NOT; }
+    let e: i64 = slot[0];
+    if ((e & 1) == 0 || (e & 4) == 0 || (e & PTE_COW) == 0) { return COW_NOT; }
+    let pa = pte_pa(e);
+    // La hoja nueva: los permisos de la vieja (P, U, PWT, PCD, PAT, G y NX),
+    // con RW y sin PTE_COW ni A/D.
+    let flags = (e & 0x19F) | (e & pte_nx_bit()) | 2;
+    let n: i64 = 0;
+    if (pmm_refs(pa, &n) != PMM_OK) { return cow_deny(page, COW_WHY_BADFRAME); }
+    let k = cow_track_slot(pi, pa);
+    if (k < 0) { return cow_deny(page, COW_WHY_UNTRACKED); }
+    if (n == 1) {
+        slot[0] = pa | flags;
+        invlpg(page);
+        cow_reuse = cow_reuse + 1;
+        return COW_DONE;
+    }
+    let old_charge = charge_zone;
+    charge_zone = proc_zone[pi];
+    let np = alloc_high_page();
+    let perr = pmm_last_err;
+    charge_zone = old_charge;
+    if (np == 0) {
+        if (perr == PMM_E_QUOTA) { return cow_deny(page, COW_WHY_QUOTA); }
+        return cow_deny(page, COW_WHY_NOMEM);
+    }
+    let src: *u64 = page as *u64;
+    let buf: *u64 = cow_buf as *u64;
+    let i = 0;
+    while (i < 512) {
+        buf[i] = src[i];
+        i = i + 1;
+    }
+    slot[0] = np | flags;
+    invlpg(page);
+    let dst: *u64 = page as *u64;
+    i = 0;
+    while (i < 512) {
+        dst[i] = buf[i];
+        i = i + 1;
+    }
+    proc_pages[pi * 32 + k] = np;
+    let left: i64 = 0;
+    pmm_unref(pa, &left);
+    cow_copies = cow_copies + 1;
+    return COW_DONE;
+}

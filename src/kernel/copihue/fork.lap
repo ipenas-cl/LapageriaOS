@@ -1,4 +1,5 @@
-// Etapa 4: fork con copia, exec desde anillo 3, wait y exit con código.
+// Etapa 4: fork (COW-01: copia en escritura), exec desde anillo 3, wait y
+// exit con código.
 //
 // Syscalls nuevas (las viejas no cambian de número):
 //   29 fork()                 hijo: 0; padre: pid del hijo; o FORK_E_*
@@ -95,7 +96,6 @@ let proc_xcode: [i64; NPROC];
 // Pids de fork: NPROC + 1, NPROC + 2, ... (1..NPROC son los de las ranuras
 // que arma el shell, pid = ranura + 1; con 2 ranuras fork empezaba en 3).
 let next_pid: i64 = NPROC + 1;
-let fork_buf: [u8; 4096];
 let fork_root: i64 = 0;
 // exec desde anillo 3: las páginas de la imagen vieja mientras se arma la nueva.
 let ux_old: [i64; 32];
@@ -108,7 +108,8 @@ fn user_page_ok(va: i64, write: i64) -> i64 {
     if (va < 0x400000 || va >= 0x800000000000) { return 0; }
     let e = nx_leaf(proc_pml4[cur_i], va);
     if ((e & 1) == 0 || (e & 4) == 0) { return 0; }
-    if (write != 0 && (e & 2) == 0) { return 0; }
+    // COW-01: una hoja COW es escribible: la escritura la copia (cow_fault).
+    if (write != 0 && (e & 2) == 0 && (e & PTE_COW) == 0) { return 0; }
     return 1;
 }
 
@@ -231,36 +232,53 @@ fn fork_pmm_err() -> i64 {
     return FORK_E_MAP;
 }
 
-// Una página de usuario va del padre al hijo ci. e es la hoja del padre. El
-// marco nuevo entra escribible, se copia por fork_buf (lectura con las tablas
-// del padre, escritura con las del hijo) y luego toma los permisos del padre.
+// COW-01: una página de usuario del padre pasa al hijo ci compartida, sin
+// copiarla. e es la hoja del padre. El hijo mapea el mismo marco, que suma
+// una referencia (pmm_ref_inc) y queda en la lista del hijo (track): al salir,
+// cada uno suelta la suya (release_proc). Si la hoja es escribible (o ya era
+// COW de un fork anterior), las dos hojas, la del padre y la del hijo, quedan
+// de solo lectura con PTE_COW: la primera escritura de cualquiera de los dos
+// es un #PF que cow_fault (vm.lap) resuelve. Una hoja de solo lectura (el
+// texto) se comparte tal cual: escribirla sigue siendo un fallo de verdad.
+//
+// Cuota (zona): compartir no entrega marcos, así que fork no cobra las páginas
+// compartidas; cobra solo las tablas del hijo (proc_tables y las de map_in).
+// El marco sigue cobrado a la zona que lo pagó (pmm_zone) hasta que la última
+// referencia lo devuelve. La copia de cow_fault es un marco nuevo y se cobra
+// a la zona del proceso que escribe: ahí es donde la cuota se hace cumplir.
+//
+// El orden deja todo deshacible: primero la referencia y track (si map_in
+// falla, release_proc del hijo suelta lo que ya tiene), después la hoja del
+// hijo y al final la del padre. Si fork falla a mitad, el padre puede quedar
+// con hojas COW cuyo marco vuelve a tener una sola referencia: su próxima
+// escritura las hace escribibles sin copiar (cow_fault, caso de 1 referencia).
 fn fork_page(ci: i64, va: i64, e: i64) -> i64 {
-    let pa = take_page(ci, 0);
-    if (pa == 0) { return fork_pmm_err(); }
-    let r = map_in(proc_pml4[ci], va, pa, 7 | pte_nx_bit());
+    let pa = pte_pa(e);
+    if (pmm_ref_inc(pa) != PMM_OK) { return FORK_E_MAP; }
+    if (track(ci, pa) == 0) {
+        let left: i64 = 0;
+        pmm_unref(pa, &left);
+        return FORK_E_MAP;
+    }
+    // P, W, U, PWT, PCD, PAT y G de la hoja del padre, y NX; sin A ni D.
+    let flags = (e & 0x19F) | (e & pte_nx_bit());
+    let cow = 0;
+    if ((e & 2) != 0 || (e & PTE_COW) != 0) {
+        cow = 1;
+        flags = (flags & ~2) | PTE_COW;
+    }
+    let r = map_in(proc_pml4[ci], va, pa, flags);
     if (r == MAP_E_NOMEM) { return fork_pmm_err(); }
     if (r != MAP_OK) { return FORK_E_MAP; }
     if (last_alloc_pt != 0) {
         if (track(ci, last_alloc_pt) == 0) { return FORK_E_MAP; }
     }
-    let src: *u64 = va as *u64;
-    let buf: *u64 = fork_buf as *u64;
-    let i = 0;
-    while (i < 512) {
-        buf[i] = src[i];
-        i = i + 1;
+    // La hoja del padre (fork_root es el CR3 activo): protect_in hace invlpg,
+    // así que la próxima escritura del padre tampoco pasa por una TLB vieja.
+    if (cow != 0) {
+        if (protect_in(fork_root, va, flags) != MAP_OK) { return FORK_E_MAP; }
     }
-    write_cr3(proc_pml4[ci]);
-    let dst: *u64 = va as *u64;
-    i = 0;
-    while (i < 512) {
-        dst[i] = buf[i];
-        i = i + 1;
-    }
-    write_cr3(fork_root);
-    // P, W, U, PWT, PCD, PAT y G de la hoja del padre, y NX; sin A ni D.
-    let flags = (e & 0x19F) | (e & pte_nx_bit());
-    if (protect_in(proc_pml4[ci], va, flags) != MAP_OK) { return FORK_E_MAP; }
+    cow_shared_n = cow_shared_n + 1;
     return 0;
 }
 
@@ -308,8 +326,8 @@ fn fork_pdpt(ci: i64, pdpt: i64, base: i64) -> i64 {
     return 0;
 }
 
-// Recorre la mitad baja (PML4[0..255]) del padre pp y copia cada hoja de
-// usuario al hijo ci. La mitad alta del hijo es la compartida (attach_half).
+// Recorre la mitad baja (PML4[0..255]) del padre pp y comparte cada hoja de
+// usuario con el hijo ci (fork_page, COW-01). La mitad alta del hijo es la compartida (attach_half).
 fn fork_space(pp: i64, ci: i64) -> i64 {
     let p: *u64 = proc_pml4[pp] as *u64;
     let a = 0;
@@ -325,10 +343,10 @@ fn fork_space(pp: i64, ci: i64) -> i64 {
 }
 
 // Syscall 29. El hijo es una copia del padre: las mismas páginas de usuario
-// (copiadas, no compartidas; sin COW), la misma zona, las mismas regiones
-// (proc_io, proc_uva, ...) y la salida por líneas si el padre la tiene. No
-// hereda sockets. Arranca en la instrucción que sigue al `syscall`, con la
-// misma pila y rbp, y rax = 0.
+// (COW-01: compartidas con copia en escritura, fork_page), la misma zona,
+// las mismas regiones (proc_io, proc_uva, ...) y la salida por líneas si el
+// padre la tiene. No hereda sockets. Arranca en la instrucción que sigue al
+// `syscall`, con la misma pila y rbp, y rax = 0.
 fn sys_fork() -> i64 {
     if (sched_on == 0) { return SYS_E_CTX; }
     let pp = cur_i;
