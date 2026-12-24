@@ -283,7 +283,7 @@ fn zone_gate(nr: i64) -> i64 {
     let z = proc_zone[cur_i];
     if (z <= 0) { return 0; }
     // Sonda 19: a = número de syscall, b = motivo (1 máscara, 2 escape de zona,
-    // 5 trazador).
+    // 5 trazador, 6 mem_stat).
     if (nr == 9) {
         zone_fuga[z] = zone_fuga[z] + 1;
         if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 2); }
@@ -296,6 +296,13 @@ fn zone_gate(nr: i64) -> i64 {
         zone_niega[z] = zone_niega[z] + 1;
         if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 5); }
         return TRACE_E_DENIED;
+    }
+    // COW-01: mem_stat (33) es de la zona global: los marcos libres y compartidos
+    // son del sistema entero. Código propio (MSTAT_E_DENIED); zone-deny b = 6.
+    if (nr == 33) {
+        zone_niega[z] = zone_niega[z] + 1;
+        if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 6); }
+        return MSTAT_E_DENIED;
     }
     if (nr <= 0 || nr >= 62) {
         zone_niega[z] = zone_niega[z] + 1;

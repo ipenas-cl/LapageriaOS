@@ -734,7 +734,7 @@ fn fork_nomem() -> i64 {
 fn cmd_fork() -> i64 {
     let pos = fs_scan(4, fs_name);
     if (pos < 0 || fs_name[0] == 0) {
-        puts("usage: fork plant|nomem|free\n");
+        puts("usage: fork plant|nomem|free|cow\n");
         return 0;
     }
     if (exec_is("plant")) { return fork_plant(); }
@@ -745,6 +745,8 @@ fn cmd_fork() -> i64 {
         puts("\n");
         return 0;
     }
-    puts("usage: fork plant|nomem|free\n");
+    // COW-01: marcos libres, compartidos y los contadores de copia en escritura.
+    if (exec_is("cow")) { return cow_stat_line(); }
+    puts("usage: fork plant|nomem|free|cow\n");
     return 0;
 }

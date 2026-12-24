@@ -659,3 +659,56 @@ fn cow_fault(va: i64, err: i64) -> i64 {
     cow_copies = cow_copies + 1;
     return COW_DONE;
 }
+
+// Syscall 33 mem_stat(sel, va): métricas de memoria para las pruebas, solo
+// para la zona global (zone_gate niega a las demás con MSTAT_E_DENIED).
+//   0  marcos libres en el PMM
+//   1  marcos con 2 referencias o más
+//   2  copias COW (cow_copies)
+//   3  fallos COW resueltos sin copiar (cow_reuse)
+//   4  referencias del marco que el proceso tiene en va (>= 1), o
+//      MSTAT_E_NOTMAPPED si va no es una página de usuario presente suya
+//   5  fallos COW negados (cow_denied)
+//   6  páginas compartidas por fork (cow_shared_n)
+// Otro sel: MSTAT_E_SEL.
+const MSTAT_E_DENIED = -80;
+const MSTAT_E_SEL = -81;
+const MSTAT_E_NOTMAPPED = -82;
+// sel 4: la hoja está pero su marco no es uno en uso del PMM (no debería pasar).
+const MSTAT_E_NOFRAME = -83;
+
+fn cow_sys_stat(sel: i64, va: i64) -> i64 {
+    if (sel == 0) { return pmm_free; }
+    if (sel == 1) { return pmm_nshared; }
+    if (sel == 2) { return cow_copies; }
+    if (sel == 3) { return cow_reuse; }
+    if (sel == 4) {
+        if (va < 0x400000 || va >= 0x800000000000) { return MSTAT_E_NOTMAPPED; }
+        let e = nx_leaf(proc_pml4[cur_i], va);
+        if ((e & 1) == 0 || (e & 4) == 0) { return MSTAT_E_NOTMAPPED; }
+        let n: i64 = 0;
+        if (pmm_refs(pte_pa(e), &n) != PMM_OK) { return MSTAT_E_NOFRAME; }
+        return n;
+    }
+    if (sel == 5) { return cow_denied; }
+    if (sel == 6) { return cow_shared_n; }
+    return MSTAT_E_SEL;
+}
+
+// `fork cow`: las mismas métricas desde el shell.
+fn cow_stat_line() -> i64 {
+    puts("fork cow free=");
+    put_int(pmm_free);
+    puts(" shared=");
+    put_int(pmm_nshared);
+    puts(" forked=");
+    put_int(cow_shared_n);
+    puts(" copies=");
+    put_int(cow_copies);
+    puts(" reuse=");
+    put_int(cow_reuse);
+    puts(" denied=");
+    put_int(cow_denied);
+    puts("\n");
+    return 0;
+}
