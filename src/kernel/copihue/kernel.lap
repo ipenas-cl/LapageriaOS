@@ -51,6 +51,8 @@ import "zctl_img.lap";
 import "zred_img.lap";
 import "zone.lap";
 import "zman.lap";
+import "zpget_img.lap";
+import "zpersist.lap";
 import "net.lap";
 import "udpeco_img.lap";
 import "udpdos_img.lap";
@@ -110,6 +112,8 @@ fn kmain() -> i64 {
     puts("timer: ticks=");
     put_int(ticks);
     puts("\n");
+    // ZONA-PERSIST-01: zonas guardadas en /etc/zonas (zpersist.lap).
+    zp_autoload();
     shell_run();
     return 0;
 }

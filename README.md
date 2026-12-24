@@ -101,6 +101,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - Copia en escritura (COW-01, `make qemu-cow-test`, `tests/qemu_cow_test.sh`; también en `make qemu-test`): fork comparte cada página de usuario (refcount por marco en `pmm.lap`, `PTE_COW` = bit 9 en la hoja, solo lectura en padre e hijo) y el #PF de escritura copia la página (o la vuelve escribible si queda una sola referencia). La copia se cobra a la cuota de la zona: sin cuota, `cow deny ... why=quota` termina solo al que escribe. La prueba (programas `cow` y `cowq`) exige que tras fork no se dupliquen marcos hasta escribir (syscall 33 `mem_stat`, solo la zona global), el aislamiento en las dos direcciones, la cuota al copiar, fork múltiple y anidado, y 0 marcos fugados. Ver [docs/exec.md](docs/exec.md), «Copia en escritura».
 - `zone`: después de soltar `malo`, `gordo` y `hola`, planta `ztest` y crea las zonas `a` (prefijo `za`, 12 páginas) y `b` (prefijo `zb`). `zone exec a ztest` imprime `zone fs ok`, `zone fs denied`, `zone fs denied create`, `zone syscall denied`, `zone syscall flood denied`, `zone quota ok`, `zone quota hold` y `zone escape denied`. El archivo queda como `zan`. Las dos líneas `zone mem` coinciden. `niega=64`, `fuga=5` y `max=12`. Además `zone create` inválidos y una zona de 1 página (`zone fail 6`) sin filtrar memoria (SG-01 parte 1). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-01 (`tests/qemu_zones_test.sh`, en `make qemu-test`): manifiesto, `zone create`/`boot`/`halt`/`list`, tope total de CPU (`cputot`), syscall 32 (`zctl`), códigos 30–59, -13 (ruta fuera de la raíz) y -42 (cuota), y `fs append`. 13 `ok` más (285 en total sobre PIN24). Ver [docs/zonas.md](docs/zonas.md);
+- ZONA-PERSIST-01 (`tests/qemu_zpersist_test.sh`, `make qemu-zpersist-test`, en `make qemu-test`): tres arranques de QEMU sobre el mismo disco. El primero crea pz (cuota, procs, cpu, cputot, máscara, IP, programa), escribe un archivo en su raíz, `zone save` y `zone autoboot pz on`; el segundo la carga sola, la arranca en segundo plano y lee ese archivo, con `zone show` igual al de antes; el tercero, con autoboot en 0, no la arranca. Una zona no lee ni escribe `/etc/zonas` (-13, -7), `base=/etc/zonas` da 77, y cada manifiesto malo da su código (69 a 75, 79, 49 con syscall 23 o 24) sin crear la zona. `zone unsave` con `fs rollback`. Ver [docs/zonas.md](docs/zonas.md);
 - SHELL-PREEMPT (`tests/qemu_shellpreempt_test.sh`, en `make qemu-test`): httpd contesta 200 durante `rep` de comandos reales (fs, zone list, ps, disk rd; no spin); dos zonas y el shell escriben el fs a la vez sin corrupción (byte a byte y `fs scrub`); `regs` en 0 tras esperar un candado; `cputot` con el shell ocupado; bordes con un candado tomado (cputot, fallo de anillo 3, `zone halt` de un proceso que espera). Ver [docs/zonas.md](docs/zonas.md);
 - SCHED (`tests/qemu_sched_test.sh`, en `make qemu-test`): httpd en una zona en segundo plano contesta 200 durante `spin 600`; dos procesos CPU-bound avanzan los dos; `cputot` detiene una zona durante `spin`; tabla de procesos llena (-41, 66, -66, 67) y `procs=`; wait bloqueante sin otro proceso listo (y sus bordes). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-IP (`tests/qemu_zoneip_test.sh`, en `make qemu-test`): una IP por zona, dos zonas con httpd en el 80 a la vez (curl a cada IP por `hostfwd`), -99/-101/-1/-100 distintos, bordes de `ip=` (60, 61, 62), códigos 52, 53, 54, 57 y 58, `zone boot <nombre> bg` y `zone halt` desde el shell con la zona en marcha, ARP y origen de cada zona en el pcap. Ver [docs/zonas.md](docs/zonas.md);
@@ -192,6 +193,8 @@ src/kernel/copihue/
   fs.lap                      directorios, archivos de hasta 72 KiB, snapshots y scrub (copy-on-write)
   exec.lap                    exec: AXE1 (una página) y AXE2 (1 a 16 páginas) del disco a un PML4 nuevo
   zone.lap                    zonas: cuota, máscara, raíz propia (/zonas/nombre) y tope de procesos
+  zman.lap                    zonas con manifiesto: create, boot, halt, list, syscall 32 (ZONAS-01)
+  zpersist.lap                manifiestos guardados en /etc/zonas: save, unsave, load, autoboot (ZONA-PERSIST-01)
   net.lap                     e1000, ARP, IPv4 e ICMP
   trace.lap                   sondas estáticas y anillo de eventos
   ahci.lap                    AHCI: lee y escribe un sector SATA por DMA (comando ahci, HR-01/HR-02); backend de blk.lap (HR-03)
@@ -335,11 +338,23 @@ suelten los candados. `lock` muestra el estado y los bordes (`lock hold`,
 `lock run`). Prueba: `tests/qemu_shellpreempt_test.sh`. Detalle en
 `docs/zonas.md` («Candados y shell apropiable»).
 
+ZONA-PERSIST-01: los manifiestos de zona sobreviven al reinicio. `zone save
+<nombre>` escribe `/etc/zonas/<nombre>` (un archivo normal de FS v2, con
+snapshots y rollback; fuera de toda raíz de zona: una zona no lee ni cambia el
+suyo), en texto versionado (`lzm=1`, campos fijos, `crc=` al final). Al
+arrancar, el kernel carga las zonas guardadas y arranca en segundo plano las
+que tienen `autoboot=1` (`zone autoboot <nombre> on|off`). `zone load`,
+`zone unsave`, `zone disk` y `zone show`. Lectura estricta, un código por
+hecho: E/S 69, sin cabecera 70, versión 71, truncado 72, corrupto 73, nombre
+distinto 74, directorio 75, syscall prohibida (23, 24...) 49, sin FS v2 78.
+Prueba: `tests/qemu_zpersist_test.sh` (tres arranques sobre el mismo disco).
+Detalle en `docs/zonas.md` («Persistencia de manifiestos»).
+
 Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en la imagen):
 
 - Cuotas por zona solo de páginas, procesos y CPU. No hay de disco (bloques, E/S), de red (ancho de banda, sockets) ni de sondas de traza.
 - La CPU se mide con a lo sumo dos procesos (`zone pair`) y el corte ocurre en el tick del PIT solo en anillo 3: un proceso dentro de una syscall puede pasarse un tick.
-- La tabla de zonas vive en RAM: se pierde al reiniciar (los archivos de `/zonas/<nombre>` quedan).
+- La tabla de zonas vive en RAM; desde ZONA-PERSIST-01 los manifiestos guardados con `zone save` vuelven al reiniciar (`/etc/zonas`), pero el estado y los contadores no.
 - Hasta 8 zonas, sin zonas anidadas ni migración de procesos entre zonas.
 - El trazador es solo de la zona global (DTRACE-01): una zona no lee ni sus propios eventos ni las agregaciones (las syscalls 23, también las ops 9 y 10 de DTRACE-02, y 24 le dan -70). La vista por zona es `trace filter zone <n>` o `agg zone`/`agg pz` de `trace agg` desde el shell; no hay lectura delegada a una zona.
 - EX-08 (Copihue v0.44.3): `zatk` sale de `copihue --flat 0x400000 --axe1` (idéntico al armado a mano; `mkaxe.sh -a` acepta AXE1 y AXE2) y `cal` (`exec cal`) prueba `const N` en `[T; N]` y `align(4096) let` en un AXE2 (datos en `0x401000`, bss en `0x402000`).

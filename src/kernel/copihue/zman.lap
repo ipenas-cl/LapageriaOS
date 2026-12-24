@@ -44,6 +44,9 @@ let zm_procs: i64 = 2;
 let zm_mask: i64 = 0;
 // IP de la clave `ip` (0 si el manifiesto no la trae).
 let zm_ipv: i64 = 0;
+// ZONA-PERSIST-01: ranura que zm_ip no cuenta al buscar una IP repetida (la
+// zona misma, al releer su manifiesto guardado), más 1; 0 = ninguna.
+let zm_ipskip: i64 = 0;
 // Alguna zona tiene un retiro por tope total pendiente (zone_kpend).
 let volatile zm_pend: i64 = 0;
 
@@ -83,6 +86,18 @@ fn zm_slug(c: i64) -> *u8 {
     if (c == ZE_MODE) { return "modo-desconocido"; }
     if (c == ZE_PTFULL) { return "tabla-llena"; }
     if (c == ZE_BGBUSY) { return "zonas-en-segundo-plano"; }
+    if (c == ZE_PNOENT) { return "manifiesto-no-guardado"; }
+    if (c == ZE_PIO) { return "manifiesto-error-es"; }
+    if (c == ZE_PMAGIC) { return "manifiesto-sin-cabecera"; }
+    if (c == ZE_PVER) { return "manifiesto-version-desconocida"; }
+    if (c == ZE_PTRUNC) { return "manifiesto-truncado"; }
+    if (c == ZE_PCORRUPT) { return "manifiesto-corrupto"; }
+    if (c == ZE_PNAMEMIS) { return "manifiesto-nombre-distinto"; }
+    if (c == ZE_PNOTFILE) { return "manifiesto-no-es-archivo"; }
+    if (c == ZE_PWRITE) { return "manifiesto-no-escrito"; }
+    if (c == ZE_BASECFG) { return "base-protegida"; }
+    if (c == ZE_NOFS) { return "sin-fs-v2"; }
+    if (c == ZE_PAUTO) { return "autoboot-invalido"; }
     return "?";
 }
 
@@ -125,6 +140,7 @@ fn zm_clear(z: i64) -> i64 {
     zone_cputot[z] = 0;
     zone_kpend[z] = 0;
     zone_ip[z] = 0;
+    zone_auto[z] = 0;
     zone_bg[z] = 0;
     let i = 0;
     while (i < 16) {
@@ -295,7 +311,7 @@ fn zm_ip() -> i64 {
     if (v == NET_IP_GLOBAL) { return ZE_IPDUP; }
     let z = 1;
     while (z < 8) {
-        if (zone_live[z] != 0 && zone_ip[z] == v) { return ZE_IPDUP; }
+        if (z + 1 != zm_ipskip && zone_live[z] != 0 && zone_ip[z] == v) { return ZE_IPDUP; }
         z = z + 1;
     }
     zm_ipv = v;
@@ -412,6 +428,31 @@ fn zm_parse(path: *u8) -> i64 {
     return 0;
 }
 
+// ZONA-PERSIST-01: 1 si `base` es /etc, /etc/zonas o algo debajo de /etc/zonas.
+// Un clon de esos directorios le daría a la zona una copia de los manifiestos
+// guardados (los suyos y los de las otras). Mira el texto, como fs_walk: un
+// '/' inicial opcional y componentes separados por '/'.
+fn zm_base_cfg() -> i64 {
+    let p = 0;
+    if ((zm_base[0] & 255) == 47) { p = 1; }
+    if ((zm_base[p] & 255) != 101 || (zm_base[p + 1] & 255) != 116 || (zm_base[p + 2] & 255) != 99) { return 0; }
+    p = p + 3;
+    let c = zm_base[p] & 255;
+    if (c == 0) { return 1; }
+    if (c != 47) { return 0; }
+    p = p + 1;
+    if ((zm_base[p] & 255) == 0) { return 1; }
+    let w: *u8 = "zonas";
+    let i = 0;
+    while (i < 5) {
+        if ((zm_base[p + i] & 255) != (w[i] & 255)) { return 0; }
+        i = i + 1;
+    }
+    c = zm_base[p + 5] & 255;
+    if (c == 0 || c == 47) { return 1; }
+    return 0;
+}
+
 // Raíz de la zona nueva. Sin base: /zonas/<nombre>, como `zone create`
 // (sirve un directorio que ya existe). Con base: /zonas/<nombre> no puede
 // existir y nace como clon copy-on-write del directorio base (fs_clone_dir).
@@ -421,6 +462,7 @@ fn zm_mkroot(slot: i64) -> i64 {
         return 0;
     }
     if ((zm_base[0] & 255) == 47 && (zm_base[1] & 255) == 0) { return ZE_BASE; }
+    if (zm_base_cfg() != 0) { return ZE_BASECFG; }
     if (fs_isdir(zm_base) == 0) { return ZE_BASE; }
     if (fs_ensure_dir("/zonas") != 0) { return ZE_ROOTFS; }
     zone_root_path(slot);
@@ -451,6 +493,19 @@ fn zm_create(pos: i64) -> i64 {
         zone_set_name(slot, "");
         return zm_fail(r);
     }
+    zm_fill(slot);
+    puts("zone created ");
+    put_int(slot);
+    putc(' ');
+    zone_puts_name(slot);
+    puts(" defined\n");
+    return 0;
+}
+
+// La ranura slot (ya con nombre y raíz) pasa a ser la zona del manifiesto
+// leído en zm_*: defined, sin procesos ni páginas. zm_create y zp_load_one
+// (ZONA-PERSIST-01). autoboot queda en 0; zp_load_one pone el del archivo.
+fn zm_fill(slot: i64) -> i64 {
     zone_live[slot] = 1;
     zone_cap[slot] = zm_mem;
     zone_pages[slot] = 0;
@@ -467,17 +522,13 @@ fn zm_create(pos: i64) -> i64 {
     zone_kpend[slot] = 0;
     zone_ip[slot] = zm_ipv;
     zone_bg[slot] = 0;
+    zone_auto[slot] = 0;
     let i = 0;
     while (i < 16) {
         zone_prog[slot].b[i] = zm_prog[i];
         i = i + 1;
     }
     zm_set_st(slot, ZS_DEFINED, trace_cur_pid());
-    puts("zone created ");
-    put_int(slot);
-    putc(' ');
-    zone_puts_name(slot);
-    puts(" defined\n");
     return 0;
 }
 
