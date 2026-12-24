@@ -332,9 +332,10 @@ Syscalls nuevas; las viejas no cambian de número:
 | Syscall | Qué hace | Resultado |
 |---|---|---|
 | 5 `exit(code)` | como antes; además guarda `code & 255` | no vuelve |
-| 29 `fork()` | hijo con una **copia** de cada página de usuario del padre (no COW) | hijo: 0; padre: pid del hijo; o `FORK_E_*` |
+| 29 `fork()` | hijo que **comparte** cada página de usuario del padre con copia en escritura (COW-01) | hijo: 0; padre: pid del hijo; o `FORK_E_*` |
 | 30 `exec(nombre)` | reemplaza la imagen por un AXE1/AXE2 del disco | no vuelve; o `EXEC_E_*` |
 | 31 `wait(pid, flags)` | recoge un hijo zombi; `pid` -1 es cualquiera; `flags & 1` no bloquea | dos valores: `rax` = pid del hijo y `rdx` = su código; o `rax` = `WAIT_E_*` y `rdx` = `WAIT_NOCODE` (-1) |
+| 33 `mem_stat(sel, va)` | métricas de memoria para las pruebas (COW-01): marcos libres, compartidos, contadores COW y referencias del marco de `va`; solo la zona global | el valor (>= 0); o `MSTAT_E_*` (-80..-83) |
 
 **Dos valores (PIN24, Copihue v0.45.24).** `sys_user` (`usermode.lap`) es
 `syscall fn ... -> (i64, i64)`: el resultado va en `rax` y un segundo valor en
@@ -405,6 +406,10 @@ se pisa con `-1` (la máscara de una zona lo niega), `-2` (escape) ni los de
 | -63 | `WAIT_E_NOTCHILD` | el pid existe pero no es hijo |
 | -64 | (sin usar) | era `WAIT_E_FAULT`, el `ptr` de wait; se quitó en PIN24 |
 | -65 | `WAIT_E_ARG` | pid 0 o menor que -1 |
+| -80 | `MSTAT_E_DENIED` | 33 desde una zona que no es la global (antes de la máscara; `zone-deny` b 6) |
+| -81 | `MSTAT_E_SEL` | 33 con un selector que no existe |
+| -82 | `MSTAT_E_NOTMAPPED` | 33 sel 4: `va` no es una página de usuario presente del proceso |
+| -83 | `MSTAT_E_NOFRAME` | 33 sel 4: la hoja está pero su marco no es uno en uso del PMM (no debería pasar) |
 
 **Espacio de direcciones.** Ya existía desde la etapa de `sched`: cada proceso
 tiene su PML4; PML4[256..511] apuntan a una PDPT compartida sin bit de usuario
@@ -432,13 +437,103 @@ la clave `procs=`, 2 si falta).
 1..8 son los de las ranuras que arma el shell, pid = ranura + 1; antes de SCHED
 fork empezaba en 3), la zona del padre (cuenta en su tope de
 procesos), tablas nuevas, y recorre la mitad baja del padre (`fork_space`): cada
-hoja con bit de usuario va a un marco nuevo, se copia por `fork_buf` (leída con
-el CR3 del padre, escrita con el del hijo) y toma los permisos de la hoja del
-padre (texto de solo lectura y ejecutable, datos con NX). Cada marco y cada PT
-queda en `proc_pages` del hijo. El hijo arranca en la instrucción que sigue al
+hoja con bit de usuario se **comparte** con el hijo (`fork_page`, COW-01, abajo):
+el mismo marco, con una referencia más, en la lista `proc_pages` del hijo junto
+con sus tablas. Hasta COW-01 cada hoja iba a un marco nuevo copiado por
+`fork_buf`. El hijo arranca en la instrucción que sigue al
 `syscall`, con la misma pila y `rbp`, `rax` = 0 y los demás registros en 0 (lo
 mismo que un `yield`). No hereda sockets. Si algo falla, `release_proc` del hijo
 devuelve lo que se tomó y el padre recibe el código.
+
+### Copia en escritura (COW-01)
+
+**Referencias por marco** (`pmm.lap`). `pmm_ref` (`[u8; 32768]`, en la
+`.bss`, sin asignación) lleva cuántos espacios usan cada marco: `alloc_from`
+lo deja en 1, `pmm_ref_inc` suma una y `pmm_unref(pa, &left)` resta una y
+devuelve el marco al pool solo cuando llega a 0 (`left` = las que quedan). El
+tope es `PMM_REF_MAX` = 255 (con 8 ranuras un marco tiene a lo más 8): el
+siguiente `pmm_ref_inc` da `PMM_E_REFMAX` y el contador no da la vuelta.
+`free_page` de un marco con 2 o más referencias da `PMM_E_SHARED` y no lo
+toca; un `pmm_unref` de un marco ya libre es `PMM_E_DOUBLE` (`left` = -1, no
+un contador negativo). `pmm_zone` (`[u8; 32768]`) guarda la zona a la que se
+cobró el marco al entregarlo; al volver al pool se descuenta de esa zona, no
+de la que esté en `charge_zone` en ese momento. `pmm_nshared` cuenta los
+marcos con 2 o más referencias. `pmm edge` prueba cada borde (`ref-inc`,
+`ref-free -> shared`, `ref-max -> refmax`, `ref-again -> double`, ...).
+
+| Código | Nombre | Cuándo |
+|---|---|---|
+| 7 | `PMM_E_SHARED` | `free_page` de un marco que otro espacio todavía usa |
+| 8 | `PMM_E_REFMAX` | `pmm_ref_inc` con el contador en `PMM_REF_MAX` |
+
+**fork** (`fork_page`, `fork.lap`). Por cada hoja de usuario del padre:
+`pmm_ref_inc` del marco, `track` en la lista del hijo y la hoja del hijo con
+los permisos del padre. Si la hoja es escribible (o ya era COW de un fork
+anterior: fork anidado), la del hijo y la del padre quedan con RW = 0 y el
+bit `PTE_COW` (bit 9, `0x200`, uno de los que la CPU deja al sistema;
+`paging.lap`). La del padre cambia con `protect_in`, que hace `invlpg`, y al
+terminar fork recarga CR3: el padre tampoco escribe por una TLB vieja. Una
+hoja de solo lectura (el texto) se comparte tal cual; escribirla sigue siendo
+un fallo de verdad. El orden (referencia, `track`, hoja del hijo, hoja del
+padre) deja todo deshacible: si fork falla, `release_proc` del hijo suelta
+sus referencias y una hoja COW del padre con 1 referencia pasa a escribible en
+la siguiente escritura, sin copiar.
+
+**#PF** (`cow_fault`, `vm.lap`, llamado primero en `exc14`, `idt.lap`). Un
+fallo presente y de escritura (código de error P = 1, W/R = 1) en la mitad
+baja, sobre una hoja de usuario con `PTE_COW` del proceso en curso:
+
+| Referencias | Qué pasa |
+|---|---|
+| 1 | la hoja pasa a RW = 1 sin `PTE_COW`, `invlpg`, y se reintenta. Sin marco nuevo ni cuota (`reuse`) |
+| > 1 | marco nuevo (`alloc_high_page`) cobrado a la zona del proceso. Copia de 4 KiB por `cow_buf` (leída por la va todavía de solo lectura, escrita por la va con el marco nuevo), la hoja apunta al marco nuevo con RW = 1 sin `PTE_COW`, `invlpg`, `proc_pages` cambia el viejo por el nuevo y el viejo suelta una referencia (`copies`) |
+| > 1, zona en su cuota o sin marcos | `cow deny pid=<p> va=<página> why=quota` (o `why=nomem`) y `user_kill`: el proceso muere con `256 + 14` como cualquier #PF de anillo 3, sin tocar el marco compartido ni al otro proceso (`denied`) |
+
+Cualquier otro #PF sigue como antes. U/S puede ser 0: una syscall que escribe
+en el búfer del proceso (`trace_ctl` op 5, la lectura de zona en la página de
+E/S, `recv`) toca una página COW con CR0.WP prendido; el caso es el mismo, y si
+no hay cuota muere el proceso que hizo la syscall. `user_page_ok(va, 1)` toma
+una hoja COW como escribible. Dos razones más de `cow deny`, que no deberían
+pasar: `badframe` (la hoja apunta a un marco que el PMM no tiene en uso) y
+`untracked` (el marco no está en la lista del proceso).
+
+**Cuota de la zona.** `zone_pages` cuenta marcos físicos, no hojas. fork no
+cobra las páginas compartidas: cobra solo las tablas del hijo (PML4, PDPT, PD y
+la PT de `0x400000`: 4 marcos para un AXE2). Cada copia COW es un marco nuevo y
+se cobra a la zona del proceso que escribe: ahí se hace cumplir el tope. Un
+marco compartido queda cobrado a la zona que lo pagó (`pmm_zone`) hasta que lo
+suelta el último; entonces vuelve a esa zona (sin `zone_pages` negativo: la
+cuenta baja una vez por marco). Al salir el padre y todos los hijos la zona
+queda en `pag=0` y el pool como antes.
+
+**Salida y exec.** `release_proc` y la imagen vieja de `exec` hacen
+`pmm_unref` de cada página de la lista: un marco compartido se queda con el
+otro proceso y vuelve al pool con el último. `exit pid=<p> freed=<n>` cuenta
+las páginas que el proceso soltó (las que todavía compartía también).
+
+**Sondas** (`trace.lap`). `pf` ve todo #PF, también los COW (antes de
+resolverlos). `pg-alloc` ve el marco de cada copia. `pg-free` solo un marco que
+vuelve al pool: un `pmm_unref` que deja referencias no es `pg-free`.
+
+**Métricas.** `fork cow` en el shell: `fork cow free=<marcos libres>
+shared=<marcos con 2+ referencias> forked=<páginas compartidas por fork>
+copies=<copias> reuse=<sin copia> denied=<negados>`. Las mismas por la
+syscall 33 `mem_stat(sel, va)` (solo la zona global): 0 libres, 1 compartidos,
+2 copias, 3 sin copia, 4 referencias del marco de `va`, 5 negados, 6
+compartidas por fork.
+
+**Prueba.** `tests/qemu_cow_test.sh` (`make qemu-cow-test`, también en `make
+qemu-test`), con `cow` y `cowq` (`src/user/`, AXE2, los escribe `fork plant`):
+(a) tras fork el marco de `val` tiene 2 referencias y fork gastó solo las 4
+tablas del hijo (más las copias COW que ya hubo, la pila); una escritura del
+kernel en `kbuf` y una de anillo 3 en `val` copian una página cada una; (b) la
+escritura del hijo no llega al padre y la del padre no llega al hijo (el hijo
+espera, cediendo la CPU, a que su marco baje a 1 referencia); (c) en una zona
+de 20 páginas el hijo llena la cuota con la syscall 8 y su escritura COW da
+`cow deny ... why=quota`: muere con 270, el padre sigue con `val` = 33 y
+escribe sin copiar, la zona queda en `pag=0`; (d) con todos fuera, 0 marcos
+fugados y 0 compartidos (`fork free`, `fork cow` y la propia syscall 33); (e)
+tres hijos escriben la misma página compartida y el primero con un nieto.
 
 **exit, zombis y wait.** `exit_current(code)` guarda el código. Si el padre
 sigue vivo, el hijo devuelve todas sus páginas igual, pero su ranura queda zombi
@@ -463,12 +558,12 @@ con `flags & 1`. Si al hijo lo retiran sin exit (halt, kill, `cputot`),
 resuelve en su raíz. La imagen nueva se arma en tablas nuevas mientras la vieja
 sigue entera; si falla, se devuelven las páginas nuevas y el proceso sigue con
 la suya. Si sale bien: CR3 nuevo, las páginas de la imagen vieja (y sus tablas,
-su pila, su E/S y las de la syscall 8) vuelven al PMM, mismo pid, misma zona,
+su pila, su E/S y las de la syscall 8) sueltan su referencia (COW-01: un marco que el padre o un hijo todavía comparte se queda con él; si no, vuelve al PMM), mismo pid, misma zona,
 pila nueva en cero, y el proceso arranca en la entrada del archivo. El kernel
 imprime `uexec pid=N old=K freed=K`. Mientras se arma, la imagen vieja y la nueva
 cuentan a la vez en la cuota de la zona.
 
-**Qué no hay.** COW (fork copia todo). Más de 8 ranuras. Herencia de sockets en
+**Qué no hay.** Más de 8 ranuras. Compartir páginas entre procesos que no vienen de un mismo fork (memoria compartida explícita). Herencia de sockets en
 fork. Prioridades (la ronda es pareja).
 
 **SCHED.** `tests/qemu_sched_test.sh` (ver `docs/zonas.md`, «Prueba de
@@ -482,7 +577,7 @@ tabla con 6 zombis antes de pedir el fork que da -41 (`fork again err=-41 n=6`)
 y los recoge (`fork reaped=6`).
 
 **Pruebas.** `tests/qemu_fork_test.sh` (`make qemu-fork-test`, también en
-`make qemu-test`), con `fork plant` (escribe `fork`, `fwait`, `fexec`, `fhijo`, `regs` y, desde SCHED, `gasta`, `ptab` y `wblk`,
+`make qemu-test`), con `fork plant` (escribe `fork`, `fwait`, `fexec`, `fhijo`, `regs` y, desde SCHED, `gasta`, `ptab` y `wblk`, y desde COW-01 `cow` y `cowq` para `tests/qemu_cow_test.sh`,
 de `src/user/`), `fork nomem` (corre `fork` con el pool vacío: `pmm_edge_drain`)
 y `fork free` (imprime el pool). Desde PIN24 cada línea de wait imprime los
 dos valores de `syscall2`: `fork wait=<pid> rdx=7`, y en `fwait` cada borde

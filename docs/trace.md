@@ -46,10 +46,10 @@ anillo (no si lo descarta el filtro).
 | 0 | `sys-enter` | entrada de `sys_user` | el proceso | número de syscall | primer argumento (rdi) |
 | 1 | `sys-exit` | vuelta de `sys_user` | el proceso | número de syscall | resultado (rax) |
 | 2 | `switch` | cambio de contexto: `switch_to` (cesión, PIT, cuota) y shell ↔ proceso con zonas en segundo plano (`bg_enter`, `bg_leave`) | el que **sale** (pid 0, zona 0 = el shell) | pid que **entra** (0 = el shell) | zona que **entra** |
-| 3 | `pf` | `#PF` | | CR2 | código de error |
+| 3 | `pf` | `#PF`, también los de copia en escritura (COW-01, antes de resolverlos) | | CR2 | código de error |
 | 4 | `pit` | IRQ0, un evento por tick | | tick | 0 |
-| 5 | `pg-alloc` | página entregada | | dirección física | 0 |
-| 6 | `pg-free` | página devuelta | | dirección física | 0 |
+| 5 | `pg-alloc` | página entregada (también el marco de una copia COW) | | dirección física | 0 |
+| 6 | `pg-free` | página devuelta al pool (COW-01: solo cuando suelta la última referencia; un marco que sigue compartido no da `pg-free`) | | dirección física | 0 |
 | 7 | `blk-read` | lectura de bloque | | bloque | código |
 | 8 | `blk-write` | escritura de bloque | | bloque | código |
 | 9 | `net-rx` | descriptor de recepción listo | | largo | error |
@@ -62,7 +62,7 @@ anillo (no si lo descarta el filtro).
 | 16 | `tcp-retx` | retransmisión (timer o rápida) | | índice del TCB | reintentos del TCB |
 | 17 | `tcp-rst` | RST enviado (a = 0) o recibido (a = 1) | | 0 / 1 | puerto del par |
 | 18 | `zone-switch` | `syscall 9` que cambia la zona del proceso; `switch_to` entre procesos de zonas distintas; y la salida de un proceso con el otro vivo en otra zona (pid = el que sale) | | zona vieja | zona nueva |
-| 19 | `zone-deny` | acceso denegado por la zona | | número de syscall (o 3 = ruta) | 1 máscara, 2 escape, 4 proceso de otra zona, 5 trazador (23/24 fuera de la global), errno si es ruta |
+| 19 | `zone-deny` | acceso denegado por la zona | | número de syscall (o 3 = ruta) | 1 máscara, 2 escape, 4 proceso de otra zona, 5 trazador (23/24 fuera de la global), 6 `mem_stat` (33 fuera de la global, COW-01), errno si es ruta |
 | 20 | `zone-state` | cambio de estado de una zona con manifiesto (`zone_st`, `zman.lap`) | quien lo causó (ver abajo); z = la zona que cambia | estado viejo | estado nuevo |
 
 Estados de `zone-state` (los `ZS_*` de `zone.lap`): 0 sin manifiesto, 1

@@ -6,6 +6,49 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+COW-01, copia en escritura en fork, desde `41128de` (PR 84, DTRACE-01; pin de
+Copihue v0.45.34, sin cambiarlo). docs/exec.md «Copia en escritura (COW-01)»
+y docs/zonas.md «Cuota».
+
+- `pmm.lap`: referencias por marco en la `.bss` (`pmm_ref`, `[u8; 32768]`,
+  sin asignación): 1 al entregar, `pmm_ref_inc` y `pmm_unref(pa, &left)`; el
+  marco vuelve al pool solo con 0. Tope `PMM_REF_MAX` = 255 con
+  `PMM_E_REFMAX` (8), sin vuelta; `free_page` de un marco compartido da
+  `PMM_E_SHARED` (7) y no lo toca; un `pmm_unref` de más es `PMM_E_DOUBLE`.
+  `pmm_zone` guarda la zona que pagó cada marco y es la que recupera la página
+  al liberarlo (antes se descontaba de la `charge_zone` del momento).
+  `pmm edge` prueba los bordes nuevos (`ref-*`).
+- `fork_page` (`fork.lap`) comparte cada hoja de usuario en vez de copiarla:
+  referencia más, `track` en el hijo y, si era escribible (o ya COW), RW = 0 y
+  `PTE_COW` (bit 9, `0x200`) en el hijo y en el padre, con `invlpg` y recarga
+  de CR3. fork cobra a la zona solo las tablas del hijo. Se quita `fork_buf`.
+- `cow_fault` (`vm.lap`), primero en `exc14`: escritura presente a una hoja
+  COW del proceso en curso, de anillo 3 o de anillo 0 (una syscall que escribe
+  en el búfer del proceso). Con 1 referencia la hoja pasa a escribible; con
+  más, marco nuevo cobrado a la zona, copia de 4 KiB, `proc_pages` actualizada
+  y `pmm_unref` del viejo. Sin cuota o sin marcos: `cow deny pid= va= why=`
+  y muere solo el que escribe (`256 + 14`).
+- `release_proc` y la imagen vieja de `exec` sueltan referencias
+  (`pmm_unref`). `exit ... freed=` cuenta las páginas soltadas.
+- Syscall 33 `mem_stat(sel, va)` (marcos libres, compartidos, contadores COW,
+  referencias del marco de `va`), solo para la zona global: `MSTAT_E_DENIED`
+  (-80) antes de la máscara, con `zone-deny` b 6; `MSTAT_E_SEL` (-81),
+  `MSTAT_E_NOTMAPPED` (-82), `MSTAT_E_NOFRAME` (-83). `fork cow` en el shell.
+  `zona.lap` (ztest) espera -80 para la 33 en su barrido.
+- Programas `cow` y `cowq` (AXE2, `fork plant`) y `tests/qemu_cow_test.sh`
+  (`make qemu-cow-test`, también en `make qemu-test`): sin duplicar marcos
+  hasta escribir, aislamiento en las dos direcciones, cuota de la zona al
+  copiar, fork múltiple y anidado, 0 marcos fugados.
+- Tamaños, con Copihue v0.45.34 (`41128de` → COW-01): `kernel.bin` 811573 →
+  857158 B, `.bss` 1050673 → 1116209 B (+65536: `pmm_ref` y `pmm_zone`;
+  `cow_buf` reemplaza a `fork_buf`), fin de imagen `0x5c6a66` → `0x5e1c77`
+  (tope `0x800000`), `stage2.bin` 2521 B sin cambio. `cow` 3993 B de texto
+  (AXE2, 3 páginas), `zona` 3759 → 3819 B de código.
+- `tests/qemu_cow_test.sh` contra `41128de`: falla (`fork plant` no escribe
+  `cow` ni `cowq`; no hay syscall 33 ni `fork cow`). `make qemu-test`
+  completo: **332 `ok`** (las 325 que registra DTRACE-01 y las 7 de `qemu_cow_test.sh`), ningún `FAIL` ni
+  `SKIP`, UEFI incluido.
+
 PIN34, pin de Copihue v0.45.29 → v0.45.34 (`bd1650a`), desde `a718acf`.
 Salta v0.45.30 a v0.45.33 (la subida se empezó apuntando a v0.45.33 y, con la
 v0.45.34 publicada antes de abrir el PR, el pin quedó directo en v0.45.34).
