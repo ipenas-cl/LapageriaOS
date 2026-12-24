@@ -26,6 +26,54 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+DTRACE-02, agregaciones en vivo del trazador y diagnóstico de la entrada
+perdida (`vesion`), desde `41128de` (PR 84, DTRACE-01; pin de Copihue
+v0.45.34, sin cambiarlo). docs/trace.md. Sin syscalls nuevas: la 23 gana las
+ops 9 y 10.
+
+- **`vesion`** (`verify-full-qemu-2.log`, `FAIL 'version' -> 'Copihue'`): no
+  era del kernel. La entrada viene por PS/2 (`sendkey` del monitor de QEMU;
+  COM1 es solo salida, `-serial file:`, y el kernel no lee su RX). La corrida
+  mala tuvo `kbd_irqs 161` contra 163 de todas las buenas: faltan el make y el
+  break de una tecla, nunca hubo IRQ1 para la `r`. Justo en los casos del
+  shell, el socat de `mon()` imprimió `E connect(... mon.sock): Connection
+  refused`: el monitor atiende a un cliente por vez y, con la máquina cargada,
+  el socat siguiente llegó antes de que QEMU cerrara el anterior; `mon()`
+  ignoraba el error y el `sendkey r` se perdió en el anfitrión. Reproducido con
+  dos emisores contra un monitor: 35 de 300 connect rechazados con el mismo
+  mensaje. Arreglo: `tests/qemu_mon.sh`, un `mon()` compartido por las 23
+  pruebas que reintenta solo un connect rechazado (QEMU no leyó nada: no
+  duplica la tecla) y hace fallar la prueba con cualquier otro error.
+- Teclado: `kbd_push` con la cola de 128 llena tiraba la tecla sin rastro;
+  ahora suma `kbd_lost`, y `kbd_chars` cuenta las que entraron. `irqs` imprime
+  `kbd_irqs`, `kbd_chars` y `kbd_lost`.
+- Agregaciones en la `.bss`, escritas en `trace_hit_z` con el mismo
+  `trace_lock`, solo con eventos grabados (sonda elegida, maestro y filtro):
+  por sonda (21), por zona (8), matriz (sonda, zona), `sys-enter` por (syscall,
+  zona) y un histograma log2 de 24 cubos de la latencia de syscalls (delta de
+  `rdtsc` entre `sys-enter` y `sys-exit` por ranura de proceso, con bandera
+  `valid` explícita y el par exigiendo mismo pid, nr y generación; sin pareja
+  suma `unmatched`).
+- Shell: `trace agg`, `trace agg hist`, `trace agg clear`. `trace clear`
+  vacía solo el anillo; `trace agg clear` solo las agregaciones.
+- Syscall 23: op 9 lee una celda (clases 0..5), op 10 vacía las
+  agregaciones; -70 desde otra zona, -22, -71, -72 y -73 (`TRACE_E_EMPTY`,
+  min/max sin datos) cada uno con su significado.
+- `src/user/dag.lap` (AXE2, `trace plant`): ops 9 y 10 desde una zona (-70) y
+  desde la global (bordes, foto, vaciado).
+- `tests/qemu_dtrace2_test.sh` (`make qemu-dtrace2-test`, en `make
+  qemu-test`): agregaciones contra el anillo celda por celda, histograma contra
+  el dump cubo por cubo, clear de cada lado, maestro, filtros, -70 desde una
+  zona, ráfaga y tecleo anticipado por PS/2 sin caracteres perdidos y un
+  desborde de la cola contado. Contra `41128de` falla (55 fallas); aquí pasa
+  (`docs/dtrace2-vs-base-41128de.log`, `docs/dtrace2-vs-dtrace-02.log`).
+- `traza ptr` usa la op 11 como op desconocida de la 23 (la 9 es ahora de las
+  agregaciones).
+- `make clean && make qemu-test` completo, UEFI incluido: **339 `ok`**, 0
+  `FAIL`, 0 `SKIP` (los 325 de DTRACE-01 + 14 de `qemu_dtrace2_test.sh`).
+  `kernel.bin` 844701 B (+33128), `.bss` 1062681 B (+12008), fin de imagen
+  `0x5d1ab6` (tope `0x800000`), `stage2.bin` 2521 B.
+
 DTRACE-01, primera etapa de observabilidad estilo DTrace sobre el trazador de
 OB-01, desde `a718acf` y rebasada sobre `e585e50` (PR 83, SHELL-PREEMPT; pin
 de Copihue v0.45.34, sin cambiarlo). docs/trace.md. Sin segundo anillo ni

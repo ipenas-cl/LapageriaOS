@@ -1,0 +1,71 @@
+FAIL: trace agg inicial no está en 0: trace bad cmd|
+FAIL: trace agg hist inicial: trace bad cmd
+FAIL: trace agg hist inicial: cubos: , fin: |
+FAIL: sección con 3 fallas: (a) inicial: trace agg con 21 sondas y 8 zonas en 0; trace agg hist n=0 min=- max=- con los 24 cubos [0,2) [2,4) ... [8388608,inf)
+FAIL: irqs sin kbd_irqs/kbd_chars/kbd_lost: kbd_irqs 363
+FAIL: sección con 1 fallas: (r1) ráfaga de 6 comandos (169 teclas en bloques de 8, hold 5 ms): cada línea entera y su respuesta
+ok   (r2) tecleo anticipado durante spin 400 con pit e irq-kbd prendidas (pit=503, irq-kbd=254): 86 teclas, las 3 líneas enteras
+FAIL: irqs sin kbd_irqs/kbd_chars/kbd_lost: kbd_irqs 1049
+FAIL: kbd_chars subió 0, se teclearon 343 caracteres
+FAIL: sección con 2 fallas: (r3) 343 caracteres tecleados = kbd_chars +0, kbd_lost +0, kbd_irqs +686 (2 por tecla): 0 caracteres perdidos; reintentos de conexión al monitor: 0
+FAIL: irqs sin kbd_irqs/kbd_chars/kbd_lost: kbd_irqs 1359
+FAIL: desborde: kbd_lost subió 0, esperaba 13
+FAIL: desborde: kbd_chars subió 0, esperaba 142
+FAIL: sección con 3 fallas: (r4) desborde a propósito: 140 teclas con el shell en spin, entraron 127 y kbd_lost subió 0 (contado, no silencioso)
+FAIL: 'trace agg clear' debía dar 'trace agg clear': trace bad cmd|
+FAIL: da no terminó: lapageria> zone create /m/da|zone created 1 da defined|lapageria> zone boot da bg|zone fail 51 programa-inexistente|lapageria> 
+FAIL: dag en la zona: falta 'dag z 1 1111111': 
+FAIL: dag en la zona no dio 'dag z ok'
+FAIL: (b) dump trajo 1, rec=1 (esperaba 10 < rec < 1024)
+FAIL: (b) trace agg no es lo del anillo: 1,32c1|< trace agg begin|< agg probe sys-enter 0|< agg probe sys-exit 0|< agg probe switch 0|< agg probe pf 0|
+FAIL: (b) trace agg hist no es el del dump: 1,26c1|< trace agg hist n=0 sum=0 min=- max=- unmatched=0 neg=0|< hist 0 [0,2) 0|< hist 1 [2,4) 0|< hist 2 [4,8) 0|< hist 3 [8,16) 0|
+FAIL: (b) hist n=, esperaba al menos 5 pares
+FAIL: (b) unmatched no es 0: trace bad cmd
+FAIL: (b) hist: cubos: , fin: |
+FAIL: (b) los cubos suman 0, n=
+FAIL: (b) falta 'agg sys 23 1 8' (op 4 y las 7 de agregación): 
+FAIL: (b) falta 'agg pz zone-deny 1 8'
+FAIL: (b) sys-exit de la 23 con -70: 0, esperaba 8
+FAIL: (b) probes= y rec=1
+FAIL: sección con 15 fallas: (b) dag en la zona 1 (pid 1): trace agg = el anillo (1 eventos por sonda, zona, sonda/zona y syscall/zona), hist = pares del dump (n=, ); ops 9 y 10 desde la zona: -70 x7 con zone-deny, las agregaciones no se vaciaron
+FAIL: 'trace agg clear' debía dar 'trace agg clear': trace bad cmd|
+FAIL: (c) trace agg clear no dejó todo en 0
+FAIL: (c) hist tras clear: trace bad cmd
+FAIL: sección con 3 fallas: (c) trace clear vacía el anillo y deja las agregaciones; trace agg clear las vacía y deja el anillo (rec=185, dump de 185)
+FAIL: da no terminó: lapageria> trace on|trace on|lapageria> zone boot da bg|zone fail 51 programa-inexistente|lapageria> 
+FAIL: (d1) sin datos antes de apagar (probes=)
+FAIL: da no terminó: run end|exec ok|lapageria> zone boot da bg|zone fail 51 programa-inexistente|lapageria> 
+FAIL: sección con 3 fallas: (d1) maestro apagado: exec dtz y dag en la zona no mueven trace agg ni el hist ( eventos)
+FAIL: 'trace agg clear' debía dar 'trace agg clear': trace bad cmd|
+FAIL: da no terminó: lapageria> trace on|trace on|lapageria> zone boot da bg|zone fail 51 programa-inexistente|lapageria> 
+FAIL: (d2) trace agg no es el anillo filtrado: 1,31c1|< trace agg begin|< agg probe sys-enter 0|< agg probe sys-exit 0|
+FAIL: (d2) hist no es el de los pares del dump filtrado
+FAIL: (d2) agg zone 1 no es rec=0
+FAIL: (d2) hay otra zona con eventos: 
+FAIL: sección con 6 fallas: (d2) filtro zone 1: agg zone 1 = rec = 0, las otras 7 en 0, filtered=185 no entró; hist = pares de la zona
+FAIL: 'trace agg clear' debía dar 'trace agg clear': trace bad cmd|
+FAIL: da no terminó: lapageria> trace on|trace on|lapageria> zone boot da bg|zone fail 51 programa-inexistente|lapageria> 
+FAIL: (d3) trace agg no es el anillo filtrado por pid
+FAIL: (d3) hist no es el de los pares del pid 1
+FAIL: (d3) 0 eventos, hist n=
+FAIL: sección con 5 fallas: (d3) filtro pid 1: 0 eventos, trace agg y hist (n=) = los del pid
+FAIL: 'trace agg clear' debía dar 'trace agg clear': trace bad cmd|
+FAIL: da no terminó: lapageria> trace on|trace on|lapageria> zone boot da bg|zone fail 51 programa-inexistente|lapageria> 
+FAIL: (d4) hay sys-enter con el filtro ev sys-exit
+FAIL: (d4) sys-exit=
+FAIL: (d4) hist: trace bad cmd, esperaba n=0 unmatched=
+FAIL: sección con 5 fallas: (d4) filtro ev sys-exit:  sys-exit, 0 sys-enter, hist n=0 y unmatched= (sin entrada no hay latencia)
+FAIL: 'trace agg clear' debía dar 'trace agg clear': trace bad cmd|
+FAIL: da no terminó: lapageria> trace on|trace on|lapageria> zone boot da bg|zone fail 51 programa-inexistente|lapageria> 
+FAIL: (e) exec dag: 
+FAIL: (e) la foto de dag [] no es la de trace agg [   ]
+FAIL: (e) op 10 desde la global no vació trace agg
+FAIL: (e) hist tras op 10: trace bad cmd
+FAIL: sección con 6 fallas: (e) exec dag (global): bordes de las ops 9 y 10 (-22, -71, -72, -73) bien; foto [] = trace agg; op 10 vació las agregaciones y dejó el anillo (rec=0)
+FAIL: 'trace agg nada' debía dar 'trace fail -22 argumento': trace bad cmd|
+FAIL: 'trace agg hist x' debía dar 'trace fail -22 argumento': trace bad cmd|
+FAIL: 'trace agg clear x' debía dar 'trace fail -22 argumento': trace bad cmd|
+FAIL: sección con 3 fallas: (f) trace agg nada / hist x / clear x -> trace fail -22 argumento
+ok   shell vivo, nadie muerto por un fallo, sin fugas
+FAIL: qemu_dtrace2_test: 55 fallas
+EXIT=1 (FALLA)

@@ -77,7 +77,7 @@ start_qemu() {
     kill -0 "$QPID" 2>/dev/null || fail "qemu did not start"
 }
 
-mon() { echo "$1" | socat - UNIX-CONNECT:"$MON" >/dev/null; }
+. "$(dirname "$0")/qemu_mon.sh"
 typeline() {
     local s=$1 i c k
     for ((i = 0; i < ${#s}; i++)); do

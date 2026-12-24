@@ -160,8 +160,8 @@ fn c23(op: i64, a: i64, b: i64, e: i64) -> i64 {
     return 0;
 }
 
-// Punteros y argumentos malos: -14 (puntero), -22 (argumento) y -72 (sonda
-// inexistente, TRACE_E_NOPROBE, DTRACE-01).
+// Punteros y argumentos malos: -14 (puntero), -22 (argumento u operación
+// desconocida) y -72 (sonda inexistente, TRACE_E_NOPROBE, DTRACE-01).
 fn do_ptr() {
     let ok: i64 = 1;
     ok = ok & c24(0xFFFFFFFF80400000, 1, 0, 14);
@@ -179,7 +179,8 @@ fn do_ptr() {
     ok = ok & c23(5, 0, 0x401FF8, 14);
     ok = ok & c23(5, 99, 0x401700, 72);
     ok = ok & c23(0, 21, 1, 72);
-    ok = ok & c23(9, 0, 0, 22);
+    // Op desconocida: 11 (DTRACE-02 usa la 9 y la 10 para las agregaciones).
+    ok = ok & c23(11, 0, 0, 22);
     if (syscall(24, 0x401000, 1, 0) < 0) { ok = 0; }
     if (ok == 1) { say8(0x0a6b6f20727470); }
     else { say8(0x0a64616220727470); }

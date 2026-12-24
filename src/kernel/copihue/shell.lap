@@ -79,7 +79,7 @@ fn cmd_help() -> i64 {
     puts("  clear           clear the screen\n");
     puts("  version         kernel and compiler version\n");
     puts("  ticks           PIT tick count\n");
-    puts("  irqs            keyboard IRQ count\n");
+    puts("  irqs            keyboard IRQs, chars queued, chars lost\n");
     puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
     puts("  ps              tabla de procesos y cambios de contexto\n");
     puts("  rep <n> <cmd>   el comando n veces seguidas (procesos en bg siguen)\n");
@@ -107,7 +107,7 @@ fn cmd_help() -> i64 {
     puts("  net             ARP, ping, IRQ y descarte; up, down, stat\n");
     puts("  udp             sockets UDP: test, plant, stat\n");
     puts("  tcp             sockets TCP: test, plant, stat\n");
-    puts("  trace           sondas: ls on off dump count clear stat filter plant\n");
+    puts("  trace           sondas: ls on off dump count clear stat filter plant agg\n");
     puts("  traza           trazas desde anillo 3: ls on off dump count\n");
     puts("  ud2             raise #UD, print vec and rip, return\n");
     puts("  reboot          reset the machine\n");
@@ -641,6 +641,12 @@ fn run_command_locked() -> i64 {
     if (cmd_is("irqs")) {
         puts("kbd_irqs ");
         put_int(kbd_irqs);
+        putc('\n');
+        puts("kbd_chars ");
+        put_int(kbd_chars);
+        putc('\n');
+        puts("kbd_lost ");
+        put_int(kbd_lost);
         putc('\n');
         return 0;
     }
