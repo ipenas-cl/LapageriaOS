@@ -1,0 +1,15 @@
+tests/qemu_dtrace2_test.sh build/lapageriaos.img
+ok   (a) inicial: trace agg con 21 sondas y 8 zonas en 0; trace agg hist n=0 min=- max=- con los 24 cubos [0,2) [2,4) ... [8388608,inf)
+ok   (r1) ráfaga de 6 comandos (169 teclas en bloques de 8, hold 5 ms): cada línea entera y su respuesta
+ok   (r2) tecleo anticipado durante spin 400 con pit e irq-kbd prendidas (pit=496, irq-kbd=254): 86 teclas, las 3 líneas enteras
+ok   (r3) 343 caracteres tecleados = kbd_chars +343, kbd_lost +0, kbd_irqs +686 (2 por tecla): 0 caracteres perdidos; reintentos de conexión al monitor: 0
+ok   (r4) desborde a propósito: 140 teclas con el shell en spin, entraron 127 y kbd_lost subió 13 (contado, no silencioso)
+ok   (b) dag en la zona 1 (pid 1): trace agg = el anillo (82 eventos por sonda, zona, sonda/zona y syscall/zona), hist = pares del dump (n=34, sum=3572000 min=0 max=1639000); ops 9 y 10 desde la zona: -70 x7 con zone-deny, las agregaciones no se vaciaron
+ok   (c) trace clear vacía el anillo y deja las agregaciones; trace agg clear las vacía y deja el anillo (rec=185, dump de 185)
+ok   (d1) maestro apagado: exec dtz y dag en la zona no mueven trace agg ni el hist (81 eventos)
+ok   (d2) filtro zone 1: agg zone 1 = rec = 80, las otras 7 en 0, filtered=186 no entró; hist = pares de la zona
+ok   (d3) filtro pid 1: 79 eventos, trace agg y hist (n=34) = los del pid
+ok   (d4) filtro ev sys-exit: 34 sys-exit, 0 sys-enter, hist n=0 y unmatched=34 (sin entrada no hay latencia)
+ok   (e) exec dag (global): bordes de las ops 9 y 10 (-22, -71, -72, -73) bien; foto [81 81 34 34] = trace agg; op 10 vació las agregaciones y dejó el anillo (rec=81)
+ok   (f) trace agg nada / hist x / clear x -> trace fail -22 argumento
+ok   shell vivo, nadie muerto por un fallo, sin fugas
