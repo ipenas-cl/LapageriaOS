@@ -188,7 +188,7 @@ src/kernel/copihue/
   hh.lap                      RIP/RSP altos, identidad retirada, comando hh
   ata.lap                     ATA PIO, canal primario, esclavo, LBA28
   blk.lap                     bloques de 512 B con CRC-32 en otro sector
-  fs.lap                      directorios, archivos de hasta 72 KiB, snapshots y scrub (copy-on-write)
+  fs.lap                      directorios, archivos de hasta 72 KiB, snapshots, diff, uso y scrub (copy-on-write)
   exec.lap                    exec: AXE1 (una página) y AXE2 (1 a 16 páginas) del disco a un PML4 nuevo
   zone.lap                    zonas: cuota, máscara, raíz propia (/zonas/nombre) y tope de procesos
   net.lap                     e1000, ARP, IPv4 e ICMP
@@ -214,6 +214,7 @@ tests/repeat.sh               repite una prueba N veces en paralelo, con -icount
 scripts/chksizes.sh           compara la salida de copihue --sizes con lo esperado (pag2 y atk2)
 tests/mkaxe_test.sh           scripts/mkaxe.sh en el anfitrión (make mkaxe-test)
 tests/qemu_ahci_test.sh       AHCI (CRC de lectura contra gzip, escritura verificada en el anfitrión), nvme none/found y ATA intacto (make qemu-ahci-test)
+tests/qemu_fs03_test.sh       fs diff (+ - M T), fs snap del y fs stat de uso por vivo, snapshots y zonas (make qemu-fs03-test, FS-03)
 tests/qemu_ahci_fs_test.sh    disk y fs sobre el disco SATA por blk, elección de backend y fallo limpio (make qemu-ahci-fs-test, HR-03)
 tests/qemu_uefi_blk_test.sh   bajo UEFI (q35, sin IDE) disk y fs por AHCI; exige OVMF (make qemu-uefi-blk-test, HR-03)
 tests/uefi_pe_test.sh         comprobación estática del PE32+ del cargador UEFI (make uefi-pe-test)
@@ -274,7 +275,7 @@ Desde EX-01 `exec` también carga un AXE2: de 1 a 16 páginas de imagen desde `0
 
 ### 5. Disco y sistema de archivos — parcial, en la imagen
 
-El arranque sigue leyendo la etapa 2 (8 sectores) y el kernel con INT 13h, de a 128 sectores; el conteo total lo calcula `make`. Imagen y `.bss` tienen que caber en la región de `KERNEL_IMAGE_MIB` MiB desde `0x400000` (BOOT-02; tope de `make`: 8192 sectores de archivo). El kernel trae ATA PIO del esclavo primario (LBA28: identify, leer y escribir un sector, con timeout) y bloques de 512 B cuyo CRC-32 vive en el sector de al lado. Encima hay un sistema de archivos copy-on-write con directorios, snapshots, rollback y `fs scrub`. El layout del disco está en [docs/disco.md](docs/disco.md) y el del sistema de archivos en [docs/fs.md](docs/fs.md). Desde HR-03 `blk` también puede ir por AHCI (disco SATA, un sector por comando; [docs/hr03-ahci-blk.md](docs/hr03-ahci-blk.md)). Sigue pendiente NVMe.
+El arranque sigue leyendo la etapa 2 (8 sectores) y el kernel con INT 13h, de a 128 sectores; el conteo total lo calcula `make`. Imagen y `.bss` tienen que caber en la región de `KERNEL_IMAGE_MIB` MiB desde `0x400000` (BOOT-02; tope de `make`: 8192 sectores de archivo). El kernel trae ATA PIO del esclavo primario (LBA28: identify, leer y escribir un sector, con timeout) y bloques de 512 B cuyo CRC-32 vive en el sector de al lado. Encima hay un sistema de archivos copy-on-write con directorios, snapshots, rollback y `fs scrub`. FS-03 suma `fs diff <A> [B]` (estilo `zfs diff`: `+`, `-`, `M`, `T` por ruta, contra otro snapshot o el vivo), `fs snap del` y `fs stat` sin ruta (bloques del vivo, solo de snapshots y por zona de `/zonas`). El layout del disco está en [docs/disco.md](docs/disco.md) y el del sistema de archivos en [docs/fs.md](docs/fs.md). Desde HR-03 `blk` también puede ir por AHCI (disco SATA, un sector por comando; [docs/hr03-ahci-blk.md](docs/hr03-ahci-blk.md)). Sigue pendiente NVMe.
 
 ### 6. Red — parcial, en la imagen
 
