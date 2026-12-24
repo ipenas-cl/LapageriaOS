@@ -23,6 +23,7 @@
 #   qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh).
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
+#   qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona
@@ -197,6 +198,8 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/zred_img.lap \
                      $(KERNEL_SRC)/copihue/zone.lap \
                      $(KERNEL_SRC)/copihue/zman.lap \
+                     $(KERNEL_SRC)/copihue/zpget_img.lap \
+                     $(KERNEL_SRC)/copihue/zpersist.lap \
                      $(KERNEL_SRC)/copihue/net.lap \
                      $(KERNEL_SRC)/copihue/udpeco_img.lap \
                      $(KERNEL_SRC)/copihue/udpdos_img.lap \
@@ -546,6 +549,18 @@ $(ZRED_IMG): src/user/zred.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	scripts/chksizes.sh $(BUILD_DIR)/zred.sizes entry=0x400000
 	scripts/mkaxe.sh -a $(ZRED_AXE) $@ zred_fill
 
+# ZONA-PERSIST-01: una zona contra los manifiestos guardados en /etc/zonas (leer
+# y escribir fuera de su raíz) y el archivo que dejó el arranque anterior.
+# AXE2 del compilador; `zone pget` lo escribe como zpget y
+# tests/qemu_zpersist_test.sh lo corre como programa de la zona pz.
+ZPGET_AXE = $(BUILD_DIR)/zpget.axe
+ZPGET_IMG = $(KERNEL_SRC)/copihue/zpget_img.lap
+
+$(ZPGET_IMG): src/user/zpget.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZPGET_AXE) src/user/zpget.lap > $(BUILD_DIR)/zpget.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/zpget.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(ZPGET_AXE) $@ zpget_fill
+
 # Programa de eco UDP de anillo 3 (RD-01). `udp plant` lo escribe como
 # udpeco. Ver docs/red.md.
 UDPECO_BIN = $(BUILD_DIR)/udpeco.bin
@@ -780,6 +795,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
@@ -825,6 +841,12 @@ qemu-ahci-fs-test: $(OS_IMAGE)
 .PHONY: qemu-zoneip-test
 qemu-zoneip-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
+
+# ZONA-PERSIST-01: manifiestos guardados en /etc/zonas, tres arranques sobre el
+# mismo disco (tests/qemu_zpersist_test.sh).
+.PHONY: qemu-zpersist-test
+qemu-zpersist-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
 
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
@@ -953,7 +975,7 @@ debug: $(OS_IMAGE) $(DATA_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/dtz_img.lap $(KERNEL_SRC)/copihue/dag_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap
+	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/dtz_img.lap $(KERNEL_SRC)/copihue/dag_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap $(KERNEL_SRC)/copihue/zpget_img.lap
 
 help:
 	@echo "LapageriaOS $(VERSION) — kernel y arranque en Copihue $(COPIHUE_COMMIT)"
@@ -985,6 +1007,7 @@ help:
 	@echo "  make qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh)."
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."
+	@echo "  make qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."

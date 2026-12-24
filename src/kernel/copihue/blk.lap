@@ -28,6 +28,10 @@ let blk_meta: [u8; 512];
 let blk_raw: [u8; 512];
 let blk_dev: i64 = 0;
 let blk_sectors: i64 = 0;
+// ZONA-PERSIST-01: en 1 durante la carga de zonas al arrancar (zp_autoload):
+// un AHCI que falta no imprime sus líneas `ahci dbg`. El primer `blk`, `disk`
+// o `fs` del shell las da como siempre (el backend sigue sin elegir).
+let blk_quiet: i64 = 0;
 
 fn blk_set_dev(d: i64) -> i64 {
     let r = 3;
@@ -45,7 +49,7 @@ fn blk_set_dev(d: i64) -> i64 {
         } else {
             // Solo en fallo: blk_open devuelve el código del ATA (3) y el de
             // AHCI se perdería. Líneas `ahci dbg ...` (ver ahci_dbg).
-            ahci_dbg(r);
+            if (blk_quiet == 0) { ahci_dbg(r); }
         }
     }
     return r;

@@ -204,7 +204,9 @@ además `/`, `/zonas` y `/zonas/<nombre>`.
 - `zone fail 11` si no existe, o si es `global`.
 
 **Los archivos quedan.** `/zonas/<nombre>` y todo lo que tiene adentro
-siguen en el disco. Una zona nueva con el mismo nombre vuelve a ver esos
+siguen en el disco. También queda su manifiesto guardado en `/etc/zonas`, si
+lo tenía (ZONA-PERSIST-01): `zone load` la vuelve a cargar; `zone unsave` lo
+borra. Una zona nueva con el mismo nombre vuelve a ver esos
 archivos (`zone create` acepta un directorio que ya existe). Para
 borrarlos hay que usar `fs rm` (archivo por archivo, el directorio vacío
 al final).
@@ -632,7 +634,8 @@ global, como en `zone exec`.
 ### Códigos
 
 `zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
-signo menos. Son 30..63, más 66 y 67 (SCHED), y no se cruzan con los `zone fail` viejos (4, 6, 11,
+signo menos. Son 30..63, más 66 y 67 (SCHED) y 68..79 (ZONA-PERSIST-01, ver
+«Persistencia de manifiestos»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
 16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
 compañía. Son el canal del shell y de la 32: no se confunden con los
 códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42), que son otro
@@ -1087,8 +1090,9 @@ código viejo, se ven todas); termina en 1 si hubo alguna.
   <páginas>` + `zone net` sigue compartiendo la IP de la global, por
   compatibilidad con las pruebas de UDP, TCP y HTTP. Solo las zonas con
   manifiesto tienen IP propia.
-- **Persistencia.** Las zonas, su IP y su estado viven en memoria; tras un
-  reinicio hay que volver a crearlas (la raíz sí queda en el disco).
+- **Persistencia.** Desde ZONA-PERSIST-01 el manifiesto (cuota, máscara, IP,
+  programa, autoboot) se guarda en `/etc/zonas` con `zone save`; ver
+  «Persistencia de manifiestos». El estado y los contadores siguen en memoria.
 - **Más de 8 procesos.** Hay `NPROC = 8` ranuras (SCHED). Subirlo es
   cambiar la constante: cada ranura cuesta 64 KiB de `.bss` de pilas.
   Mientras hay zonas en segundo plano el shell no arma otros procesos (`shell
@@ -1116,3 +1120,162 @@ código viejo, se ven todas); termina en 1 si hubo alguna.
   raíz de la zona).
 - El manifiesto se lee una vez en `zone create`; cambiar el archivo después
   no cambia la zona (hay que `destroy` y `create`).
+
+## Persistencia de manifiestos (ZONA-PERSIST-01)
+
+Una zona con manifiesto se puede guardar en el disco y vuelve sola en el
+próximo arranque. El código está en `src/kernel/copihue/zpersist.lap`.
+
+### Dónde
+
+Cada manifiesto guardado es un archivo normal de FS v2 en
+`/etc/zonas/<nombre>` (como `/etc/zones/` de Solaris). El formato del disco
+no cambia: el archivo entra en `fs snap`, `fs rollback`, `fs scrub` y
+`fs migrate` como cualquier otro, y el nombre (hasta 8) cabe de sobra en los
+15 bytes de un nombre de FS v2.
+
+`/etc/zonas` queda fuera de toda raíz de zona (`/zonas/<nombre>`). Una zona
+no global no lo alcanza:
+
+- syscalls 6 y 7 con `/etc/zonas/pz` o `../../etc/zonas`: -13 (negación de
+  ruta, suma `niega`); con `etc/zonas/pz` la ruta cae dentro de su propia
+  raíz y da -7;
+- `base=` no puede ser `/etc`, `/etc/zonas` ni nada debajo: 77
+  `base-protegida` (el clon le daría una copia de todos los manifiestos);
+- los comandos `zone ...` son del shell, que es la zona global.
+
+Una zona tampoco ve su propio manifiesto: ni leerlo ni cambiarlo.
+
+### Formato (versión 1)
+
+Texto, una clave por línea, **todas obligatorias y en este orden**, sin
+comentarios ni líneas vacías, y `\n` al final:
+
+```
+lzm=1
+name=pz
+program=zpget
+mem=12
+procs=2
+cpu=10
+cputot=5000
+syscalls=1,5,6,7,8
+ip=10.0.2.31
+autoboot=1
+crc=390a49de
+```
+
+| Clave | Valor |
+|---|---|
+| `lzm` | versión del formato; hoy solo `1` |
+| `name` | 1 a 8 letras o dígitos; tiene que ser el nombre del archivo |
+| `program` | AXE de la raíz global, 1 a 15 bytes, sin `/` |
+| `mem` | tope de páginas, 1..4096 |
+| `procs` | tope de procesos, 1..8 |
+| `cpu` | ticks por ventana de 20, 1..20, o `-` (sin límite) |
+| `cputot` | tope total de ticks, 1..100000, o `-` (sin tope) |
+| `syscalls` | la máscara, con las reglas de `zone create`: ni 0, 2, 9, 10, 11, 23, 24, 27, 32 ni desde 33 (49) |
+| `ip` | IP local, o `-` (sin red) |
+| `autoboot` | `0` o `1` |
+| `crc` | CRC-32 de blk.lap (el de gzip y Ethernet), 8 hex en minúsculas, de todos los bytes anteriores a esta línea |
+
+No se guarda `base=`: solo sirve al crear la raíz, y la raíz ya está en
+`/zonas/<nombre>`. La cuota de CPU que se guarda es la del manifiesto
+(`cpu=`); un `zone cpu <nombre> <n>` es de la corrida y no se guarda.
+
+El CRC detecta daño accidental. No protege contra quien escribe a propósito:
+eso lo impide el aislamiento (solo la zona global escribe `/etc/zonas`), y aun
+con un CRC bueno cada campo pasa por las mismas pruebas que en `zone create`:
+un archivo armado a mano con `syscalls=...,23` da 49.
+
+### Comandos
+
+Solo desde el shell (zona global); se permiten con zonas en segundo plano.
+
+| Comando | Qué hace | Salida |
+|---|---|---|
+| `zone save <nombre>` | escribe `/etc/zonas/<nombre>` (crea `/etc` y `/etc/zonas` si faltan) y lo relee con la lectura estricta | `zone save <n> ok autoboot=<0\|1> bytes=<n>` |
+| `zone unsave <nombre>` | borra el archivo. La zona en memoria y su raíz no cambian. Sirve aunque la zona no esté cargada | `zone unsave <n> ok` |
+| `zone load` | carga los manifiestos guardados cuyas zonas no están definidas. Uno malo no corta los demás y no crea nada | una línea por archivo y `zone load ok cargadas=<a> ya=<b> rechazadas=<c>` |
+| `zone autoboot <nombre> on\|off` | cambia el flag y vuelve a guardar (la zona tiene que estar guardada: 68) | `zone autoboot <n> on ok` |
+| `zone disk` | lee y valida cada archivo de `/etc/zonas`, sin cargar nada | `zone disk <archivo> ok autoboot=<a> definida\|sin-cargar`, o `... fail <n> <nombre>`, y `zone disk total=<n>` |
+| `zone show <nombre>` | el manifiesto que `zone save` escribiría, en una línea (desde la memoria) | `zone show <n> name=... autoboot=<a>` |
+| `zone pget` | escribe `zpget` (`src/user/zpget.lap`), el programa de la prueba | `zone pget plant ok` |
+
+Por archivo, `zone load` imprime `zone load <archivo> loaded <ranura>
+autoboot=<a>`, `zone load <archivo> skip ya-definida` (no lo lee) o `zone load
+<archivo> fail <n> <nombre>`. Una zona cargada queda `defined`, con la raíz
+`/zonas/<nombre>` que ya estaba (si falta, se crea vacía).
+
+**`zone destroy` y `zone unsave` son independientes.** `zone destroy` libera
+la ranura en memoria y deja el manifiesto guardado y la raíz: la zona vuelve
+con el próximo `zone load` o arranque. Para quitarla del todo: `zone unsave`
+y `zone destroy` (y `fs rm -r` dentro de la raíz si se quieren borrar los
+archivos). `zone unsave` sola deja la zona corriendo hasta el reinicio.
+
+### Al arrancar
+
+Antes del primer prompt, si el disco de datos tiene un FS v2 válido con
+`/etc/zonas`, el kernel hace lo mismo que `zone load` (líneas `zone autoload
+...`) y arranca en segundo plano cada zona con `autoboot=1`: `zone autoboot
+<nombre> bg` y las líneas de `zone boot <nombre> bg`. Si el programa no carga
+(51, 52, 53, 55...), sale su `zone fail` y la zona queda `defined`. Sin disco,
+sin FS v2, con un disco v1 o sin `/etc/zonas` no imprime nada y el arranque es
+el de siempre: el backend de bloques queda sin elegir (el primer `blk`, `disk`
+o `fs` elige como antes) y el sondeo no imprime las líneas `ahci dbg` de un
+AHCI que falta. Para no demorar el prompt, el sondeo mira una vez el estado del
+esclavo IDE (`ata_present`): sin esclavo (BIOS con un solo disco, q35) pasa
+directo a AHCI en vez de esperar los 60 s del IDENTIFY.
+
+### `fs rollback`
+
+Los manifiestos son archivos: `fs snap s1`, `zone unsave qz` y `fs rollback
+s1` devuelven `/etc/zonas/qz`. El rollback no toca las zonas en memoria; un
+`zone load` carga lo que vuelve y no esté definido.
+
+### Códigos
+
+Cada hecho tiene su código (`zone fail <n> <nombre>`), sin centinelas
+compartidos:
+
+| n | nombre | cuándo |
+|---|---|---|
+| 68 | `manifiesto-no-guardado` | no hay `/etc/zonas/<nombre>` (`unsave`, `autoboot`) |
+| 69 | `manifiesto-error-es` | el fs o el disco fallaron al leerlo (CRC de bloque, bloque malo) |
+| 70 | `manifiesto-sin-cabecera` | no empieza con `lzm=<cifras>` |
+| 71 | `manifiesto-version-desconocida` | `lzm=` distinto de 1 |
+| 72 | `manifiesto-truncado` | sin `\n` final o sin línea `crc=` |
+| 73 | `manifiesto-corrupto` | CRC que no calza, o línea `crc=` mal formada o que no es la última, o una clave fuera de orden, que sobra o que falta |
+| 74 | `manifiesto-nombre-distinto` | `name=` no es el nombre del archivo |
+| 75 | `manifiesto-no-es-archivo` | `/etc/zonas/<nombre>` es un directorio |
+| 76 | `manifiesto-no-escrito` | el fs no pudo escribirlo o borrarlo (lleno, `/etc` que es archivo...) |
+| 77 | `base-protegida` | `base=` en `/etc`, `/etc/zonas` o debajo |
+| 78 | `sin-fs-v2` | sin disco de datos, sin superbloque v2 válido, o disco v1 |
+| 79 | `autoboot-invalido` | `autoboot=` que no es `0` ni `1` |
+
+Los valores malos de un campo dan los códigos de siempre: 33 (más de 512
+bytes o línea de más de 80), 37, 40, 42, 43, 47, 49, 60, 61, 62. 30 y 50
+como en `zone boot`; 63 para `zone autoboot <n> <algo>`; 40 para `zone unsave`
+con un nombre inválido; 46 sin ranuras.
+
+### Prueba
+
+`tests/qemu_zpersist_test.sh` (`make qemu-zpersist-test`, también en `make
+qemu-test`): tres arranques de QEMU sobre el mismo disco de datos.
+
+| Arranque | Qué mira |
+|---|---|
+| 1 | disco en cero: nada de `zone autoload`. Bordes 30, 50, 68, 40, 63. pz con todos los campos; `zone save` escribe exactamente el archivo esperado y su CRC es el de `gzip`; `autoboot on` lo reescribe; zpget en pz: -13, -13, -7, -13, -13, lee `f` y escribe `g` en su raíz. `base=` 77. Un archivo malo por código (E/S con `fs corrupt` 69, 70, 71, 72, 73, 74 y 49 con CRC bueno, 75, 79) en `zone disk` |
+| 2 | el kernel carga pz y qz, rechaza los 10 malos con su código y sin zona, y arranca pz (autoboot=1) en segundo plano: zpget lee `f` del arranque 1. `zone show` igual que en el arranque 1, `zone list`, `zone ls`, la raíz. `zone load` con ya=2; `zone destroy qz` + `zone load` la recarga; `fs snap` + `zone unsave` + `fs rollback`; `autoboot off`; `fs scrub ok` |
+| 3 | pz y qz cargadas con autoboot=0: ninguna arranca |
+
+### Lo que queda fuera
+
+- El estado (`running`, `exited`...), los contadores y la cuota de `zone cpu`
+  no se guardan: una zona cargada empieza `defined`.
+- Las zonas sin manifiesto (`zone create <nombre> <páginas>`) no se guardan
+  (50).
+- El CRC no autentica: no hay firma. Lo que protege es que solo la zona
+  global escribe `/etc/zonas`.
+- Un cambio al archivo no cambia una zona ya definida: hay que `zone destroy`
+  y `zone load`.

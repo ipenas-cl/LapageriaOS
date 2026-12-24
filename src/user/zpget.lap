@@ -1,0 +1,136 @@
+// zpget: una zona no global contra los manifiestos guardados (ZONA-PERSIST-01).
+// Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o zpget.axe zpget.lap
+//
+// `zone pget` lo escribe en el disco y tests/qemu_zpersist_test.sh lo usa como
+// programa de la zona `pz` (syscalls=1,5,6,7,8). El nombre va en la página de
+// E/S + 0x800 (0x410800 en un AXE2) y los datos en + 0xC00. Cada resultado sale
+// en una línea `zpget <etiqueta>=<n>`; la prueba exige el valor:
+//
+//   abs=-13    leer /etc/zonas/pz (ruta absoluta): negación de ruta
+//   dots=-13   leer ../../etc/zonas: negación de ruta
+//   rel=-7     leer etc/zonas/pz: cae dentro de la raíz de la zona, no existe
+//   wabs=-13   escribir /etc/zonas/pz
+//   wdots=-13  escribir ../../etc/zonas
+//   f=<n>      leer f, el archivo que dejó el arranque anterior en la raíz
+//   dato=<los n bytes de f>
+//   w=0        escribir g dentro de la raíz
+//   lineas=8   cuántas líneas salieron antes
+//
+// Sin cadenas: los nombres y las etiquetas van en enteros (la primera letra en
+// el byte bajo). La imagen pasa del texto (`nlin`): mkaxe.sh -a.
+
+let nlin: i64 = 0;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn tag(t: i64) {
+    emit('z');
+    emit('p');
+    emit('g');
+    emit('e');
+    emit('t');
+    emit(' ');
+    let v: i64 = t;
+    while (v != 0) {
+        emit(v & 255);
+        v = v >> 8;
+    }
+    emit('=');
+}
+
+fn line(t: i64, n: i64) {
+    tag(t);
+    put_num(n);
+    emit(10);
+    nlin = nlin + 1;
+}
+
+// Nombre en 0x410800: los 8 bytes de a, los 8 de b (ceros al final).
+fn setname(a: i64, b: i64) {
+    let i: i64 = 0;
+    while (i < 16) {
+        let v: i64 = 0;
+        if (i < 8) { v = (a >> (i * 8)) & 255; }
+        else { v = (b >> ((i - 8) * 8)) & 255; }
+        *((0x410800 + i) as *u8) = v as u8;
+        i = i + 1;
+    }
+}
+
+fn zpget_main() {
+    // Datos para las escrituras: "XX".
+    *((0x410C00) as *u8) = 88 as u8;
+    *((0x410C01) as *u8) = 88 as u8;
+    // "/etc/zon" "as/pz"
+    setname(0x6e6f7a2f6374652f, 0x7a702f7361);
+    line(0x736261, syscall(7, 64));
+    // "../../et" "c/zonas"
+    setname(0x74652f2e2e2f2e2e, 0x73616e6f7a2f63);
+    line(0x73746f64, syscall(7, 64));
+    // "etc/zona" "s/pz"
+    setname(0x616e6f7a2f637465, 0x7a702f73);
+    line(0x6c6572, syscall(7, 64));
+    // escrituras: "wabs", "wdots"
+    setname(0x6e6f7a2f6374652f, 0x7a702f7361);
+    line(0x73626177, syscall(6, 2));
+    setname(0x74652f2e2e2f2e2e, 0x73616e6f7a2f63);
+    line(0x73746f6477, syscall(6, 2));
+    // "f": el archivo del arranque anterior.
+    setname(0x66, 0);
+    let n: i64 = syscall(7, 64);
+    line(0x66, n);
+    // "dato"
+    tag(0x6f746164);
+    let i: i64 = 0;
+    while (i < n) {
+        let b: i64 = (*((0x410C00 + i) as *u8)) as i64;
+        emit(b & 255);
+        i = i + 1;
+    }
+    emit(10);
+    nlin = nlin + 1;
+    // "g" dentro de la raíz.
+    *((0x410C00) as *u8) = 111 as u8;
+    *((0x410C01) as *u8) = 107 as u8;
+    setname(0x67, 0);
+    line(0x77, syscall(6, 2));
+    // "lineas"
+    line(0x7361656e696c, nlin);
+}
+
+naked fn _start() {
+    zpget_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
