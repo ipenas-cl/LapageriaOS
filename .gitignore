@@ -24,6 +24,7 @@ src/kernel/copihue/tcpsnd_img.lap
 src/kernel/copihue/httpd_img.lap
 src/kernel/copihue/traza_img.lap
 src/kernel/copihue/dtz_img.lap
+src/kernel/copihue/dag_img.lap
 src/kernel/copihue/fork_img.lap
 src/kernel/copihue/fwait_img.lap
 src/kernel/copihue/fexec_img.lap

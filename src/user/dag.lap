@@ -1,0 +1,224 @@
+// dag: las agregaciones del trazador desde anillo 3 (DTRACE-02). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o dag.axe dag.lap
+//
+// `trace plant` lo escribe en la raíz como dag. Sabe dónde corre por la
+// syscall 23 op 4: la zona global recibe 21; una zona no global,
+// TRACE_E_DENIED (-70).
+//
+// En una zona (`zone boot` de un manifiesto con program=dag, syscalls=1,3,5):
+// las operaciones de agregación de la syscall 23 (op 9, cada clase, y op 10,
+// vaciar) dan -70 cada una, como las demás. Imprime `dag z <pid> ` y una
+// cadena de 1 (bien) y 0 (mal), y `dag z ok` si todo dio lo esperado. Sale
+// con exit(42).
+//
+// En la zona global (`exec dag`, con el maestro apagado para que sus propias
+// syscalls no muevan las cuentas): los bordes de las ops 9 y 10, cada uno con
+// su código (-22 argumento, -72 sonda inexistente, -71 zona inexistente, -73
+// sin datos). Imprime la foto que ve antes de vaciar:
+//
+//   dag g agg <suma por sonda> <suma por zona> <cuenta del histograma> <suma de cubos>
+//
+// para cotejarla con `trace agg`, vacía con op 10 y comprueba que todo quedó
+// en 0 (min y max: -73). Imprime `dag g ok` o `dag g bad <n>`.
+//
+// Sin cadenas: cada palabra es una constante de hasta 8 bytes.
+
+let nck: i64 = 0;
+let bad: i64 = 0;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say8(w: i64) {
+    let x: i64 = w;
+    while (x != 0) {
+        emit(x & 255);
+        x = x >> 8;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+// «dag z » o «dag g »
+fn head(m: i64) {
+    say8(0x20676164);
+    emit(m);
+    emit(32);
+}
+
+fn ck(c: i64) {
+    nck = nck + 1;
+    if (c != 0) { emit('1'); }
+    else {
+        emit('0');
+        if (bad == 0) { bad = nck; }
+    }
+}
+
+fn verdict(m: i64) {
+    emit(10);
+    head(m);
+    if (bad == 0) { say8(0x6b6f); }
+    else {
+        say8(0x646162);
+        emit(32);
+        put_num(bad);
+    }
+    emit(10);
+}
+
+fn agg(a: i64, b: i64) -> i64 {
+    return syscall(23, 9, a, b);
+}
+
+fn in_zone() {
+    let pid: i64 = syscall(3);
+    head('z');
+    put_num(pid);
+    emit(32);
+    ck(agg(0, 0) == 0 - 70);
+    ck(agg(1, 0) == 0 - 70);
+    ck(agg(2, 0) == 0 - 70);
+    ck(agg(3, 0) == 0 - 70);
+    ck(agg(4, 0) == 0 - 70);
+    ck(agg(5, 0) == 0 - 70);
+    ck(syscall(23, 10, 0, 0) == 0 - 70);
+    verdict('z');
+}
+
+fn c9(a: i64, b: i64, e: i64) {
+    ck(agg(a, b) == e);
+}
+
+// Suma de las cuentas por sonda (0..20), por zona (0..7) y de los 24 cubos.
+fn sum_probe() -> i64 {
+    let s: i64 = 0;
+    let i: i64 = 0;
+    while (i < 21) {
+        s = s + agg(0, i);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn sum_zone() -> i64 {
+    let s: i64 = 0;
+    let i: i64 = 0;
+    while (i < 8) {
+        s = s + agg(1, i);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn sum_hist() -> i64 {
+    let s: i64 = 0;
+    let i: i64 = 0;
+    while (i < 24) {
+        s = s + agg(4, i);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn in_global() {
+    head('g');
+    // Clase fuera de 0..5.
+    c9(6, 0, 0 - 22);
+    c9(0 - 1, 0, 0 - 22);
+    // Sonda: 0..20.
+    c9(0, 21, 0 - 72);
+    c9(0, 0 - 1, 0 - 72);
+    // Zona: 0..7.
+    c9(1, 8, 0 - 71);
+    c9(1, 0 - 1, 0 - 71);
+    // (sonda, zona).
+    c9(2, 21 << 8, 0 - 72);
+    c9(2, 8, 0 - 71);
+    c9(2, 0 - 1, 0 - 22);
+    // (syscall, zona): nr 0..64.
+    c9(3, 65 << 8, 0 - 22);
+    c9(3, (1 << 8) | 8, 0 - 71);
+    c9(3, 0 - 1, 0 - 22);
+    // Cubos 0..23.
+    c9(4, 24, 0 - 22);
+    c9(4, 0 - 1, 0 - 22);
+    // Resumen 0..7.
+    c9(5, 8, 0 - 22);
+    c9(5, 0 - 1, 0 - 22);
+    c9(5, 6, 24);
+    // La foto, para cotejarla con `trace agg` (el maestro está apagado).
+    let sp: i64 = sum_probe();
+    let sz: i64 = sum_zone();
+    let hn: i64 = agg(5, 0);
+    let hs: i64 = sum_hist();
+    ck(sp >= 0 && sz >= 0 && hn >= 0);
+    ck(hs == hn);
+    // min y max: con datos, min <= max; sin datos, -73.
+    if (hn > 0) { ck(agg(5, 2) >= 0 && agg(5, 2) <= agg(5, 3)); }
+    else { ck(agg(5, 2) == 0 - 73 && agg(5, 3) == 0 - 73); }
+    // Vaciar y ver todo en 0.
+    ck(syscall(23, 10, 0, 0) == 0);
+    ck(sum_probe() == 0);
+    ck(sum_zone() == 0);
+    ck(sum_hist() == 0);
+    ck(agg(5, 0) == 0);
+    ck(agg(5, 1) == 0);
+    ck(agg(5, 2) == 0 - 73);
+    ck(agg(5, 3) == 0 - 73);
+    ck(agg(5, 4) == 0);
+    ck(agg(2, (0 << 8) | 0) == 0);
+    ck(agg(3, (1 << 8) | 0) == 0);
+    // El resto de la syscall 23 sigue igual: 21 sondas.
+    ck(syscall(23, 4, 0, 0) == 21);
+    emit(10);
+    head('g');
+    say8(0x20676761);
+    put_num(sp);
+    emit(32);
+    put_num(sz);
+    emit(32);
+    put_num(hn);
+    emit(32);
+    put_num(hs);
+    verdict('g');
+}
+
+fn dag_main() {
+    if (syscall(23, 4, 0, 0) == 0 - 70) {
+        in_zone();
+        syscall(5, 42);
+    }
+    in_global();
+    syscall(5, 0);
+}
+
+naked fn _start() {
+    dag_main();
+    hlt();
+}

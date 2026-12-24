@@ -98,7 +98,7 @@ printf 'ok   kernel grande armado: relleno %s KiB, kernel.bin %s bytes (%s secto
 
 has() { tr -d '\r' < "$SERIAL" | grep -qx "$1"; }
 hasre() { tr -d '\r' < "$SERIAL" | grep -qE "$1"; }
-mon() { echo "$1" | socat - UNIX-CONNECT:"$MON" >/dev/null; }
+. "$(dirname "$0")/qemu_mon.sh"
 # wait_for <regex> <décimas de segundo>
 wait_for() {
     local i

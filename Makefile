@@ -20,6 +20,7 @@
 #   qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh).
 #   qemu-dtrace-test  Solo el trazador con filtros, maestro y negación por zona (tests/qemu_dtrace_test.sh).
 #   qemu-cow-test  Solo la copia en escritura de fork: refcount, cuota de zona y sin fugas (tests/qemu_cow_test.sh).
+#   qemu-dtrace2-test  Solo las agregaciones en vivo (trace agg) y la ráfaga de teclado (tests/qemu_dtrace2_test.sh).
 #   qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh).
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
@@ -211,6 +212,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/httpd_img.lap \
                      $(KERNEL_SRC)/copihue/traza_img.lap \
                      $(KERNEL_SRC)/copihue/dtz_img.lap \
+                     $(KERNEL_SRC)/copihue/dag_img.lap \
                      $(KERNEL_SRC)/copihue/udp.lap \
                      $(KERNEL_SRC)/copihue/tcp.lap \
                      $(KERNEL_SRC)/copihue/trace.lap \
@@ -219,7 +221,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-dtrace-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -674,6 +676,17 @@ $(DTZ_IMG): src/user/dtz.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 	scripts/chksizes.sh $(BUILD_DIR)/dtz.sizes entry=0x400000 data_at=0x401000
 	scripts/mkaxe.sh -a $(DTZ_AXE) $@ dtz_fill
 
+# DTRACE-02: dag, las agregaciones del trazador desde anillo 3 (ops 9 y 10 de la
+# syscall 23: bordes en la global, -70 en una zona). AXE2 del compilador;
+# `trace plant` lo escribe como dag y tests/qemu_dtrace2_test.sh lo corre.
+DAG_AXE = $(BUILD_DIR)/dag.axe
+DAG_IMG = $(KERNEL_SRC)/copihue/dag_img.lap
+
+$(DAG_IMG): src/user/dag.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(DAG_AXE) src/user/dag.lap > $(BUILD_DIR)/dag.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/dag.sizes entry=0x400000 data_at=0x401000
+	scripts/mkaxe.sh -a $(DAG_AXE) $@ dag_fill
+
 # UEFI (HR-01 stub, HR-02 cargador). Una aplicación EFI en Copihue
 # (src/uefi/loader.lap) envuelta en PE32+ por src/uefi/pe.asm. Lee kernel.bin de
 # la ESP, sale de los servicios de arranque y salta al kernel; ver
@@ -780,6 +793,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_burst_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_trace_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_dtrace_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_dtrace2_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zswitch_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_iso_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs2_test.sh $(OS_IMAGE)
@@ -925,6 +939,13 @@ qemu-trace-test: $(OS_IMAGE)
 qemu-dtrace-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_dtrace_test.sh $(OS_IMAGE)
 
+# Solo DTRACE-02: agregaciones en vivo (trace agg, hist, clear; filtros y
+# maestro; ops 9 y 10 de la syscall 23, -70 desde una zona) y la ráfaga de
+# entrada por el teclado PS/2 sin caracteres perdidos. Copias nuevas de imagen
+# y disco.
+qemu-dtrace2-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_dtrace2_test.sh $(OS_IMAGE)
+
 # Solo el cambio de zona en switch_to (OB-02). Usa una copia nueva del disco.
 qemu-zswitch-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zswitch_test.sh $(OS_IMAGE)
@@ -961,7 +982,7 @@ debug: $(OS_IMAGE) $(DATA_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/dtz_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap
+	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/dtz_img.lap $(KERNEL_SRC)/copihue/dag_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap
 
 help:
 	@echo "LapageriaOS $(VERSION) — kernel y arranque en Copihue $(COPIHUE_COMMIT)"
@@ -990,6 +1011,7 @@ help:
 	@echo "  make qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh)."
 	@echo "  make qemu-dtrace-test  Solo el trazador con filtros, maestro y negación por zona (tests/qemu_dtrace_test.sh)."
 	@echo "  make qemu-cow-test  Solo la copia en escritura de fork: refcount, cuota de zona y sin fugas (tests/qemu_cow_test.sh)."
+	@echo "  make qemu-dtrace2-test  Solo las agregaciones en vivo y la ráfaga de teclado sin pérdidas (tests/qemu_dtrace2_test.sh)."
 	@echo "  make qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh)."
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."

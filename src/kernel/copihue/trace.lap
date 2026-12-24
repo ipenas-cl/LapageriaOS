@@ -1,4 +1,4 @@
-// Trazas (OB-01, DTRACE-01), al estilo de una sonda estática. docs/trace.md.
+// Trazas (OB-01, DTRACE-01, DTRACE-02), al estilo de una sonda estática. docs/trace.md.
 //
 // Cada sonda tiene id, nombre, contador e indicador. El llamador solo compara
 // el indicador efectivo `tr_en[id]` antes de llamar a nada: apagada, no entra
@@ -99,6 +99,58 @@ let volatile tr_fe: i64 = 0;
 // Número leído por tr_parse_num (y máscara de tr_parse_evs).
 let tr_nv: i64 = 0;
 
+// ---- DTRACE-02: agregaciones en vivo -------------------------------
+// Tablas fijas en la .bss (sin asignación), escritas en trace_hit_z con el
+// anillo tomado (el mismo trace_lock, sin espera). Solo cuentan los eventos
+// que se grabaron: sonda elegida, maestro prendido y filtro pasado. Un evento
+// perdido por anidamiento (tr_nested) no llega aquí. Un clear del anillo
+// (`trace clear`, 23 op 2) NO las toca; se vacían solo con `trace agg clear`
+// (23 op 10). Ver docs/trace.md.
+//   agg_probe[sonda]               eventos grabados por sonda
+//   agg_zone[zona]                 eventos grabados por zona
+//   agg_pz[sonda * 8 + zona]       matriz (sonda, zona)
+//   agg_sysz[nr * 8 + zona]        sys-enter por (syscall, zona); nr 0..63, y
+//                                  la fila TR_NSYS (64) junta las nr >= 64 o < 0
+//   agg_zbad                       eventos con una zona fuera de 0..7 (no van a
+//                                  ninguna tabla por zona)
+// Histograma de latencia de syscalls (sys-enter -> sys-exit, delta de rdtsc,
+// por ranura de proceso). Cubo 0 = [0, 2), cubo b = [2^b, 2^(b+1)) para
+// b = 1..22, cubo 23 = [2^23, infinito). En cada sys-enter grabado la ranura
+// cur_i guarda tsc, pid, nr y generación, con su bandera agg_pv[ranura] = 1
+// (nunca tsc == 0 como "no hay"). Un sys-exit grabado con la bandera en 1, el
+// mismo pid, el mismo nr y la misma generación suma al histograma y baja la
+// bandera; si no, cuenta en agg_h_unm (sin pareja). La generación agg_pgen
+// sube al cambiar sondas, maestro o filtro, y en `trace agg clear`: una
+// entrada de antes del cambio no se empareja con una salida de después.
+// min y max solo valen con agg_h_n > 0 (la cuenta es la bandera, no un valor
+// especial); un delta negativo (no debería pasar) cuenta en agg_h_neg.
+const TR_NZONE = 8;
+const TR_NSYS = 64;
+const TR_NHIST = 24;
+// Sin datos: min o max del histograma vacío (23 op 9 clase 5).
+const TRACE_E_EMPTY = -73;
+let agg_probe: [i64; TR_NPROBE];
+let agg_zone: [i64; TR_NZONE];
+let agg_pz: [i64; TR_NPROBE * TR_NZONE];
+let agg_sysz: [i64; (TR_NSYS + 1) * TR_NZONE];
+let volatile agg_zbad: i64 = 0;
+let agg_hist: [i64; TR_NHIST];
+let volatile agg_h_n: i64 = 0;
+let volatile agg_h_sum: i64 = 0;
+let volatile agg_h_min: i64 = 0;
+let volatile agg_h_max: i64 = 0;
+let volatile agg_h_unm: i64 = 0;
+let volatile agg_h_neg: i64 = 0;
+let agg_pv: [i64; NPROC];
+let agg_ptsc: [i64; NPROC];
+let agg_ppid: [i64; NPROC];
+let agg_pnr: [i64; NPROC];
+let agg_pg: [i64; NPROC];
+let volatile agg_pgen: i64 = 0;
+// Copia de trabajo de `trace agg`, hecha con el anillo tomado:
+// 21 + 8 + 168 + 520 + 1 = 718.
+let agg_show: [i64; 720];
+
 fn trace_save_if() {
     tr_fl_tmp = irq_save() as i64;
 }
@@ -160,7 +212,142 @@ fn tr_recompute() -> i64 {
         if (tr_on != 0 && tr_want[i] != 0) { tr_en[i] = 1; } else { tr_en[i] = 0; }
         i = i + 1;
     }
+    // DTRACE-02: las entradas pendientes de antes del cambio ya no se emparejan.
+    agg_pgen = agg_pgen + 1;
     return 0;
+}
+
+// Cubo log2 del delta d >= 0: 0 para [0, 2), b para [2^b, 2^(b+1)), y el
+// último para todo lo de 2^(TR_NHIST-1) en adelante.
+fn agg_bucket(d: i64) -> i64 {
+    let b = 0;
+    let v = d;
+    while (v >= 2 && b < TR_NHIST - 1) {
+        v = v >> 1;
+        b = b + 1;
+    }
+    return b;
+}
+
+// Suma un evento grabado a las agregaciones. Con el anillo tomado, desde
+// trace_hit_z; t es la misma marca de ciclos del registro.
+fn agg_note(id: i64, pid: i64, zone: i64, a0: i64, t: i64) -> i64 {
+    agg_probe[id] = agg_probe[id] + 1;
+    if (zone >= 0 && zone < TR_NZONE) {
+        agg_zone[zone] = agg_zone[zone] + 1;
+        agg_pz[id * TR_NZONE + zone] = agg_pz[id * TR_NZONE + zone] + 1;
+        if (id == 0) {
+            let nr = a0;
+            if (nr < 0 || nr >= TR_NSYS) { nr = TR_NSYS; }
+            agg_sysz[nr * TR_NZONE + zone] = agg_sysz[nr * TR_NZONE + zone] + 1;
+        }
+    } else {
+        agg_zbad = agg_zbad + 1;
+    }
+    if (id != 0 && id != 1) { return 0; }
+    let s = cur_i;
+    if (s < 0 || s >= NPROC) { return 0; }
+    if (id == 0) {
+        agg_ptsc[s] = t;
+        agg_ppid[s] = pid;
+        agg_pnr[s] = a0;
+        agg_pg[s] = agg_pgen;
+        agg_pv[s] = 1;
+        return 0;
+    }
+    if (agg_pv[s] != 1 || agg_ppid[s] != pid || agg_pnr[s] != a0 || agg_pg[s] != agg_pgen) {
+        agg_h_unm = agg_h_unm + 1;
+        return 0;
+    }
+    agg_pv[s] = 0;
+    let d = t - agg_ptsc[s];
+    if (d < 0) {
+        agg_h_neg = agg_h_neg + 1;
+        return 0;
+    }
+    let b = agg_bucket(d);
+    agg_hist[b] = agg_hist[b] + 1;
+    if (agg_h_n == 0 || d < agg_h_min) { agg_h_min = d; }
+    if (agg_h_n == 0 || d > agg_h_max) { agg_h_max = d; }
+    agg_h_n = agg_h_n + 1;
+    agg_h_sum = agg_h_sum + d;
+    return 0;
+}
+
+// Vacía las agregaciones (no el anillo). 0, o -16 si el anillo está tomado.
+fn agg_reset() -> i64 {
+    if (trace_lock() == 0) { return 0 - 16; }
+    let i = 0;
+    while (i < TR_NPROBE * TR_NZONE) { agg_pz[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < (TR_NSYS + 1) * TR_NZONE) { agg_sysz[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < TR_NPROBE) { agg_probe[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < TR_NZONE) { agg_zone[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < TR_NHIST) { agg_hist[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < NPROC) { agg_pv[i] = 0; i = i + 1; }
+    agg_zbad = 0;
+    agg_h_n = 0;
+    agg_h_sum = 0;
+    agg_h_min = 0;
+    agg_h_max = 0;
+    agg_h_unm = 0;
+    agg_h_neg = 0;
+    agg_pgen = agg_pgen + 1;
+    trace_unlock();
+    return 0;
+}
+
+// 23 op 9: una celda de las agregaciones. clase a, índice b:
+//   0 sonda       b = sonda (0..20)                     o TRACE_E_NOPROBE
+//   1 zona        b = zona (0..7)                       o TRACE_E_NOZONE
+//   2 sonda/zona  b = (sonda << 8) | zona               -72 / -71; b < 0: -22
+//   3 syscall     b = (nr << 8) | zona, nr 0..64 (64 = las demás)  -22 / -71
+//   4 cubo        b = 0..23                             o -22
+//   5 resumen     b = 0 cuenta, 1 suma, 2 min, 3 max, 4 sin pareja, 5 negativos,
+//                 6 cubos (24), 7 zona fuera de rango; min y max con el
+//                 histograma vacío: TRACE_E_EMPTY (-73). Otro b: -22.
+// Otra clase: -22. -16 si el anillo está tomado.
+fn agg_get(a: i64, b: i64) -> i64 {
+    if (a < 0 || a > 5) { return 0 - 22; }
+    if (a == 0 && (b < 0 || b >= TR_NPROBE)) { return TRACE_E_NOPROBE; }
+    if (a == 1 && (b < 0 || b >= TR_NZONE)) { return TRACE_E_NOZONE; }
+    if (a == 2) {
+        if (b < 0) { return 0 - 22; }
+        if ((b >> 8) >= TR_NPROBE) { return TRACE_E_NOPROBE; }
+        if ((b & 255) >= TR_NZONE) { return TRACE_E_NOZONE; }
+    }
+    if (a == 3) {
+        if (b < 0 || (b >> 8) > TR_NSYS) { return 0 - 22; }
+        if ((b & 255) >= TR_NZONE) { return TRACE_E_NOZONE; }
+    }
+    if (a == 4 && (b < 0 || b >= TR_NHIST)) { return 0 - 22; }
+    if (a == 5 && (b < 0 || b > 7)) { return 0 - 22; }
+    if (a == 5 && b == 6) { return TR_NHIST; }
+    if (trace_lock() == 0) { return 0 - 16; }
+    let r = 0;
+    if (a == 0) { r = agg_probe[b]; }
+    if (a == 1) { r = agg_zone[b]; }
+    if (a == 2) { r = agg_pz[(b >> 8) * TR_NZONE + (b & 255)]; }
+    if (a == 3) { r = agg_sysz[(b >> 8) * TR_NZONE + (b & 255)]; }
+    if (a == 4) { r = agg_hist[b]; }
+    if (a == 5) {
+        if (b == 0) { r = agg_h_n; }
+        if (b == 1) { r = agg_h_sum; }
+        if (b == 2 || b == 3) {
+            if (agg_h_n == 0) { r = TRACE_E_EMPTY; }
+            else if (b == 2) { r = agg_h_min; }
+            else { r = agg_h_max; }
+        }
+        if (b == 4) { r = agg_h_unm; }
+        if (b == 5) { r = agg_h_neg; }
+        if (b == 7) { r = agg_zbad; }
+    }
+    trace_unlock();
+    return r;
 }
 
 // Interruptor maestro: 0 o 1; otro valor, -22.
@@ -215,6 +402,8 @@ fn tr_filter_set(kind: i64, v: i64) -> i64 {
         tr_fe = v;
         tr_fe_on = 1;
     }
+    // DTRACE-02: una entrada grabada con el filtro de antes no se empareja.
+    agg_pgen = agg_pgen + 1;
     trace_unlock();
     return 0;
 }
@@ -238,10 +427,12 @@ fn trace_hit_z(id: i64, pid: i64, zone: i64, a0: i64, a1: i64) -> i64 {
     e->zone = zone;
     e->a0 = a0;
     e->a1 = a1;
-    e->tsc = rdtsc() as i64;
+    let t = rdtsc() as i64;
+    e->tsc = t;
     tr_total = tr_total + 1;
     if (tr_used < TR_RING) { tr_used = tr_used + 1; }
     else { tr_dropped = tr_dropped + 1; }
+    agg_note(id, pid, zone, a0, t);
     trace_unlock();
     return 0;
 }
@@ -388,6 +579,7 @@ fn tr_slug(c: i64) -> *u8 {
     if (c == TRACE_E_NOZONE) { return "zona-inexistente"; }
     if (c == TRACE_E_NOPROBE) { return "sonda-inexistente"; }
     if (c == TRACE_E_DENIED) { return "negado"; }
+    if (c == TRACE_E_EMPTY) { return "sin-datos"; }
     return "?";
 }
 
@@ -759,8 +951,11 @@ fn trace_set(on: i64) -> i64 {
 //   6 maestro a = 0 apaga, 1 prende                  -> 0
 //   7 filtro  a = 0 quita todos, 1 zona b, 2 pid b, 3 máscara de sondas b -> 0
 //   8 estado  a = campo (tr_stat_field)              -> valor
+//   9 agregación  a = clase, b = índice (agg_get)    -> cuenta (>= 0)  DTRACE-02
+//  10 vaciar agregaciones (no el anillo)             -> 0              DTRACE-02
 // Errores: -22 argumento u operación, -14 puntero, -16 anillo tomado,
-// TRACE_E_NOPROBE, TRACE_E_NOZONE; desde otra zona, TRACE_E_DENIED.
+// TRACE_E_NOPROBE, TRACE_E_NOZONE, TRACE_E_EMPTY (min/max sin datos); desde
+// otra zona, TRACE_E_DENIED (también las 9 y 10).
 fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
     if (zone_caller() != 0) { return TRACE_E_DENIED; }
     if (op == 0) {
@@ -794,6 +989,8 @@ fn trace_sys_ctl(op: i64, a: i64, b: i64) -> i64 {
     if (op == 6) { return tr_master(a); }
     if (op == 7) { return tr_filter_set(a, b); }
     if (op == 8) { return tr_stat_field(a); }
+    if (op == 9) { return agg_get(a, b); }
+    if (op == 10) { return agg_reset(); }
     if (op == 5) {
         if (a < 0 || a >= TR_NPROBE) { return TRACE_E_NOPROBE; }
         if (uptr_range_ok(b, 16, 1) == 0) { return 0 - 14; }
@@ -893,6 +1090,11 @@ fn trace_plant() -> i64 {
     if (n < 33 || n > 65568) { return exec_fail(9); }
     r = fs_write("dtz", exec_buf, n);
     if (r != 0) { return exec_fail(r); }
+    // DTRACE-02: dag (src/user/dag.lap, tests/qemu_dtrace2_test.sh).
+    n = dag_fill(exec_buf);
+    if (n < 33 || n > 65568) { return exec_fail(9); }
+    r = fs_write("dag", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
     puts("trace plant ok\n");
     return 0;
 }
@@ -984,8 +1186,159 @@ fn cmd_traza() -> i64 {
     return exec_run();
 }
 
+// ---- DTRACE-02: trace agg -----------------------------------------
+// Las tablas se copian a agg_show con el anillo tomado y se imprimen con el
+// anillo libre: lo impreso es una foto coherente (las sumas cuadran).
+
+// trace agg: conteos por sonda (las 21) y por zona (las 8), y las celdas no
+// vacías de (sonda, zona) y de (syscall, zona).
+//   trace agg begin
+//   agg probe <sonda> <n>             (21 líneas, en orden de id)
+//   agg zone <z> <n>                  (8 líneas, 0..7)
+//   agg pz <sonda> <z> <n>            (solo n > 0)
+//   agg sys <nr|other> <z> <n>        (sys-enter por syscall y zona; solo n > 0)
+//   trace agg end probes=<suma> zones=<suma> zbad=<n>
+fn trace_agg_show() -> i64 {
+    if (trace_lock() == 0) { return tr_fail(0 - 16); }
+    let i = 0;
+    while (i < TR_NPROBE) { agg_show[i] = agg_probe[i]; i = i + 1; }
+    i = 0;
+    while (i < TR_NZONE) { agg_show[TR_NPROBE + i] = agg_zone[i]; i = i + 1; }
+    i = 0;
+    while (i < TR_NPROBE * TR_NZONE) { agg_show[TR_NPROBE + TR_NZONE + i] = agg_pz[i]; i = i + 1; }
+    let so = TR_NPROBE + TR_NZONE + TR_NPROBE * TR_NZONE;
+    i = 0;
+    while (i < (TR_NSYS + 1) * TR_NZONE) { agg_show[so + i] = agg_sysz[i]; i = i + 1; }
+    let zbad = agg_zbad;
+    trace_unlock();
+    puts("trace agg begin\n");
+    let sp = 0;
+    i = 0;
+    while (i < TR_NPROBE) {
+        puts("agg probe ");
+        puts(tr_name(i));
+        putc(32);
+        put_int(agg_show[i]);
+        putc(10);
+        sp = sp + agg_show[i];
+        i = i + 1;
+    }
+    let sz = 0;
+    i = 0;
+    while (i < TR_NZONE) {
+        puts("agg zone ");
+        put_int(i);
+        putc(32);
+        put_int(agg_show[TR_NPROBE + i]);
+        putc(10);
+        sz = sz + agg_show[TR_NPROBE + i];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < TR_NPROBE * TR_NZONE) {
+        let v = agg_show[TR_NPROBE + TR_NZONE + i];
+        if (v != 0) {
+            puts("agg pz ");
+            puts(tr_name(i / TR_NZONE));
+            putc(32);
+            put_int(i % TR_NZONE);
+            putc(32);
+            put_int(v);
+            putc(10);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < (TR_NSYS + 1) * TR_NZONE) {
+        let v = agg_show[so + i];
+        if (v != 0) {
+            puts("agg sys ");
+            if (i / TR_NZONE == TR_NSYS) { puts("other"); } else { put_int(i / TR_NZONE); }
+            putc(32);
+            put_int(i % TR_NZONE);
+            putc(32);
+            put_int(v);
+            putc(10);
+        }
+        i = i + 1;
+    }
+    puts("trace agg end probes=");
+    put_int(sp);
+    puts(" zones=");
+    put_int(sz);
+    puts(" zbad=");
+    put_int(zbad);
+    putc(10);
+    return 0;
+}
+
+// trace agg hist: el histograma log2 de la latencia de syscalls (ciclos).
+//   trace agg hist n=<n> sum=<s> min=<m|-> max=<M|-> unmatched=<u> neg=<g>
+//   hist <b> [<desde>,<hasta>) <n>    (los 24 cubos; el último es [8388608,inf))
+//   trace agg hist end
+fn trace_agg_hist() -> i64 {
+    if (trace_lock() == 0) { return tr_fail(0 - 16); }
+    let i = 0;
+    while (i < TR_NHIST) { agg_show[i] = agg_hist[i]; i = i + 1; }
+    let n = agg_h_n;
+    let sum = agg_h_sum;
+    let mn = agg_h_min;
+    let mx = agg_h_max;
+    let unm = agg_h_unm;
+    let neg = agg_h_neg;
+    trace_unlock();
+    puts("trace agg hist n=");
+    put_int(n);
+    puts(" sum=");
+    put_int(sum);
+    puts(" min=");
+    if (n > 0) { put_int(mn); } else { putc('-'); }
+    puts(" max=");
+    if (n > 0) { put_int(mx); } else { putc('-'); }
+    puts(" unmatched=");
+    put_int(unm);
+    puts(" neg=");
+    put_int(neg);
+    putc(10);
+    i = 0;
+    while (i < TR_NHIST) {
+        puts("hist ");
+        put_int(i);
+        puts(" [");
+        if (i == 0) { putc('0'); } else { put_int(1 << i); }
+        putc(',');
+        if (i == TR_NHIST - 1) { puts("inf"); } else { put_int(1 << (i + 1)); }
+        puts(") ");
+        put_int(agg_show[i]);
+        putc(10);
+        i = i + 1;
+    }
+    puts("trace agg hist end\n");
+    return 0;
+}
+
+// trace agg [hist | clear]
+fn trace_agg(pos: i64) -> i64 {
+    pos = tr_word_at(pos);
+    let w = tr_word[0];
+    let hist = tr_is("hist");
+    let clear = tr_is("clear");
+    while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
+    if (pos < line_len) { return tr_fail(0 - 22); }
+    if (w == 0) { return trace_agg_show(); }
+    if (hist != 0) { return trace_agg_hist(); }
+    if (clear != 0) {
+        let r = agg_reset();
+        if (r != 0) { return tr_fail(r); }
+        puts("trace agg clear\n");
+        return 0;
+    }
+    return tr_fail(0 - 22);
+}
+
 // trace [ls | count | clear | plant | stat | dump [n] | on [sonda] |
-//        off [sonda] | filter [off | zone <n> | pid <n> | ev <s,s,...>]]
+//        off [sonda] | filter [off | zone <n> | pid <n> | ev <s,s,...>] |
+//        agg [hist | clear]]
 fn cmd_trace() -> i64 {
     if (trace_layout() == 0) {
         puts("trace layout\n");
@@ -998,6 +1351,7 @@ fn cmd_trace() -> i64 {
     if (tr_is("plant") != 0) { return trace_plant(); }
     if (tr_is("stat") != 0) { return trace_stat(); }
     if (tr_is("filter") != 0) { return trace_filter(pos); }
+    if (tr_is("agg") != 0) { return trace_agg(pos); }
     if (tr_is("dump") != 0) {
         while (pos < line_len && line[pos] == 32) { pos = pos + 1; }
         if (pos >= line_len) { return trace_dump(0); }

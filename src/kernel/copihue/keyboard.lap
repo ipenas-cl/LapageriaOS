@@ -5,6 +5,11 @@ let kbd_buf: [u8; 128];
 let volatile kbd_head: i64 = 0;
 let volatile kbd_tail: i64 = 0;
 let volatile kbd_irqs: i64 = 0;
+// DTRACE-02: caracteres que entraron a la cola y caracteres perdidos porque
+// la cola estaba llena. Antes un kbd_push con la cola llena tiraba la tecla
+// sin dejar rastro; ahora cuenta en kbd_lost (el comando `irqs` los imprime).
+let volatile kbd_chars: i64 = 0;
+let volatile kbd_lost: i64 = 0;
 let kbd_shift: i64 = 0;
 let kbd_ext: i64 = 0;
 
@@ -44,6 +49,9 @@ fn kbd_push(c: i64) -> i64 {
     if (next != kbd_tail) {
         kbd_buf[kbd_head] = c as u8;
         kbd_head = next;
+        kbd_chars = kbd_chars + 1;
+    } else {
+        kbd_lost = kbd_lost + 1;
     }
     return 0;
 }

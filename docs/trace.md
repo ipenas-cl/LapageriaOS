@@ -1,15 +1,18 @@
-# Trazas (OB-01, DTRACE-01)
+# Trazas (OB-01, DTRACE-01, DTRACE-02)
 
 Veintiuna sondas estáticas, un anillo fijo de 1024 registros en memoria con
-filtros que actúan **antes de grabar**, un interruptor maestro, el comando
-`trace` del shell, dos syscalls (23 y 24) que solo la zona global puede usar y
-un programa de usuario, `traza`. No hay asignación en el camino de la sonda y
-no se agregó `asm()`.
+filtros que actúan **antes de grabar**, un interruptor maestro, agregaciones en
+vivo (conteos por sonda y por zona, matriz sonda/zona, syscalls por zona e
+histograma log2 de latencia de syscalls), el comando `trace` del shell, dos
+syscalls (23 y 24) que solo la zona global puede usar y un programa de usuario,
+`traza`. No hay asignación en el camino de la sonda y no se agregó `asm()`.
 
 DTRACE-01 es la primera etapa de una observabilidad al estilo de DTrace sobre
 lo que ya hacía OB-01: el mismo anillo (más grande), las mismas sondas (una
 más) y las mismas syscalls (con operaciones nuevas). No hay un segundo anillo
-ni otro juego de syscalls.
+ni otro juego de syscalls. DTRACE-02 agrega las agregaciones (ver
+«Agregaciones en vivo»), también sin syscalls nuevas: dos operaciones más de
+la 23.
 
 ## Modelo
 
@@ -178,7 +181,11 @@ trace on                 prende el interruptor maestro (con las sondas elegidas)
 trace off                lo apaga
 trace on <sonda>         elige una sonda (con el maestro prendido, graba enseguida)
 trace off <sonda>        la deja
-trace clear              vacía el anillo y los contadores (rec, dropped, nested, filtered, por sonda)
+trace clear              vacía el anillo y los contadores (rec, dropped, nested, filtered, por sonda);
+                         NO toca las agregaciones
+trace agg                agregaciones: por sonda, por zona, (sonda, zona), (syscall, zona)
+trace agg hist           histograma log2 de la latencia de syscalls (ciclos de rdtsc)
+trace agg clear          vacía las agregaciones; NO toca el anillo ni sus contadores
 trace stat               una línea con el estado
 trace filter             muestra el filtro
 trace filter off         quita los tres filtros
@@ -188,7 +195,7 @@ trace filter ev <sonda,sonda,...>   solo esos tipos (sin espacios)
 trace dump               todo lo que hay, del más viejo al más nuevo
 trace dump <n>           los últimos n
 trace count              contador por sonda
-trace plant              escribe los programas traza y dtz en el disco
+trace plant              escribe los programas traza, dtz y dag en el disco
 ```
 
 `trace stat`:
@@ -225,6 +232,83 @@ Errores del comando (no cambian nada), `trace fail <código> <nombre>`:
 | -71 | `zona-inexistente` | `trace filter zone` fuera de 0..7 (incluido negativo) o de una zona sin crear |
 | -72 | `sonda-inexistente` | un nombre de la lista que no es una sonda |
 | -16 | `ocupado` | el anillo estaba tomado (no pasa desde el shell salvo un error del kernel) |
+
+`trace agg <otra cosa>` o con algo después (`trace agg hist x`, `trace agg
+clear x`) es `trace fail -22 argumento`.
+
+## Agregaciones en vivo (DTRACE-02)
+
+Tablas fijas en la `.bss` (sin asignación), escritas dentro de `trace_hit_z`
+con el anillo tomado: el mismo `trace_lock` rápido y sin espera que el anillo.
+Solo cuentan los eventos **que se grabaron**: sonda elegida, maestro prendido
+y filtro pasado. Lo que el filtro descarta (`filtered`) o se pierde por
+anidamiento (`nested`) no suma. Con `trace off`, nada se mueve. Un registro
+pisado por desborde (`dropped`) sí quedó contado: las agregaciones no tienen
+tope, el anillo sí.
+
+| Tabla | Tamaño | Qué cuenta |
+|---|---|---|
+| `agg_probe[sonda]` | 21 | eventos grabados por sonda |
+| `agg_zone[zona]` | 8 | eventos grabados por zona |
+| `agg_pz[sonda * 8 + zona]` | 21 × 8 | matriz (sonda, zona) |
+| `agg_sysz[nr * 8 + zona]` | 65 × 8 | `sys-enter` por (syscall, zona); la fila 64 (`other`) junta nr < 0 y nr ≥ 64 |
+| `agg_zbad` | 1 | eventos con zona fuera de 0..7 (no van a ninguna tabla por zona) |
+| `agg_hist[cubo]` | 24 | latencia de syscalls, ver abajo |
+
+**Histograma de latencia.** Por ranura de proceso (`cur_i`, 8 ranuras), cada
+`sys-enter` grabado guarda la marca de ciclos (`rdtsc`, la misma del
+registro), el pid, el número de syscall y la generación, y pone la bandera
+`agg_pv[ranura] = 1`. Nunca se usa `tsc == 0` como «no hay pendiente»: la
+bandera es explícita. Un `sys-exit` grabado con la bandera en 1, el mismo pid,
+el mismo nr y la misma generación suma `delta = tsc(salida) - tsc(entrada)` al
+cubo log2 y baja la bandera; si no hay pareja suma `unmatched`. La generación
+sube al cambiar sondas, maestro o filtro y en `trace agg clear`: una entrada de
+antes del cambio no se empareja con una salida de después. Cubo 0 = [0, 2),
+cubo b = [2^b, 2^(b+1)) para b = 1..22, cubo 23 = [8388608, inf). `min` y `max`
+solo valen con `n > 0` (la cuenta es la bandera). Un delta negativo (no debería
+pasar con un solo CPU) cuenta en `neg`, no en un cubo. `exit` (5) y `yield` (4)
+no tienen `sys-exit`: su entrada queda pendiente y la pisa la próxima.
+
+Respeto de filtros: con `trace filter ev sys-exit` no se graba ningún
+`sys-enter`, así que no hay pares: `n=0` y `unmatched` = los `sys-exit`. Con un
+filtro de zona o de pid, el histograma es el de los pares de esa zona o pid.
+
+**Qué vacía qué.** `trace clear` (y la 23 op 2) vacía **solo el anillo** y sus
+contadores (`rec`, `dropped`, `nested`, `filtered`, el contador por sonda de
+`trace ls`/`trace count`); las agregaciones siguen. `trace agg clear` (y la 23
+op 10) vacía **solo las agregaciones** y las entradas pendientes; el anillo y
+`trace stat` quedan iguales.
+
+`trace agg` (foto coherente: las tablas se copian con el anillo tomado y se
+imprimen con el anillo libre):
+
+```
+trace agg begin
+agg probe <sonda> <n>           21 líneas, en orden de id
+agg zone <z> <n>                8 líneas, 0..7
+agg pz <sonda> <z> <n>          (sonda, zona) con n > 0
+agg sys <nr|other> <z> <n>      (syscall, zona) con n > 0: sys-enter de nr en la zona z
+trace agg end probes=<suma> zones=<suma> zbad=<n>
+```
+
+`trace agg hist`:
+
+```
+trace agg hist n=<n> sum=<s> min=<m|-> max=<M|-> unmatched=<u> neg=<g>
+hist 0 [0,2) <n>
+hist 1 [2,4) <n>
+...
+hist 22 [4194304,8388608) <n>
+hist 23 [8388608,inf) <n>
+trace agg hist end
+```
+
+Una corrida de `dag` en una zona (`tests/qemu_dtrace2_test.sh`, (b)) dejó
+`trace agg hist n=34 sum=4282000 min=0 max=2134000 unmatched=0 neg=0`.
+
+Sin datos: `trace agg hist n=0 sum=0 min=- max=- unmatched=0 neg=0`. En QEMU
+con TCG la marca de ciclos avanza de a saltos, por eso hay deltas de 0 y
+múltiplos de 1000.
 
 `trace dump <n>` con n mayor que los que hay (por enorme que sea: más de 12
 cifras se toma como 10^12) da todos. `trace on <sonda>` con una sonda que no
@@ -271,6 +355,22 @@ kernel.
 | 6 | interruptor maestro: `a` = 1 prende, 0 apaga | 0 |
 | 7 | filtro: `a` = 0 quita todos, 1 zona `b`, 2 pid `b`, 3 máscara de sondas `b` | 0 |
 | 8 | campo `a` del estado: 0 maestro, 1 rec, 2 dropped, 3 nested, 4 filtered, 5 usados, 6 capacidad, 7 sondas elegidas (máscara), 8 banderas de filtro (1 zona, 2 pid, 4 sondas), 9 zona, 10 pid, 11 máscara | valor |
+| 9 | DTRACE-02: una celda de las agregaciones, clase `a`, índice `b` (tabla de abajo) | cuenta (≥ 0) |
+| 10 | DTRACE-02: vacía las agregaciones (no el anillo) | 0 |
+
+Clases de la op 9:
+
+| `a` | `b` | Devuelve | Error |
+|---|---|---|---|
+| 0 | sonda 0..20 | `agg_probe[b]` | -72 fuera de rango (incluido negativo) |
+| 1 | zona 0..7 | `agg_zone[b]` | -71 fuera de rango (incluido negativo) |
+| 2 | `(sonda << 8) \| zona` | celda (sonda, zona) | -72 sonda ≥ 21, -71 zona ≥ 8, -22 `b` negativo |
+| 3 | `(nr << 8) \| zona`, nr 0..64 (64 = las demás) | `sys-enter` de nr en la zona | -22 nr > 64 o `b` negativo, -71 zona ≥ 8 |
+| 4 | cubo 0..23 | `agg_hist[b]` | -22 |
+| 5 | 0 n, 1 sum, 2 min, 3 max, 4 unmatched, 5 neg, 6 cubos (24), 7 zbad | valor | -22 fuera de 0..7; min y max con `n = 0`: -73 `TRACE_E_EMPTY` |
+
+Otra clase es -22. Una cuenta nunca es negativa, así que no se confunde con un
+error; «sin datos» (-73) es un código propio, no un 0.
 
 `24 trace_read(buf, max, sel)`: copia a `buf` hasta `max` (1..32) registros,
 los más nuevos que pasan el selector `sel`, del más viejo al más nuevo. Son 7
@@ -282,7 +382,8 @@ Errores de las dos:
 
 | Código | Cuándo |
 |---|---|
-| -70 `TRACE_E_DENIED` | la llama una zona que no es la global (negación) |
+| -70 `TRACE_E_DENIED` | la llama una zona que no es la global (negación), también en las ops 9 y 10 |
+| -73 `TRACE_E_EMPTY` | op 9 clase 5, min o max con el histograma vacío (sin datos) |
 | -72 `TRACE_E_NOPROBE` | sonda fuera de 0..20 (op 0, 1, 5; máscara con bits de más o negativa en op 7; sonda del selector mayor que 21 en la 24) |
 | -71 `TRACE_E_NOZONE` | zona fuera de 0..7 o sin crear (op 7 tipo 1); zona del selector mayor que 8 en la 24 |
 | -22 | argumento: op desconocida, maestro que no es 0 o 1, campo de estado fuera de 0..11, tipo de filtro fuera de 0..3, pid negativo, máscara 0, `max` fuera de 1..32, `sel` negativo o con bits sobre el 39 |
@@ -322,6 +423,17 @@ estado: `dtz g ok`. En una zona (un manifiesto con `program=dtz` y
 -70, con su búfer intacto, y `exit(42)`): `dtz z <pid> 11111111` y `dtz z ok`.
 `tests/qemu_dtrace_test.sh` compara eso con lo que quedó en el anillo.
 
+## `dag` (programa de prueba, DTRACE-02)
+
+`src/user/dag.lap` (AXE2 del compilador; `trace plant` lo escribe). En una
+zona (un manifiesto con `program=dag` y `syscalls=1,3,5`) llama la 23 op 9 con
+cada clase y la op 10: las siete tienen que dar -70, `dag z <pid> 1111111` y
+`dag z ok`, y las agregaciones no se vacían. En la zona global (`exec dag`, con
+el maestro apagado para que sus syscalls no muevan las cuentas) prueba los
+bordes de las ops 9 y 10 (-22, -71, -72, -73), imprime su foto `dag g agg
+<suma por sonda> <suma por zona> <n> <suma de cubos>` (la prueba la compara
+con `trace agg`), vacía con op 10 y comprueba todo en 0: `dag g ok`.
+
 ## Costo de una sonda apagada
 
 Se midió antes de OB-01, con 11 sondas, en QEMU 8.2.2, con el PIT a 100 Hz.
@@ -335,6 +447,7 @@ siendo un `i64` por sonda; el maestro está adentro) y no se volvió a medir.
 | Prueba | Qué |
 |---|---|
 | `tests/qemu_dtrace_test.sh` (`make qemu-dtrace-test`, también en `make qemu-test`) | DTRACE-01: estado inicial, un programa en una zona con sus syscalls, pid, zona y retornos reales, switch, zone-state (create, boot, exited, halt, cpu-stopped, destroy), filtros por zona, tipo y pid antes de grabar, desborde (`dropped`, 1024 completas y en orden), bordes del comando y de las syscalls, negación desde una zona |
+| `tests/qemu_dtrace2_test.sh` (`make qemu-dtrace2-test`, también en `make qemu-test`) | DTRACE-02: agregaciones vacías al arrancar; `trace agg` = el anillo celda por celda (sonda, zona, sonda/zona, syscall/zona) y `trace agg hist` = el histograma que sale de emparejar el dump, cubo por cubo; `trace clear` no vacía las agregaciones y `trace agg clear` no vacía el anillo; maestro apagado y filtros de zona, pid y sonda; ops 9 y 10 con -70 desde una zona y sus bordes en la global; ráfaga de entrada por PS/2 sin caracteres perdidos y desborde de la cola contado (`kbd_lost`) |
 | `tests/qemu_trace_test.sh` | OB-01: `traza` contra los contadores propios del kernel (syscalls, filtros al leer, teclado, anillo, rdtsc, UDP, TCP, zonas) |
 | `tests/qemu_shell_test.sh` | líneas `trace counters`, `trace syscall`, `trace off`, `trace overflow` |
 | `tests/qemu_zswitch_test.sh` | `switch` y `zone-switch` con dos procesos de zonas distintas (`zone pair`) |
@@ -342,9 +455,12 @@ siendo un `i64` por sonda; el maestro está adentro) y no se volvió a medir.
 
 ## Qué queda fuera
 
-- Predicados y acciones al estilo D (`/pid == 3/ { ... }`), agregaciones
-  (`count()`, `quantize()`), variables, especulaciones: el filtro es una
-  conjunción fija de zona, pid y tipo.
+- Predicados y acciones al estilo D (`/pid == 3/ { ... }`), agregaciones con
+  claves arbitrarias (`@[execname] = count()`), variables, especulaciones: el
+  filtro es una conjunción fija de zona, pid y tipo, y las agregaciones de
+  DTRACE-02 son tablas fijas (sonda, zona, syscall y un `quantize()` de la
+  latencia de syscalls). No hay histograma por zona ni por syscall, ni
+  agregaciones por pid.
 - Sondas dinámicas (fbt, pid): solo hay sondas estáticas compiladas en el kernel.
 - Lectura delegada: una zona no puede ver ni sus propios eventos. Una vista por
   zona (el filtro de zona forzado, sin poder cambiar el estado) sería un permiso
