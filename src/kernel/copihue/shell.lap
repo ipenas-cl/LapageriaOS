@@ -107,7 +107,7 @@ fn cmd_help() -> i64 {
     puts("  net             ARP, ping, IRQ y descarte; up, down, stat\n");
     puts("  udp             sockets UDP: test, plant, stat\n");
     puts("  tcp             sockets TCP: test, plant, stat\n");
-    puts("  trace           sondas: ls on off dump count clear stat filter plant\n");
+    puts("  trace           sondas: ls on off dump count clear stat filter plant agg\n");
     puts("  traza           trazas desde anillo 3: ls on off dump count\n");
     puts("  ud2             raise #UD, print vec and rip, return\n");
     puts("  reboot          reset the machine\n");
