@@ -1876,6 +1876,8 @@ fn fs_reach_one(root: i64) -> i64 {
 //   fs stat total=T usados=U libres=L snaps=S
 //   fs stat vivo=V solo_snaps=X sistema=Y huerfanos=H
 //   fs stat zona <nombre> bloques=N      (una por directorio de /zonas)
+//   fs stat zona <nombre> bloques=N cuota=Q   (ZONA-QUOTA-01: la zona viva de
+//                                        ese nombre tiene cuota de disco Q)
 // Cuentas: usados + libres = total; usados = sistema + vivo + solo_snaps +
 // huerfanos. vivo: alcanzable desde la raíz viva; solo_snaps: alcanzable
 // desde algún snapshot y no desde la viva; sistema: los bloques 0..3 (disk y
@@ -1956,9 +1958,69 @@ fn fs_usage() -> i64 {
             fs_puts_name(e as *u8);
             puts(" bloques=");
             put_int(fs_nreach);
+            // ZONA-QUOTA-01: la cuota de disco de la zona viva de ese nombre.
+            let zq = zone_by_name(e as *u8);
+            if (zq > 0 && zone_dquota[zq] > 0) {
+                puts(" cuota=");
+                put_int(zone_dquota[zq]);
+            }
             putc('\n');
         }
         i = i + 1;
     }
+    return 0;
+}
+
+// ---- ZONA-QUOTA-01: cuentas para la cuota de disco de una zona ----
+// docs/fs.md «Cuota de disco por zona». Solo leen: no asignan ni escriben
+// bloques, así que una escritura negada no deja nada en el disco.
+
+// Bloques alcanzables desde el directorio `dir` (con su inodo), la misma
+// cuenta que `fs stat zona <nombre> bloques=N`. >= 1, o -(código): -7 si no
+// existe, -13 si no es un directorio, -8 si el barrido encuentra algo roto, o
+// el código de montar o de leer con signo menos.
+fn fs_tree_blocks(dir: *u8) -> i64 {
+    let r = fs_open();
+    if (r != 0) { return 0 - r; }
+    r = fs_walk(dir);
+    if (r != 0) { return 0 - r; }
+    let ino = fs_rootsel;
+    if (fs_haveleaf != 0) {
+        let idx = fs_dt_find(fs_leaf);
+        if (idx < 0) { return 0 - 7; }
+        let e: *FsDe = fs_de(fs_dt, idx);
+        if (e.kind != 2) { return 0 - 13; }
+        ino = e.ino;
+    }
+    if (fs_reach_one(ino) != 0) { return 0 - 8; }
+    return fs_nreach;
+}
+
+// Cuántos bloques más (o menos) alcanzaría el árbol que contiene `path` si
+// fs_write(path, len bytes) saliera bien: los del archivo nuevo (inodo, datos
+// e indirecto si pasa de 16), menos los del archivo que reemplaza, más uno si
+// el directorio padre necesita otro bloque para la entrada nueva. Los
+// directorios de la cadena se reescriben con el mismo tamaño. Deja la cuenta
+// en fs_delta y devuelve 0, o el código que daría fs_write (7, 11, 13...) sin
+// haber tocado nada.
+let fs_delta: i64;
+fn fs_write_delta(path: *u8, len: i64) -> i64 {
+    if (len < 0 || len > 73728) { return 9; }
+    let r = fs_prep(path);
+    if (r != 0) { return r; }
+    let nb = (len + 511) / 512;
+    let add = 1 + nb;
+    if (nb > 16) { add = add + 1; }
+    let idx = fs_dt_find(fs_leaf);
+    if (idx < 0) {
+        if (fs_dn >= 64) { return 6; }
+        if ((fs_dn * 32) % 512 == 0) { add = add + 1; }
+        fs_delta = add;
+        return 0;
+    }
+    let e: *FsDe = fs_de(fs_dt, idx);
+    if (e.kind != 1) { return 13; }
+    if (fs_reach_one(e.ino) != 0) { return 8; }
+    fs_delta = add - fs_nreach;
     return 0;
 }

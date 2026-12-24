@@ -39,6 +39,9 @@
 // 10 net-tx     11 irq-kbd    12 irq-net    13 udp-rx     14 udp-tx
 // 15 tcp-state  16 tcp-retx   17 tcp-rst    18 zone-switch 19 zone-deny
 // 20 zone-state (DTRACE-01)
+// zone-deny (19), b: 1 máscara, 2 escape (syscall 9), 4 proceso de otra zona, 5
+// trazador; una ruta negada deja a = 3; ZONA-QUOTA-01: 6, cuota de disco
+// (a = 6, la syscall de escritura, que devuelve ZONE_E_DQUOTA = -122).
 const TR_NPROBE = 21;
 // Registros del anillo (potencia de 2; la ranura es s & 1023, TR_RING - 1).
 const TR_RING = 1024;
@@ -46,7 +49,7 @@ const TR_RING = 1024;
 const TR_CHUNK = 32;
 
 // DTRACE-01: códigos del trazador. Ninguno se usa para otra cosa (zonas 30..67
-// y -13/-42, fork -39..-44, exec -50..-58, wait -60..-65, red -99/-101).
+// y -13/-42/-122, fork -39..-44, exec -50..-58, wait -60..-65, red -99/-101).
 // TRACE_E_DENIED: la zona que llama no es la global (negación).
 // TRACE_E_NOZONE: la zona pedida no existe (fuera de 0..7 o sin crear).
 // TRACE_E_NOPROBE: la sonda pedida no existe.

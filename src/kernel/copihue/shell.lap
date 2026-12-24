@@ -105,6 +105,7 @@ fn cmd_help() -> i64 {
     puts("  fork plant|nomem|free  programas de fork/exec/wait, fork sin memoria, pool\n");
     puts("  zone            zonas: create, ls, exec\n");
     puts("  zone save|unsave|load|autoboot|disk|show  manifiestos en /etc/zonas\n");
+    puts("  zone dquota <nombre> [bloques]  cuota de disco de la zona (0 = sin tope)\n");
     puts("  net             ARP, ping, IRQ y descarte; up, down, stat\n");
     puts("  udp             sockets UDP: test, plant, stat\n");
     puts("  tcp             sockets TCP: test, plant, stat\n");
@@ -436,6 +437,8 @@ fn bg_cmd_ok() -> i64 {
         // ZONA-PERSIST-01: manifiestos guardados (fs con LK_FS, zonas con LK_ZONE).
         if (fs_is("save") || fs_is("unsave") || fs_is("load") || fs_is("autoboot")) { return 1; }
         if (fs_is("disk") || fs_is("show")) { return 1; }
+        // ZONA-QUOTA-01: `zone dquota` (lee el fs con LK_FS).
+        if (fs_is("dquota")) { return 1; }
         return 0;
     }
     // SHELL-PREEMPT: el fs tiene su candado (LK_FS), así que con zonas en
@@ -483,6 +486,8 @@ fn cmd_locks() -> i64 {
         // ZONA-PERSIST-01: leen o escriben /etc/zonas.
         if (fs_is("save") || fs_is("unsave") || fs_is("load") || fs_is("autoboot")) { return LKB_FS | LKB_ZONE; }
         if (fs_is("disk") || fs_is("pget")) { return LKB_FS | LKB_ZONE; }
+        // ZONA-QUOTA-01: `zone dquota <nombre>` cuenta la raíz en el disco.
+        if (fs_is("dquota")) { return LKB_FS | LKB_ZONE; }
         return LKB_ZONE;
     }
     return 0;
