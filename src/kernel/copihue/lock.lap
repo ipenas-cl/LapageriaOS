@@ -13,16 +13,32 @@
 // Por eso un candado solo puede seguir tomado a través de un cambio de
 // contexto si lo tiene el shell: lo que toma una syscall lo suelta al volver
 // (sys_user) o al ceder la CPU (switch_to, bg_leave), y un proceso que muere
-// lo suelta en release_proc. Hay tres candados que duermen (FS, ZONE, CON).
-// El resto del estado compartido se protege con secciones cortas con IF = 0
-// (irq_save): la red y la tabla de sockets, el PMM, el planificador, cada
-// carácter de la consola y la contabilidad de estos mismos candados.
+// lo suelta en release_proc. Hay cuatro candados que duermen (FS, ZONE, NET,
+// CON). El resto del estado compartido se protege con secciones cortas con
+// IF = 0 (irq_save): los anillos RX/TX del e1000 y su búfer de envío (los
+// comparte irq_net), el PMM, el planificador, cada carácter de la consola y
+// la contabilidad de estos mismos candados.
 //
 //   LK_FS    fs.lap, blk/ata/ahci (el disco solo se usa por el fs o por
 //            `disk rd`), exec_buf y los nombres fs_name/fs_path que usan la
 //            carga de programas (syscalls 30 y 32).
 //   LK_ZONE  la tabla de zonas y la de procesos cuando el shell las recorre o
 //            las cambia (`zone ...`, `ps`), y zone_raw/zone_path/zone_io.
+//   LK_NET   RED-04: el estado de la red que no es de la IRQ: la tabla de
+//            sockets UDP y los TCB de TCP vistos por una syscall de red (12..15
+//            y 17..22) o por un comando del shell (`net ...`, `udp ...`,
+//            `tcp ...`, y `zone halt|destroy`, que cierran los sockets de
+//            los procesos que retiran), net_on, net_gw y los contadores que
+//            imprime `net|udp|tcp stat`. irq_net nunca lo toma: los anillos
+//            RX/TX y el búfer de envío siguen con irq_save (secciones cortas,
+//            sin esperar), y la IRQ entrega a los sockets con IF = 0, así que
+//            nunca ve una syscall a medias. Una espera de red no lo tiene:
+//            la syscall que duerme en recv/accept/connect/send lo suelta al
+//            ceder la CPU (switch_to, bg_leave) o al dormir en la syscall
+//            (lk_sleep, lk_wake) y lo vuelve a tomar al volver a ejecutar el
+//            syscall (lk_sys_enter); el shell que espera una respuesta
+//            (`net ping`, `net arp`) lo suelta entero antes de dormir y lo
+//            retoma al despertar (lk_shell_pause, lk_shell_unpause).
 //   LK_CON   la línea de la consola: el shell la tiene desde el primer
 //            carácter de una línea hasta su '\n' (lk_con_putc, desde putc), y
 //            la suelta al esperar una tecla (bg_wait). Una syscall que
@@ -45,28 +61,45 @@
 //    solo se hacen con todos los candados libres (lk_quiet); si no, quedan
 //    pendientes (el proceso ya no corre) y los hace lk_reap cuando el shell
 //    suelta el último candado, o el PIT en el primer tick sin candados.
-//  - Orden: un comando del shell toma FS, después ZONE (lk_shell_take recorre
-//    los bits en ese orden); CON es siempre el último (por línea). Una syscall
-//    los toma todos juntos al entrar. Como nadie espera teniendo un candado,
-//    el orden no puede cruzarse; se documenta igual.
+//  - Orden (RED-04, estricto): FS, ZONE, NET y CON, siempre en ese orden.
+//    lk_shell_take recorre los bits de un comando de menor a mayor, así que
+//    un comando que necesita varios (`zone boot`: FS y ZONE; `zone halt`:
+//    ZONE y NET) los toma en orden. CON es siempre el último: putc lo toma
+//    por línea, con todo lo demás ya tomado. El shell no puede tomar uno
+//    nuevo de menor rango que otro que ya tiene (sin contar CON): si pasa,
+//    lk_order lo cuenta (`desorden=` en `lock`, debe quedar en 0). La única
+//    excepción es `lock hold|run`, que anida a propósito el comando que se
+//    le da con el candado ya tomado (lk_hold_on). Una syscall los toma
+//    todos juntos al entrar. Además nadie espera teniendo un candado, así
+//    que el orden no se puede cruzar.
 
 const LK_FS = 0;
 const LK_ZONE = 1;
-const LK_CON = 2;
-const LK_N = 3;
+const LK_NET = 2;
+const LK_CON = 3;
+const LK_N = 4;
 const LKB_FS = 1;
 const LKB_ZONE = 2;
-const LKB_CON = 4;
+const LKB_NET = 4;
+const LKB_CON = 8;
 const LK_FREE = 0;
 const LK_SHELL = 1;
 const LK_SLOT0 = 2;
 
-let lk_owner: [i64; 3];
-let lk_depth: [i64; 3];
+let lk_owner: [i64; 4];
+let lk_depth: [i64; 4];
 // Bits de los candados que tiene el shell.
 let volatile lk_smask: i64 = 0;
 // Syscalls que esperaron cada candado (lk_park).
-let lk_parks: [i64; 3];
+let lk_parks: [i64; 4];
+// RED-04: el shell tomó un candado de menor rango que otro que ya tenía
+// (fuera de `lock hold|run`). Debe quedar en 0.
+let lk_order: i64 = 0;
+// `lock hold|run` en curso: el comando anidado no cuenta en lk_order.
+let lk_hold_on: i64 = 0;
+// Esperas del shell que soltaron un candado (lk_shell_pause): `net ping`,
+// `net arp`.
+let lk_pauses: i64 = 0;
 // Candados que soltó release_proc porque su dueño murió con ellos (exit
 // dentro de su syscall, o un retiro).
 let lk_dead: i64 = 0;
@@ -89,7 +122,7 @@ let proc_lkm: [i64; NPROC];
 let lk_uctx: Ctx;
 // sched_go: lo que el shell tenía antes de correr procesos en primer plano.
 let lk_susp_m: i64 = 0;
-let lk_susp_d: [i64; 3];
+let lk_susp_d: [i64; 4];
 // Traspaso: el shell soltó un candado que alguien espera. Si lo vuelve a
 // tomar enseguida (el comando siguiente, la línea siguiente) el que espera
 // solo entraría si el PIT cae justo en el hueco: inanición. Así que, en el
@@ -104,18 +137,22 @@ let lk_yields: i64 = 0;
 fn lk_name(k: i64) -> *u8 {
     if (k == LK_FS) { return "fs"; }
     if (k == LK_ZONE) { return "zone"; }
+    if (k == LK_NET) { return "net"; }
     return "con";
 }
 
 // 1 si nadie tiene ningún candado.
 fn lk_quiet() -> i64 {
-    if (lk_owner[0] != LK_FREE || lk_owner[1] != LK_FREE || lk_owner[2] != LK_FREE) { return 0; }
+    if (lk_owner[0] != LK_FREE || lk_owner[1] != LK_FREE || lk_owner[2] != LK_FREE || lk_owner[3] != LK_FREE) { return 0; }
     return 1;
 }
 
-// Los candados que necesita la syscall nr del proceso en curso (bits). La red
-// (12..22 salvo el aviso `udp block` de recv) no tiene candado: corre con
-// IF = 0 y el shell solo la lee. Los números que no existen, 0.
+// Los candados que necesita la syscall nr del proceso en curso (bits).
+// RED-04: las de red (12..15 y 17..22) toman LK_NET; recv de UDP (14) además
+// la consola, por el aviso `udp block`. ticks (16) no toca la red. Una que
+// duerme (recv, accept, connect, send con plazo) lo suelta al ceder la CPU o
+// al dormir con sti; hlt, y lo vuelve a tomar al volver a ejecutar el
+// syscall. Los números que no existen, 0.
 fn lk_sys_mask(nr: i64, a1: i64) -> i64 {
     if (nr == 1) {
         // Un carácter que queda en el búfer de línea del proceso no toca la
@@ -124,7 +161,9 @@ fn lk_sys_mask(nr: i64, a1: i64) -> i64 {
         if (pi >= 0 && pi < NPROC && proc_lbuf[pi] != 0 && (a1 & 255) != 10 && uline_n[pi] + 1 < 128) { return 0; }
         return LKB_CON;
     }
-    if (nr == 2 || nr == 3 || nr == 10 || nr == 11 || nr == 14 || nr == 23 || nr == 24) { return LKB_CON; }
+    if (nr == 14) { return LKB_NET | LKB_CON; }
+    if ((nr >= 12 && nr <= 15) || (nr >= 17 && nr <= 22)) { return LKB_NET; }
+    if (nr == 2 || nr == 3 || nr == 10 || nr == 11 || nr == 23 || nr == 24) { return LKB_CON; }
     if (nr == 5 || nr == 26 || nr == 27 || nr == 29) { return LKB_ZONE | LKB_CON; }
     if (nr == 6 || nr == 7) { return LKB_FS | LKB_ZONE; }
     if (nr == 8 || nr == 9 || nr == 25 || nr == 31) { return LKB_ZONE; }
@@ -134,8 +173,12 @@ fn lk_sys_mask(nr: i64, a1: i64) -> i64 {
 
 // ---- lado del shell (sched_on == 0) ----
 
+// Toma m (reentrante). Un candado nuevo de menor rango que otro que el shell
+// ya tiene (CON aparte: es por línea) rompe el orden: lk_order, salvo dentro
+// de `lock hold|run` (lk_hold_on).
 fn lk_shell_take(m: i64) -> i64 {
     let fl: u64 = irq_save();
+    let held = lk_smask & ~LKB_CON;
     let k = 0;
     while (k < LK_N) {
         if ((m & (1 << k)) != 0) {
@@ -144,6 +187,7 @@ fn lk_shell_take(m: i64) -> i64 {
                 lk_depth[k] = lk_depth[k] + 1;
             } else {
                 if (o != LK_FREE) { lk_stale = lk_stale + 1; }
+                if (k != LK_CON && lk_hold_on == 0 && (held & ~((1 << (k + 1)) - 1)) != 0) { lk_order = lk_order + 1; }
                 lk_owner[k] = LK_SHELL;
                 lk_depth[k] = 1;
                 lk_smask = lk_smask | (1 << k);
@@ -153,6 +197,53 @@ fn lk_shell_take(m: i64) -> i64 {
     }
     irq_restore(fl);
     return 0;
+}
+
+// RED-04: el shell va a dormir esperando algo de la red (la respuesta de
+// `net ping` o `net arp`) y no debe dormir con el candado k: lo suelta entero
+// (también la profundidad de un `lock hold` de fuera) y devuelve la
+// profundidad que tenía, 0 si no lo tenía. Como lk_shell_give: los retiros
+// pendientes si queda todo libre y cede la CPU si alguien lo esperaba.
+fn lk_shell_pause(k: i64) -> i64 {
+    if (k < 0 || k >= LK_N) { return 0; }
+    let fl: u64 = irq_save();
+    let d = 0;
+    if (lk_owner[k] == LK_SHELL) {
+        d = lk_depth[k];
+        if (d < 1) { d = 1; }
+        lk_owner[k] = LK_FREE;
+        lk_depth[k] = 0;
+        lk_smask = lk_smask & ~(1 << k);
+        lk_pauses = lk_pauses + 1;
+        if (lk_waiters(1 << k) > 0) { lk_yield_pending = 1; }
+        if (lk_quiet() != 0) { lk_reap(); }
+    }
+    irq_restore(fl);
+    lk_maybe_yield(fl);
+    return d;
+}
+
+// Al despertar: el candado k otra vez con la profundidad d (lk_shell_pause).
+// Cuando el shell corre ninguna syscall está a medias, así que está libre
+// (si no, lk_stale).
+fn lk_shell_unpause(k: i64, d: i64) -> i64 {
+    if (k < 0 || k >= LK_N || d <= 0) { return 0; }
+    let fl: u64 = irq_save();
+    if (lk_owner[k] == LK_SHELL) {
+        lk_depth[k] = lk_depth[k] + d;
+    } else {
+        if (lk_owner[k] != LK_FREE) { lk_stale = lk_stale + 1; }
+        lk_owner[k] = LK_SHELL;
+        lk_depth[k] = d;
+        lk_smask = lk_smask | (1 << k);
+    }
+    irq_restore(fl);
+    return 0;
+}
+
+// Syscalls que esperaron algún candado (para `rep`).
+fn lk_parks_all() -> i64 {
+    return lk_parks[0] + lk_parks[1] + lk_parks[2] + lk_parks[3];
 }
 
 // Suelta m. Si el shell queda sin candados hace los retiros pendientes. Si
@@ -427,27 +518,35 @@ fn lk_put_owner(o: i64) -> i64 {
 }
 
 // `lock`: el estado antes de imprimir (la línea que se imprime es del shell).
-//   lock fs=<d> zone=<d> con=<d> parks fs=<n> zone=<n> con=<n> muertos=<n>
-//     esperas-muertas=<n> viejos=<n> bug=<n> diferidos=<n> cmd=<n> espera=<n>
-// <d>: libre, shell o r<ranura>. cmd: cambios de contexto del PIT con el
-// shell dentro de un comando (no esperando una tecla, no en spin).
+// Los candados van en su orden (FS, ZONE, NET, CON):
+//   lock fs=<d> zone=<d> net=<d> con=<d> parks fs=<n> zone=<n> net=<n> con=<n>
+//     muertos=<n> esperas-muertas=<n> viejos=<n> bug=<n> desorden=<n>
+//     pausas=<n> diferidos=<n> cmd=<n> cede=<n> espera=<n>
+// <d>: libre, shell o r<ranura>. desorden: lk_order. pausas: esperas de red
+// del shell que soltaron LK_NET (lk_pauses). cmd: cambios de contexto del PIT
+// con el shell dentro de un comando (no esperando una tecla, no en spin).
 fn lk_stat() -> i64 {
     let o0 = lk_owner[0];
     let o1 = lk_owner[1];
     let o2 = lk_owner[2];
-    let w = lk_waiters(LKB_FS | LKB_ZONE | LKB_CON);
+    let o3 = lk_owner[3];
+    let w = lk_waiters(LKB_FS | LKB_ZONE | LKB_NET | LKB_CON);
     puts("lock fs=");
     lk_put_owner(o0);
     puts(" zone=");
     lk_put_owner(o1);
-    puts(" con=");
+    puts(" net=");
     lk_put_owner(o2);
+    puts(" con=");
+    lk_put_owner(o3);
     puts(" parks fs=");
     put_int(lk_parks[0]);
     puts(" zone=");
     put_int(lk_parks[1]);
-    puts(" con=");
+    puts(" net=");
     put_int(lk_parks[2]);
+    puts(" con=");
+    put_int(lk_parks[3]);
     puts(" muertos=");
     put_int(lk_dead);
     puts(" esperas-muertas=");
@@ -456,6 +555,10 @@ fn lk_stat() -> i64 {
     put_int(lk_stale);
     puts(" bug=");
     put_int(lk_bug);
+    puts(" desorden=");
+    put_int(lk_order);
+    puts(" pausas=");
+    put_int(lk_pauses);
     puts(" diferidos=");
     put_int(lk_defer);
     puts(" cmd=");
@@ -468,11 +571,12 @@ fn lk_stat() -> i64 {
     return 0;
 }
 
-// Nombre de candado en line[pos..]: LK_FS, LK_ZONE, o -1 (no existe; `con`
-// no se puede tener a mano, es por línea).
+// Nombre de candado en line[pos..]: LK_FS, LK_ZONE, LK_NET, o -1 (no existe;
+// `con` no se puede tener a mano, es por línea).
 fn lk_parse(pos: i64) -> i64 {
     if (pos + 2 <= line_len && line[pos] == 'f' && line[pos + 1] == 's' && (pos + 2 == line_len || line[pos + 2] == ' ')) { return LK_FS; }
     if (pos + 4 <= line_len && line[pos] == 'z' && line[pos + 1] == 'o' && line[pos + 2] == 'n' && line[pos + 3] == 'e' && (pos + 4 == line_len || line[pos + 4] == ' ')) { return LK_ZONE; }
+    if (pos + 3 <= line_len && line[pos] == 'n' && line[pos + 1] == 'e' && line[pos + 2] == 't' && (pos + 3 == line_len || line[pos + 3] == ' ')) { return LK_NET; }
     return 0 - 1;
 }
 
@@ -509,10 +613,10 @@ fn lk_hold_cmd(cl: i64) -> i64 {
 }
 
 // Diagnóstico de los candados que duermen:
-//   lock hold <fs|zone> <ticks> [comando]   toma el candado, gasta los ticks
+//   lock hold <fs|zone|net> <ticks> [comando]   toma el candado, gasta los ticks
 //       (los procesos siguen; los que lo necesitan esperan), informa, corre
 //       el comando con el candado tomado (es reentrante) y lo suelta.
-//   lock run <fs|zone> <ticks> <comando>    lo mismo, pero el comando va
+//   lock run <fs|zone|net> <ticks> <comando>    lo mismo, pero el comando va
 //       antes de gastar los ticks (lo que arranca corre con el candado tomado).
 // Informe, con el candado todavía tomado:
 //   lock <hold|run> <c> ticks=<n> espera=<ranuras que lo esperan>
@@ -530,7 +634,7 @@ fn cmd_lock() -> i64 {
     if (pos + 4 <= line_len && line[pos] == 'h' && line[pos + 1] == 'o' && line[pos + 2] == 'l' && line[pos + 3] == 'd') { mode = 1; }
     if (pos + 3 <= line_len && line[pos] == 'r' && line[pos + 1] == 'u' && line[pos + 2] == 'n') { mode = 2; }
     if (mode == 0) {
-        puts("usage: lock [hold|run <fs|zone> <ticks> [comando]]\n");
+        puts("usage: lock [hold|run <fs|zone|net> <ticks> [comando]]\n");
         return 0;
     }
     if (mode == 1) { pos = pos + 4; } else { pos = pos + 3; }
@@ -563,6 +667,7 @@ fn cmd_lock() -> i64 {
     let b = 1 << k;
     let p0 = lk_parks[k];
     lk_shell_take(b);
+    lk_hold_on = lk_hold_on + 1;
     if (mode == 2) { lk_hold_cmd(cl); }
     let t0 = ticks;
     shell_spin = shell_spin + 1;
@@ -584,6 +689,7 @@ fn cmd_lock() -> i64 {
     puts(" parks=");
     put_int(lk_parks[k] - p0);
     putc('\n');
+    lk_hold_on = lk_hold_on - 1;
     lk_shell_give(b);
     return 0;
 }
