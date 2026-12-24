@@ -201,6 +201,8 @@ devolvieron `-110`. `net stat` agrega `net ring 32 rxo R mpc M`: `rxo` son
 las interrupciones de desborde del chip y `mpc` su contador de tramas
 perdidas por falta de descriptor (se acumula; el registro se borra al
 leerlo).
+RED-04: y una tercera línea, `net live arp A arpok A2 ping P pingok P2`, con los
+`net arp` y `net ping` en vivo enviados y contestados.
 
 `net hold N` apaga las interrupciones del chip (IMC) N ticks para que una
 ráfaga llene el anillo sin que nadie lo vacíe, y después cuenta los
@@ -643,6 +645,78 @@ red», -100 «la red está apagada», -99 «esa IP no es tuya».
 Dos zonas pueden escuchar el 80 a la vez si tienen IP distinta. La prueba
 es `tests/qemu_zoneip_test.sh` (ver `docs/zonas.md`, «Prueba de ZONAS-IP»).
 
+## Candado LK_NET (RED-04)
+
+Con zonas en segundo plano el shell es apropiable (docs/zonas.md, «Candados y
+shell apropiable») y los comandos de red ya no tienen que ser exclusivos.
+`LK_NET` es el cuarto candado durmiente de `lock.lap`. Protege el estado de
+la red que no es de la IRQ: la tabla de sockets UDP y los TCB de TCP tal como
+los ven una syscall o el shell, `net_on`, `net_gw` y los contadores de
+`net|udp|tcp stat`.
+
+- **Syscalls.** 12..15 (UDP) y 17..22 (TCP) toman `LK_NET` al entrar
+  (`lk_sys_mask`, `lk_sys_enter`). recv de UDP (14) toma además `LK_CON`,
+  por el aviso `udp block`. La 16 (`ticks`) no toca la red y no lo toma. Si
+  el shell lo tiene, la syscall no gira: `lk_park` deja su marco listo para
+  volver a ejecutar el `syscall`, y no se la vuelve a elegir hasta que el
+  shell lo suelte.
+- **Esperas.** Ninguna espera de red se hace con `LK_NET` tomado. Un recv,
+  accept, connect o send con plazo que duerme lo suelta al ceder la CPU
+  (`switch_to`, `bg_leave`) o al dormir con `sti; hlt` en primer plano
+  (`lk_sleep`/`lk_wake`). Al despertar vuelve a ejecutar el `syscall`, y
+  `lk_sys_enter` lo toma de nuevo (o espera con `lk_park`). Un proceso que
+  muere o se retira (exit, `zone halt`, el `cputot`, un fallo) lo suelta en
+  `release_proc` (`lk_slot_gone`, `lk_drop_owner`). Si estaba esperándolo,
+  deja de esperar (`esperas-muertas` en `lock`).
+- **IRQ.** `irq_net` nunca lo toma, y tampoco el PIT (`udp_tick`,
+  `tcp_tick`) ni el teclado. Los anillos RX/TX y el búfer de envío siguen
+  protegidos con secciones cortas `irq_save` (`cli`) sin esperar. La IRQ
+  entrega a los sockets con IF = 0, así que nunca ve una syscall a medias. Si
+  la IRQ esperara un candado durmiente, se podría trabar contra el dueño
+  interrumpido.
+- **Shell.** `net ...`, `udp ...` y `tcp ...` toman `LK_NET` (salvo `udp|tcp
+  plant`, que toman `LK_FS`: escriben un programa con `exec_buf`). `zone halt`
+  y `zone destroy` toman `LK_ZONE` y `LK_NET`, porque `release_proc` cierra
+  los sockets de los procesos que retiran. `net ping` y `net arp` sueltan
+  `LK_NET` entero mientras esperan la respuesta y lo retoman al despertar
+  (`lk_shell_pause`, `lk_shell_unpause`; `pausas` en `lock`). Las zonas
+  siguen con su red mientras el shell espera.
+
+**Orden (estricto).** `LK_FS`, `LK_ZONE`, `LK_NET`, `LK_CON`. Un comando que
+necesita varios los toma en ese orden (`lk_shell_take` recorre los bits de
+menor a mayor). `LK_CON` es siempre el último: `putc` lo toma por línea. Si
+el shell toma uno de menor rango que otro que ya tiene, `desorden` lo cuenta
+en `lock` (debe quedar en 0). Solo `lock hold|run` anida a propósito y ahí no
+se cuenta. `lock hold net <ticks> [comando]` y `lock run net <ticks>
+<comando>` sirven para probar las esperas.
+
+**Con zonas en segundo plano**:
+
+| Comando | Con zonas en segundo plano | Por qué |
+|---|---|---|
+| `net stat`, `udp stat`, `tcp stat` | sí (`LK_NET`) | solo leen |
+| `net ping`, `net arp` | sí (`LK_NET`, que sueltan mientras esperan) | un eco ICMP o una pregunta ARP a la puerta con el chip ya prendido; no arman ni apagan nada |
+| `udp plant`, `tcp plant` | sí (`LK_FS`) | escriben programas en el fs |
+| `net` | no: `shell busy` | arma el chip, prueba y lo apaga |
+| `net up`, `net down` | no: `shell busy` | reinician o apagan el e1000; `net down` borra todos los sockets (`udp_reset`, `tcp_reset`) |
+| `net hold N` | no: `shell busy` | calla la IRQ del chip para todos |
+| `udp test`, `tcp test` | no: `shell busy` | `udp_reset`, `tcp_reset`: borran los sockets de las zonas |
+| `tcp fault ...` | no: `shell busy` | pierde o reordena los segmentos de todas las zonas |
+
+No hay comando `http` en el shell: el servidor HTTP es `httpd`, un programa de
+anillo 3 (ver «Servidor HTTP»), y sus syscalls son las de TCP de arriba.
+
+`net arp` y `net ping` necesitan el chip prendido (`net up`). Cada resultado
+tiene su propia línea:
+
+| Línea | Qué pasó |
+|---|---|
+| `net arp ok ticks=<n>` / `net ping ok ticks=<n>` | llegó la respuesta de `10.0.2.2`, n ticks después |
+| `net arp fail off` / `net ping fail off` | el chip no está prendido |
+| `net arp fail tx` / `net ping fail tx` | el chip no tomó la trama (DD) |
+| `net ping fail csum` | el eco armado no da su checksum |
+| `net arp fail tmo` / `net ping fail tmo` | no hubo respuesta en 100 ticks |
+
 ## Prueba
 
 `make qemu-test` arranca con `-nic none -netdev user,id=n0 -device
@@ -838,3 +912,28 @@ arranque 31456 = `/estado` 31420 + 10 de httpd + 26 que tomaron `fs format`,
 `tcp plant` y `net up`. Ese 26 salió igual en dos corridas; la prueba lo
 imprime pero solo exige que no sea negativo. Dura unos 2 min 15 s (dos esperas
 de 60 s).
+
+### RED-04: `tests/qemu_red04_test.sh`
+
+QEMU propio con e1000, slirp, `hostfwd` al 80 de 10.0.2.16 (zona wa) y de
+10.0.2.17 (zona wb), y `filter-dump`. Las dos zonas corren httpd en segundo
+plano mientras el host les pide páginas:
+
+| Paso | Qué se exige |
+|---|---|
+| (a) | `net ping`, `net arp`, `net stat`, `udp stat`, `tcp stat`, `udp plant` y `rep 20 net ping;net arp;net stat;tcp stat;udp stat` sin `shell busy` ni `fail`: 20 + 20 `ok`. Las páginas llegan con el sitio de su zona, ninguna cruzada ni colgada |
+| (b) | `net`, `net up`, `net down`, `net hold`, `udp test`, `tcp test`, `tcp fault`: `shell busy`, y el chip sigue prendido |
+| (c) | `lock hold net 150` con tráfico: `espera >= 1`, `parks >= 1`; las páginas pedidas durante el hold llegan después; `lock` todo libre, `viejos=0 bug=0 desorden=0` |
+| (d) | `lock hold net 200 zone halt wa` con el httpd de wa esperando `LK_NET`: halted `pag=0`, `esperas-muertas` crece, wb sigue contestando y wa no |
+| (e) | `lock run net 100 zone boot zr bg`: zred espera `LK_NET` en su primer bind, sigue al soltarlo (su primera línea sale después de `fin`), con los resultados de su IP (-98, -99 en las de las otras zonas), y sale con `estado=exited pag=0` |
+| (f) | `zone bg fin` sin fuga; `lock` todo libre, `pausas >= 22`; `net live` igual a los `ok` del serial; `trace count`: `net-tx >= tcp tx + ping + arp` y `net-rx >= ping + arp`; en el pcap el eco ICMP 10.0.2.15 <-> 10.0.2.2 y el TCP del 80 solo desde 10.0.2.16 y 10.0.2.17 |
+
+Contra la base `1e23eeb` la prueba falla en (a): `net ping` con zonas en
+segundo plano da `shell busy: zonas en segundo plano`.
+
+El host pide las páginas con 0,1 s entre una y otra. Sin esa pausa, dos
+clientes seguidos llenan los 8 TCB (las conexiones que cierra httpd quedan en
+FIN_WAIT/TIME_WAIT). Un SYN sin bloque libre recibe RST|ACK (`tcp stat full`),
+y curl da 52 o 56. Eso pasa igual en la base y no es de RED-04. La prueba
+admite solo ese error, y solo si `full` creció. Un plazo vencido (curl 28), es
+decir un cuelgue, o una página de otra zona es FAIL.

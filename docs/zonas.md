@@ -779,7 +779,11 @@ primer plano ni tocan el planificador o la red: `help`, `echo`, `ticks`,
 `irqs`, `spin`, `ps`, `rep` y `lock`; `zone list`, `ls`, `halt`, `boot`,
 `cpu`, `create` y `destroy`; `fs cat`, `ls`, `stat` y (SHELL-PREEMPT, con el
 candado del fs) `write`, `append`, `create`, `mkdir`, `rm`, `scrub`, `check`,
-`bigw` y `bigr`; `disk rd`; `net stat`, `udp stat` y `tcp stat`. Los demás
+`bigw` y `bigr`; `disk rd`; `net stat`, `udp stat` y `tcp stat` y (RED-04,
+con el candado de la red) `net ping`, `net arp`, `udp plant` y `tcp plant`.
+Siguen exclusivos los de red que reinician o apagan el e1000 compartido o la
+tabla de sockets de todos: `net`, `net up`, `net down`, `net hold`,
+`udp test`, `tcp test` y `tcp fault` (docs/red.md, «Candado LK_NET»). Los demás
 (entre ellos `fs format`, `rollback` y `migrate`, que cambian el fs entero
 debajo de las zonas) responden `shell busy: zonas en segundo plano` y no hacen
 nada. Desde SHELL-PREEMPT los procesos siguen corriendo mientras el shell
@@ -896,15 +900,17 @@ contexto si lo tiene el shell**. `lock.lap`:
 |---|---|---|---|
 | `LK_FS` | fs, disco (blk/ATA/AHCI), `exec_buf` y la carga de programas, `fs_name`/`fs_path` | `fs ...`, `disk ...`, `zone boot`, `zone create` | 6, 7, 30, 32 |
 | `LK_ZONE` | tablas de zonas y de procesos cuando el shell las recorre o cambia; `zone_raw/path/io` | `zone ...`, `ps` | 5, 6, 7, 8, 9, 25, 26, 27, 29, 30, 31, 32 |
+| `LK_NET` (RED-04) | la tabla de sockets UDP y los TCB de TCP vistos por una syscall o por el shell, `net_on`, `net_gw` y los contadores de `net/udp/tcp stat` (no los anillos RX/TX: son de la IRQ) | `net ...`, `udp ...`, `tcp ...` (salvo `plant`: LK_FS), `zone halt`, `zone destroy` | 12, 13, 14, 15, 17, 18, 19, 20, 21, 22 |
 | `LK_CON` | la línea de la consola | por línea, en `putc`: del primer carácter al `'\n'`; la suelta al esperar una tecla | 1 (si vacía la línea), 2, 3, 5, 10, 11, 14, 23, 24, 26, 27, 29, 30, 32 |
 
 Dueño (`lk_owner`): libre (0), shell (1) o la ranura i (2 + i) durante su
 syscall; 0 solo quiere decir libre. Secciones cortas con IF = 0 para lo que
 es muy corto o lo toca una IRQ: cada carácter de `putc`, cada marco del PMM
 (`alloc_from`, `free_page`), cada sector ATA, armar y retirar un proceso
-(`zone boot`, `zone halt`), la red y la tabla de sockets (syscalls 12–22, la
-IRQ de la e1000, `tcp_tick`/`udp_tick`; el shell solo la lee con `net/udp/tcp
-stat` y lee el chip con IF = 0), la contabilidad de los candados y el fin del
+(`zone boot`, `zone halt`), los anillos RX/TX del e1000 y su búfer de envío (los
+comparten la IRQ de la e1000, `net ping`, `net arp` y los envíos de las
+syscalls; RED-04: la IRQ nunca toma `LK_NET` y entrega a los sockets con
+IF = 0), `tcp_tick`/`udp_tick` desde el PIT, la contabilidad de los candados y el fin del
 modo (`bg_check_end`).
 
 - **Shell.** `run_command` toma los candados del comando (`cmd_locks`) antes
@@ -939,29 +945,43 @@ modo (`bg_check_end`).
 - **Dueño muerto.** Lo que tenía una syscall que no vuelve (exit) lo suelta
   `release_proc` (`muertos`); una ranura retirada mientras esperaba deja de
   esperar (`esperas-muertas`). El shell no muere.
-- **Orden.** Un comando toma FS y después ZONE; CON es siempre por línea y
-  va último; una syscall los toma todos juntos al entrar. Como nadie espera
-  teniendo un candado (el shell nunca espera, una syscall espera antes de
-  tomar nada) el orden no puede cruzarse; se documenta igual.
+- **Orden (estricto, RED-04).** FS, ZONE, NET y CON, siempre en ese orden.
+  `lk_shell_take` recorre los bits de un comando de menor a mayor (`zone
+  boot`: FS y ZONE; `zone halt`: ZONE y NET). CON es siempre el último: va
+  por línea, en `putc`, con todo lo demás ya tomado. El shell no puede tomar
+  uno nuevo de menor rango que otro que ya tiene (CON aparte): `desorden`
+  lo cuenta y tiene que quedar en 0. Solo `lock hold|run` anida a propósito
+  fuera de orden (el comando que se le da corre con el candado ya tomado) y
+  ahí no se cuenta. Una syscall los toma todos juntos al entrar. Además nadie
+  espera teniendo un candado (el shell nunca espera, una syscall espera antes
+  de tomar nada), así que el orden no puede cruzarse.
+- **Esperas de red (RED-04).** Una syscall de red que duerme (recv, accept,
+  connect, send con plazo) suelta `LK_NET` al ceder la CPU (`switch_to`,
+  `bg_leave`) o al dormir con `sti; hlt` (`lk_sleep`/`lk_wake`), y lo vuelve
+  a tomar al volver a ejecutar el `syscall` (`lk_sys_enter`; si el shell lo
+  tiene, espera con `lk_park`). El shell que espera una respuesta (`net
+  ping`, `net arp`) lo suelta entero antes de dormir y lo retoma al
+  despertar (`lk_shell_pause`, `lk_shell_unpause`; `pausas` lo cuenta).
 - **cputot, kill y `zone halt`** siguen andando con un proceso que espera un
   candado: el que espera no corre, y `release_proc` lo retira igual.
 
 `lock` muestra el estado (antes de imprimir) y los contadores:
 
 ```
-lock fs=<libre|shell|r<ranura>> zone=<...> con=<...> parks fs=<n> zone=<n> con=<n> muertos=<n> esperas-muertas=<n> viejos=<n> bug=<n> diferidos=<n> cmd=<n> cede=<n> espera=<n>
+lock fs=<libre|shell|r<ranura>> zone=<...> net=<...> con=<...> parks fs=<n> zone=<n> net=<n> con=<n> muertos=<n> esperas-muertas=<n> viejos=<n> bug=<n> desorden=<n> pausas=<n> diferidos=<n> cmd=<n> cede=<n> espera=<n>
 ```
 
-`parks`: syscalls que esperaron cada candado. `viejos` y `bug` tienen que
-quedar en 0 (un candado de una ranura con el shell corriendo; un give sin take
+`parks`: syscalls que esperaron cada candado (en el orden de los candados).
+`viejos`, `bug` y `desorden` tienen que quedar en 0 (un candado de una ranura con el shell corriendo; un give sin take
 o una syscall que encuentra un candado del shell con el shell fuera de la
-ronda). `diferidos`: retiros que esperaron los candados. `cmd`: cambios de
+ronda; un candado tomado fuera de orden). `pausas`: esperas de red del shell
+que soltaron `LK_NET`. `diferidos`: retiros que esperaron los candados. `cmd`: cambios de
 contexto del PIT con el shell dentro de un comando (no esperando una tecla,
 no en `spin`, no cediendo). `espera`: ranuras que esperan ahora.
 
-Para probar los bordes: `lock hold <fs|zone> <ticks> [comando]` toma el
+Para probar los bordes: `lock hold <fs|zone|net> <ticks> [comando]` toma el
 candado, gasta los ticks, informa y corre el comando con el candado tomado;
-`lock run <fs|zone> <ticks> <comando>` corre el comando primero:
+`lock run <fs|zone|net> <ticks> <comando>` corre el comando primero:
 
 ```
 lock <hold|run> <c> ticks=<n> espera=<ranuras que lo esperan> pendientes=<retiros que esperan>

@@ -83,7 +83,7 @@ fn cmd_help() -> i64 {
     puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
     puts("  ps              tabla de procesos y cambios de contexto\n");
     puts("  rep <n> <cmd>   el comando n veces seguidas (procesos en bg siguen)\n");
-    puts("  lock [hold|run] candados del kernel; hold|run <fs|zone> <ticks> [cmd]\n");
+    puts("  lock [hold|run] candados del kernel; hold|run <fs|zone|net> <ticks> [cmd]\n");
     puts("  disk rd <l> <n> lee n sectores del disco de datos (CRC)\n");
     puts("  cr3             CR3 and the bootloader page table\n");
     puts("  pf              read unmapped 0x200000\n");
@@ -105,7 +105,7 @@ fn cmd_help() -> i64 {
     puts("  fork plant|nomem|free  programas de fork/exec/wait, fork sin memoria, pool\n");
     puts("  zone            zonas: create, ls, exec\n");
     puts("  zone save|unsave|load|autoboot|disk|show  manifiestos en /etc/zonas\n");
-    puts("  net             ARP, ping, IRQ y descarte; up, down, stat\n");
+    puts("  net             ARP, ping, IRQ y descarte; up, down, stat, ping, arp, hold\n");
     puts("  udp             sockets UDP: test, plant, stat\n");
     puts("  tcp             sockets TCP: test, plant, stat\n");
     puts("  trace           sondas: ls on off dump count clear stat filter plant agg\n");
@@ -423,7 +423,8 @@ fn cmd_fs() -> i64 {
 // secciones con IF = 0. Solo pasan los comandos que no arman procesos en
 // primer plano ni tocan el planificador o la red: help, echo, ticks, irqs,
 // spin, ps, rep, lock; zone list, ls, halt, boot, cpu, create y destroy (boot
-// sin bg da 67); fs (abajo); disk rd; net, udp y tcp stat. Lo demás:
+// sin bg da 67); fs (abajo); disk rd; net stat|ping|arp, udp y tcp stat|plant
+// (RED-04, abajo). Lo demás:
 // `shell busy: zonas en segundo plano`.
 fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
@@ -457,9 +458,23 @@ fn bg_cmd_ok() -> i64 {
         return 0;
     }
     if (cmd_is("rep") || cmd_is("lock")) { return 1; }
-    if (cmd_is("net") || cmd_is("udp") || cmd_is("tcp")) {
+    // RED-04: la red tiene su candado (LK_NET), así que con zonas en segundo
+    // plano también pasan `net ping` y `net arp` (sueltan LK_NET mientras
+    // esperan la respuesta), los `stat` y `udp|tcp plant` (escriben programas
+    // en el fs con LK_FS). Siguen exclusivos los que reinician o apagan el
+    // e1000 compartido o la tabla de sockets de todos: `net` (arma, prueba y
+    // apaga), `net up`, `net down`, `net hold` (calla la IRQ del chip),
+    // `udp test` y `tcp test` (udp_reset, tcp_reset) y `tcp fault` (pierde o
+    // reordena los segmentos de todas las zonas).
+    if (cmd_is("net")) {
         if (fs_scan(3, fs_sub) < 0) { return 0; }
-        if (fs_is("stat")) { return 1; }
+        if (fs_is("stat") || fs_is("ping") || fs_is("arp")) { return 1; }
+        return 0;
+    }
+    if (cmd_is("udp") || cmd_is("tcp")) {
+        if (fs_scan(3, fs_sub) < 0) { return 0; }
+        if (fs_is("stat") || fs_is("plant")) { return 1; }
+        return 0;
     }
     return 0;
 }
@@ -469,7 +484,11 @@ fn bg_cmd_ok() -> i64 {
 // El fs y el disco: LK_FS. La tabla de zonas y la de procesos: LK_ZONE
 // (`zone boot` y `zone create` leen además el fs). Los demás comandos
 // permitidos con zonas en segundo plano no tocan estado compartido, o solo lo
-// leen con IF = 0 (`net/udp/tcp stat`). La consola (LK_CON) va por línea, en
+// leen con IF = 0. RED-04: `net`, `udp` y `tcp` toman LK_NET (`udp|tcp
+// plant` solo LK_FS: escriben un programa con exec_buf), y `zone halt` y
+// `zone destroy` además de LK_ZONE toman LK_NET porque release_proc cierra
+// los sockets de los procesos que retiran. lk_shell_take los toma en orden
+// (FS, ZONE, NET). La consola (LK_CON) va por línea, en
 // putc. Los comandos que no se permiten con zonas en segundo plano solo
 // corren sin procesos vivos y no toman nada: si arrancan procesos lo hacen
 // con sched_go, que deja libres los candados del shell mientras corren.
@@ -477,8 +496,14 @@ fn cmd_locks() -> i64 {
     if (cmd_is("fs")) { return LKB_FS; }
     if (cmd_is("disk")) { return LKB_FS; }
     if (cmd_is("ps")) { return LKB_ZONE; }
+    if (cmd_is("net")) { return LKB_NET; }
+    if (cmd_is("udp") || cmd_is("tcp")) {
+        if (fs_scan(3, fs_sub) >= 0 && fs_is("plant")) { return LKB_FS; }
+        return LKB_NET;
+    }
     if (cmd_is("zone")) {
         if (fs_scan(4, fs_sub) < 0) { return LKB_ZONE; }
+        if (fs_is("halt") || fs_is("destroy")) { return LKB_ZONE | LKB_NET; }
         if (fs_is("boot") || fs_is("create")) { return LKB_FS | LKB_ZONE; }
         // ZONA-PERSIST-01: leen o escriben /etc/zonas.
         if (fs_is("save") || fs_is("unsave") || fs_is("load") || fs_is("autoboot")) { return LKB_FS | LKB_ZONE; }
@@ -550,7 +575,7 @@ fn cmd_rep() -> i64 {
     putc('\n');
     let t0 = ticks;
     let c0 = nsw_cmd;
-    let p0 = lk_parks[0] + lk_parks[1] + lk_parks[2];
+    let p0 = lk_parks_all();
     let i = 0;
     while (i < n) {
         let s = 0;
@@ -564,7 +589,7 @@ fn cmd_rep() -> i64 {
     }
     let t1 = ticks;
     let c1 = nsw_cmd;
-    let p1 = lk_parks[0] + lk_parks[1] + lk_parks[2];
+    let p1 = lk_parks_all();
     rep_on = 0;
     puts("rep fin n=");
     put_int(n);
