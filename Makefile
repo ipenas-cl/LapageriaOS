@@ -30,6 +30,7 @@
 #              (tests/qemu_fs2_test.sh).
 #   qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh;
 #              necesita cc para scripts/mkv1.c).
+#   qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh).
 #   qemu-ata-test  Solo la prueba del timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh).
 #   qemu-ahci-test  Solo la lectura de sectores por AHCI (tests/qemu_ahci_test.sh).
 #   qemu-ahci-fs-test  disk y fs sobre el disco SATA, por blk (tests/qemu_ahci_fs_test.sh, HR-03).
@@ -221,7 +222,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -790,6 +791,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_iso_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs2_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs3_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs03_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ata_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
@@ -958,6 +960,11 @@ qemu-fs2-test: $(OS_IMAGE)
 qemu-fs3-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs3_test.sh $(OS_IMAGE)
 
+# Solo FS-03 (diff, snap del, stat): fs diff entre snapshots y contra el vivo,
+# fs snap del con las cuentas de fs stat, uso por zona y códigos distintos.
+qemu-fs03-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs03_test.sh $(OS_IMAGE)
+
 # Solo FS-04/1: 6 corridas de la prueba de aislamiento con -icount shift=4,
 # a la vez, sin timeout ATA ("exec fail 1").
 qemu-ata-test: $(OS_IMAGE)
@@ -1012,6 +1019,7 @@ help:
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
+	@echo "  make qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."
 	@echo "  make qemu-cpu-test  Solo la cuota de CPU por zona (tests/qemu_cpu_test.sh)."
 	@echo "  make qemu-bigkernel-test  Solo el kernel grande con relleno, BIOS y UEFI (tests/qemu_bigkernel_test.sh)."

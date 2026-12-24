@@ -26,6 +26,30 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+FS-03 (diff, snap del, stat), desde `1c51d93` (PR 85, DTRACE-02; pin de
+Copihue v0.45.34, sin cambiarlo). Sin cambios en el formato del disco (v2,
+`AFS1`, `AINO`, 8 snapshots). docs/fs.md («Diff», «Uso»).
+
+- **`fs diff <A> [B]`**, estilo `zfs diff`: `+`, `-`, `M` (otro inodo o
+  tamaño) y `T` (archivo <-> directorio) por ruta completa; `(sin cambios)` y
+  `fs diff ok cambios=N`. Sin `B`, o con `live`, contra el árbol vivo.
+  Recorre los dos árboles sin asignar memoria (pila de 32 niveles y dos tablas
+  de 2 KiB en `.bss`) y no baja a dos directorios con el mismo inodo. Códigos
+  distintos: 11 argumentos, 16 sin snapshot A, 17 sin snapshot B, 18 más de
+  32 niveles; 8 también para un ciclo de directorios. Corre con zonas en
+  segundo plano (`bg_cmd_ok`, bajo `LK_FS`).
+- **`fs snap del <nombre>`**: lo mismo que `fs snap rm` (que no cambia),
+  con 11 si falta el nombre o sobra algo. `del` y `live` quedan reservados
+  como `rm`: no se pueden usar de nombre de snapshot (11).
+- **`fs stat`** sin ruta: `total`, `usados`, `libres`, `snaps`; `vivo`,
+  `solo_snaps`, `sistema`, `huerfanos`; y una línea por zona de `/zonas` con
+  sus bloques. Cierra siempre: `usados + libres = total`, `usados = sistema +
+  vivo + solo_snaps + huerfanos`, scrub = `2 + vivo + solo_snaps`. 8 si el
+  barrido encuentra algo roto. `fs stat <ruta>` no cambia.
+- Prueba: `tests/qemu_fs03_test.sh` (`make qemu-fs03-test`, en `make
+  qemu-test`), 10 `ok`; `make qemu-test` completo: **349 `ok`**, 0 FAIL, 0 SKIP, UEFI incluido. `kernel.bin` 853080 B, `.bss` 1069073 B, fin de imagen `0x5d5469`, `stage2.bin` 2521 B. `tests/qemu_shellpreempt_test.sh` suma `fs diff`,
+  `fs stat` y `fs snap del` (negado) con una zona en segundo plano.
+
 ZONA-PERSIST-01, persistencia de manifiestos de zonas entre reinicios, desde
 `41128de` (PR 84, DTRACE-01). Pin de Copihue sin cambios (v0.45.34). Formato
 del disco de FS v2 sin cambios. docs/zonas.md, «Persistencia de manifiestos».

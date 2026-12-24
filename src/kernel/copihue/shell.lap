@@ -99,7 +99,7 @@ fn cmd_help() -> i64 {
     puts("  ahci [lba]      controlador AHCI y lectura de un sector SATA\n");
     puts("  ahci w <lba> [p]  escribe un sector SATA (byte i = p+i) y lo verifica\n");
     puts("  nvme            detecta un controlador NVMe (sin driver)\n");
-    puts("  fs              archivos, directorios, snapshots, scrub, migrate\n");
+    puts("  fs              archivos, directorios, snapshots, diff, scrub, migrate\n");
     puts("  exec <nombre>   programa del disco en anillo 3\n");
     puts("  exec2 <a> <b>   dos programas del disco a la vez\n");
     puts("  fork plant|nomem|free  programas de fork/exec/wait, fork sin memoria, pool\n");
@@ -286,10 +286,23 @@ fn cmd_fs() -> i64 {
         if (pos < 0) { return fs_fail(11); }
         return fs_code(fs_list(fs_path));
     }
+    // `fs stat <ruta>` como siempre; sin ruta, el uso del disco (FS-03).
     if (fs_is("stat")) {
         pos = fs_scanp(pos, fs_path);
         if (pos < 0) { return fs_fail(11); }
+        if (fs_path[0] == 0) { return fs_code(fs_usage()); }
         return fs_code(fs_stat(fs_path));
+    }
+    // FS-03: `fs diff <snapA> [snapB|live]`. Sin B, o con `live`, contra el
+    // árbol vivo. Un tercer argumento es 11.
+    if (fs_is("diff")) {
+        pos = fs_scan(pos, fs_name);
+        if (pos < 0) { return fs_fail(11); }
+        pos = fs_scan(pos, fs_name2);
+        if (pos < 0) { return fs_fail(11); }
+        while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+        if (pos < line_len || fs_name[0] == 0) { return fs_fail(11); }
+        return fs_code(fs_diff(fs_name, fs_name2));
     }
     if (fs_is("snap")) {
         pos = fs_scan(pos, fs_name);
@@ -301,6 +314,18 @@ fn cmd_fs() -> i64 {
             let r = fs_snap_remove(fs_name);
             if (r != 0) { return fs_fail(r); }
             puts("fs snap rm ok\n");
+            return 0;
+        }
+        // FS-03: fs snap del <nombre>, lo mismo que rm. Sin nombre (o con
+        // algo más después) es 11; `rm` conserva su 7 de siempre.
+        if (fs_name[0] == 100 && fs_name[1] == 101 && fs_name[2] == 108 && fs_name[3] == 0) {
+            pos = fs_scan(pos, fs_name);
+            if (pos < 0 || fs_name[0] == 0) { return fs_fail(11); }
+            while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+            if (pos < line_len) { return fs_fail(11); }
+            let rd = fs_snap_remove(fs_name);
+            if (rd != 0) { return fs_fail(rd); }
+            puts("fs snap del ok\n");
             return 0;
         }
         let look = pos;
@@ -421,7 +446,8 @@ fn bg_cmd_ok() -> i64 {
     // lectura), `rep` (su comando se mira aparte) y `lock`.
     if (cmd_is("fs")) {
         if (fs_scan(2, fs_sub) < 0) { return 0; }
-        if (fs_is("cat") || fs_is("ls") || fs_is("stat")) { return 1; }
+        // FS-03: `fs diff` solo lee (bajo LK_FS, como cat y stat).
+        if (fs_is("cat") || fs_is("ls") || fs_is("stat") || fs_is("diff")) { return 1; }
         if (fs_is("write") || fs_is("append") || fs_is("create") || fs_is("mkdir") || fs_is("rm")) { return 1; }
         if (fs_is("scrub") || fs_is("check") || fs_is("bigw") || fs_is("bigr")) { return 1; }
         return 0;
