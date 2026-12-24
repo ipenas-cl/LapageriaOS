@@ -289,7 +289,7 @@ echo. Polling del bit DD. Sin TCP ni UDP. El detalle está en
 
 `zone` aísla procesos con tope de páginas, máscara de syscalls (niega por defecto), prefijo de archivos y tope de procesos. La zona 0 es la global. Un proceso de una zona no ve, no señala ni traza a los de otra (`tests/qemu_iso_test.sh`), y el cambio de zona en cada cambio de contexto tiene su prueba (`tests/qemu_zswitch_test.sh`). El detalle está en [docs/zonas.md](docs/zonas.md).
 
-Cuota de CPU por zona con tope duro (`zone cpu`, tarea ociosa cuando la zona acotada queda sola), `zone ls` con `cpu=<cuota>/20 tot=<ticks>`, `zone trace` para que una zona lea su propia traza y administración completa de zonas documentada (`docs/zonas.md`, «Administración de zonas»). Prueba: `tests/qemu_cpu_test.sh`.
+Cuota de CPU por zona con tope duro (`zone cpu`, tarea ociosa cuando la zona acotada queda sola), `zone ls` con `cpu=<cuota>/20 tot=<ticks>` y administración completa de zonas documentada (`docs/zonas.md`, «Administración de zonas»). Prueba: `tests/qemu_cpu_test.sh`.
 
 ZONAS-01: un manifiesto de texto crea, arranca, detiene y lista zonas
 (`zone create`/`boot`/`halt`/`list`), con raíz propia, cuota de memoria y
@@ -340,7 +340,7 @@ Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en
 - La CPU se mide con a lo sumo dos procesos (`zone pair`) y el corte ocurre en el tick del PIT solo en anillo 3: un proceso dentro de una syscall puede pasarse un tick.
 - La tabla de zonas vive en RAM: se pierde al reiniciar (los archivos de `/zonas/<nombre>` quedan).
 - Hasta 8 zonas, sin zonas anidadas ni migración de procesos entre zonas.
-- Una zona no prende ni apaga sondas ni lee la traza de otra; no hay una vista de trazas agregada por zona fuera de `traza dump zone=<n>` desde la global.
+- El trazador es solo de la zona global (DTRACE-01): una zona no lee ni sus propios eventos (las syscalls 23 y 24 le dan -70). La vista por zona es `trace filter zone <n>` desde el shell; no hay lectura delegada a una zona.
 - EX-08 (Copihue v0.44.3): `zatk` sale de `copihue --flat 0x400000 --axe1` (idéntico al armado a mano; `mkaxe.sh -a` acepta AXE1 y AXE2) y `cal` (`exec cal`) prueba `const N` en `[T; N]` y `align(4096) let` en un AXE2 (datos en `0x401000`, bss en `0x402000`).
 - EX-10 (Copihue v0.44.6): solo el pin (salta v0.44.5); trae `ms64 fn` para UEFI, aún sin usar. Kernel sin cambio: 535886 bytes, 1047 sectores.
 - EX-11 (Copihue v0.44.7): solo el pin; trae `--flat ADDR --pic` (RIP-relative), aún sin usar. Kernel sin cambio: 535886 bytes, 1047 sectores; `stage2.bin` 1990 bytes.
@@ -357,7 +357,7 @@ Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en
 - Desde EX-06 el compilador (v0.44.2) también sondea la pila en los prólogos con marco de 4096 bytes o más (pedido EX-03 cerrado, ver `docs/PEDIDOS_COPIHUE.md`). Desde EX-05 el compilador emite el AXE2 completo (`--flat 0x400000 --axe2`: texto, `let` con valor como datos, `let` sin valor como bss) y acepta `align(N)`, así que `pag2` y `atk2` ya no armen páginas a mano. Falta lo que sigue siendo del lenguaje: el AXE2 de Copihue solo sale para `0x400000` y siempre con el layout de la imagen (no hay AXE1 con `--axe2`, así que los programas chicos de una página siguen por `mkaxe.sh` y su cabecera de 16 bytes); no hay forma de poner un `let` en una página o dirección dada (`pag2` direcciona la página de datos con constantes para probarla); y embeber en el kernel cuesta unos 5 bytes de kernel por cada byte no nulo del programa (las palabras en cero se saltan): al pasar `pag2` (ahora con texto de 2 páginas, 1136 escrituras) y `atk2` (795) al compilador el kernel creció de 493621 a 510005 bytes (+16384). `par` y `parcpu` siguen siendo dos programas, y `grande` arma su AXE2 en el kernel (`exec bigplant`). Ver `docs/PEDIDOS_COPIHUE.md`, EX-01, EX-02 y EX-05.
 - Los ecos de RD-03 (`tests/qemu_tcp_test.sh`) siguen recuperando por el timer (`fast +0`): con respuestas de 1024 bytes y un búfer de envío de 4096 caben a lo más 4 segmentos en vuelo y uno perdido deja menos de 3 ACK repetidos. No hay Early Retransmit (RFC 5827) ni Limited Transmit (RFC 3042). Con segmentos chicos y una ráfaga la retransmisión rápida sí funciona (`tests/qemu_burst_test.sh`).
 
-`trace` tiene veinte sondas estáticas (ver [docs/trace.md](docs/trace.md)) y un anillo fijo de 64 registros. Apagada, la sonda es un chequeo. El detalle está en [docs/trace.md](docs/trace.md). VGA sigue duplicada en COM1, con `ticks`, `kbd_irqs` y la línea de cada excepción.
+`trace` tiene veintiuna sondas estáticas y un anillo fijo de 1024 registros, con interruptor maestro, filtros por zona, pid y tipo que actúan antes de grabar, contadores separados (`rec`, `dropped`, `nested`, `filtered`) y `trace stat` (DTRACE-01, `tests/qemu_dtrace_test.sh`). Apagada, la sonda es un chequeo. El detalle está en [docs/trace.md](docs/trace.md). VGA sigue duplicada en COM1, con `ticks`, `kbd_irqs` y la línea de cada excepción.
 
 ## Historial Tempo
 

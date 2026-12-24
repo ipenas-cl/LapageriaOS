@@ -153,7 +153,8 @@ fn sys_body(nr: i64, ch: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> SysRes {
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
         return SysRes { r: r, r2: 0 };
     }
-    // 23 trace_ctl, 24 trace_read (trace.lap). Una zona los niega por la máscara.
+    // 23 trace_ctl, 24 trace_read (trace.lap). Solo la zona global: zone_gate
+    // las niega a las demás con TRACE_E_DENIED (DTRACE-01).
     if (nr == 23) {
         let r = trace_sys_ctl(ch, a2, a3);
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }

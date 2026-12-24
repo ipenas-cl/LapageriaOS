@@ -5,13 +5,13 @@
 # 23 y 24) salvo donde hace falta que el propio programa no deje eventos:
 # ahí se usa el comando `trace` del shell, que no es un proceso.
 #
-#   traza ls          20 sondas, todas apagadas al arrancar
+#   traza ls          21 sondas, todas apagadas al arrancar
 #   traza ptr         punteros malos a las syscalls 23 y 24 dan -14, args malos -22
 #   sys-enter/exit    exec hola: 13 entradas y 12 salidas exactas; cada sonda
 #                     se prende y apaga sola
 #   filtros           exec2 hola hola (pid 1 y 2): dump por pid, evento y zona
 #   irq-kbd           teclear un comando deja ~2 IRQ por tecla (make y break)
-#   pit + anillo      el anillo (64) da la vuelta: ticks consecutivos, lost > 0
+#   pit + anillo      el anillo (1024) da la vuelta: ticks consecutivos, lost > 0
 #   UDP               udp-rx / udp-tx / irq-net == lo que cuenta `udp stat`
 #   TCP               tcp-state / tcp-retx / tcp-rst == lo que cuenta `tcp stat`,
 #                     con eco de 64 KiB, un segmento perdido y un RST
@@ -139,7 +139,7 @@ evs() { win "$1" | grep '^t '; }
 # Número de eventos que declara `trace end n K` en la última corrida de $1.
 endn() { win "$1" | sed -n 's/^trace end n \([0-9]*\) lost [0-9]*$/\1/p'; }
 
-NAMES="sys-enter sys-exit switch pf pit pg-alloc pg-free blk-read blk-write net-rx net-tx irq-kbd irq-net udp-rx udp-tx tcp-state tcp-retx tcp-rst zone-switch zone-deny"
+NAMES="sys-enter sys-exit switch pf pit pg-alloc pg-free blk-read blk-write net-rx net-tx irq-kbd irq-net udp-rx udp-tx tcp-state tcp-retx tcp-rst zone-switch zone-deny zone-state"
 
 start_qemu
 for _ in $(seq 150); do grep -q "lapageria> " "$SERIAL" 2>/dev/null && break; sleep 0.2; done
@@ -162,7 +162,7 @@ typewait "fs rm tcphog" 30
 typewait "zone plant" 50
 has "zone plant ok" || fail "zone plant"
 
-# 1. Las 20 sondas existen y arrancan apagadas.
+# 1. Las 21 sondas existen y arrancan apagadas.
 typewait "traza ls" 100
 got=$(win "traza ls" | awk '/^[0-9]+ / { printf "%s:%s:%s:%s ", $1, $2, $3, $4 }')
 want=""
@@ -170,7 +170,7 @@ i=0
 for n in $NAMES; do want="$want$i:$n:off:0 "; i=$((i + 1)); done
 [ "$got" = "$want" ] || fail "traza ls: [$got], esperaba [$want]"
 win "traza ls" | grep -qx "trace lost 0" || fail "traza ls sin 'trace lost 0'"
-echo "ok   traza ls: 20 sondas (syscalls, IRQ, red, zonas), todas apagadas al arrancar"
+echo "ok   traza ls: 21 sondas (syscalls, IRQ, red, zonas), todas apagadas al arrancar"
 
 # 2. Punteros y argumentos malos contra las syscalls 23 y 24.
 typewait "traza ptr" 100
@@ -236,7 +236,7 @@ printf '%s\n' "$l" | grep -q ' irq-kbd pid 0 a 37 b 0 z 0 c [0-9]*$' || fail "fa
 printf '%s\n' "$l" | grep -q ' irq-kbd pid 0 a 165 b 0 z 0 c [0-9]*$' || fail "falta el break de 'k' (scancode 165)"
 echo "ok   irq-kbd: $k IRQ al teclear 'trace count' (11 teclas y ret, make y break), scancodes 37 y 165 de la 'k' de 'trace off irq-kbd'"
 
-# 6. El anillo (64) da la vuelta: ticks consecutivos y lost > 0.
+# 6. El anillo (1024; con pit, 10,24 s) da la vuelta: ticks consecutivos y lost > 0.
 typewait "trace clear" 30
 typewait "trace on pit" 30
 lost=0
@@ -257,7 +257,7 @@ printf '%s\n' "$l" | awk '
       if (NR > 1 && t != prev + 1) { print "salto de tick en " $0 > "/dev/stderr"; bad = 1 }
       prev = t }
     END { exit bad }' || fail "ticks no consecutivos tras dar la vuelta el anillo"
-echo "ok   anillo de 64: dio la vuelta (lost $lost) y los últimos 32 pit son ticks consecutivos"
+echo "ok   anillo de 1024: dio la vuelta (lost $lost) y los últimos 32 pit son ticks consecutivos"
 
 # 6b. Marca de ciclos (rdtsc): cada evento trae `c <tsc>`. En los 32 pit
 # consecutivos crece de un evento al siguiente y siempre es positiva.
@@ -391,14 +391,16 @@ typewait "traza dump ev=zone-deny zone=0 n=32" 100
 echo "ok   zone-deny: $zd eventos (niega $niega (syscalls y rutas) + fuga $fuga), todos de la zona 1; zone=0 no ve ninguno"
 typewait "trace clear" 30
 typewait "traza zone 1" 100
-win "traza zone 1" | grep -qx "traza zone 0 deny -1" || fail "traza zone 1: $(win 'traza zone 1' | tr '\n' '|')"
+# DTRACE-01: la 23 desde una zona da TRACE_E_DENIED (-70), antes de mirar la
+# máscara, con zone-deny b 5 (antes -1 y b 1, la negación de la máscara).
+win "traza zone 1" | grep -qx "traza zone 0 deny -70" || fail "traza zone 1: $(win 'traza zone 1' | tr '\n' '|')"
 typewait "traza dump ev=zone-switch n=4" 100
 l=$(evs 'traza dump ev=zone-switch n=4')
 [ "$(printf '%s\n' "$l" | wc -l | tr -d ' ')" = 1 ] || fail "zone-switch: esperaba 1 evento: $l"
 printf '%s\n' "$l" | grep -q ' zone-switch pid 1 a 0 b 1 z 1 c [0-9]*$' || fail "zone-switch: $l"
 typewait "traza dump ev=zone-deny n=4" 100
-evs 'traza dump ev=zone-deny n=4' | grep -q ' zone-deny pid 1 a 23 b 1 z 1 c [0-9]*$' || fail "zone-deny de la syscall 23 en la zona 1"
-echo "ok   zone-switch: un proceso de la zona 0 pasa a la zona 1 (a 0 b 1) y su syscall 23 queda denegada por la máscara (zone-deny a 23 b 1)"
+evs 'traza dump ev=zone-deny n=4' | grep -q ' zone-deny pid 1 a 23 b 5 z 1 c [0-9]*$' || fail "zone-deny de la syscall 23 en la zona 1"
+echo "ok   zone-switch: un proceso de la zona 0 pasa a la zona 1 (a 0 b 1) y su syscall 23 queda negada por el trazador (-70, zone-deny a 23 b 5)"
 
 # 10. Con todo apagado no se graba nada, y las zonas niegan las syscalls 23 y 24.
 typewait "traza off all" 100
@@ -408,7 +410,7 @@ sleep 0.5
 typewait "trace count" 30
 sum=$(win "trace count" | awk '$1 == "probe" { s += $3 } END { print s + 0 }')
 [ "$sum" = 0 ] || fail "con todo apagado quedaron $sum eventos"
-echo "ok   traza off all: con las 20 sondas apagadas no se grabó ningún evento"
+echo "ok   traza off all: con las 21 sondas apagadas no se grabó ningún evento"
 typewait "net down" 100
 typewait "echo vivo" 30
 has "vivo" || fail "el shell no respondió"

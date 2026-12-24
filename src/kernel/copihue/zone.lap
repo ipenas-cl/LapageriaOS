@@ -249,11 +249,11 @@ fn zone_acquire(z: i64) -> i64 {
     return 0;
 }
 
-fn zone_release(z: i64) -> i64 {
+fn zone_release(z: i64, pid: i64) -> i64 {
     if (z < 0 || z >= 8) { return 0; }
     if (zone_nproc[z] > 0) { zone_nproc[z] = zone_nproc[z] - 1; }
     // ZONAS-01: el último proceso de una zona `running` se fue solo.
-    if (zone_nproc[z] == 0) { zm_last_gone(z); }
+    if (zone_nproc[z] == 0) { zm_last_gone(z, pid); }
     return zone_nproc[z];
 }
 
@@ -282,11 +282,20 @@ fn zone_gate(nr: i64) -> i64 {
     if (sched_on == 0) { return 0; }
     let z = proc_zone[cur_i];
     if (z <= 0) { return 0; }
-    // Sonda 19: a = número de syscall, b = motivo (1 máscara, 2 escape de zona).
+    // Sonda 19: a = número de syscall, b = motivo (1 máscara, 2 escape de zona,
+    // 5 trazador).
     if (nr == 9) {
         zone_fuga[z] = zone_fuga[z] + 1;
         if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 2); }
         return 0 - 2;
+    }
+    // DTRACE-01: el trazador (23 trace_ctl, 24 trace_read) es solo de la zona
+    // global, tenga o no la zona esas syscalls en su máscara. Negación con
+    // código propio (TRACE_E_DENIED, no el -1 de la máscara); zone-deny b = 5.
+    if (nr == 23 || nr == 24) {
+        zone_niega[z] = zone_niega[z] + 1;
+        if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 5); }
+        return TRACE_E_DENIED;
     }
     if (nr <= 0 || nr >= 62) {
         zone_niega[z] = zone_niega[z] + 1;
@@ -900,18 +909,9 @@ fn zone_fork(pos: i64) -> i64 {
     return 0;
 }
 
-// `zone trace nombre`: agrega las syscalls 23 y 24 (trace_ctl, trace_read).
-// Aun con ellas la zona solo lee sus propios eventos (trace.lap).
-fn zone_trace(pos: i64) -> i64 {
-    let p = fs_scan(pos, fs_name);
-    if (p < 0) { return zone_fail(11); }
-    let z = zone_by_name(fs_name);
-    if (z <= 0) { return zone_fail(11); }
-    if (zone_st[z] != 0) { return zm_fail(ZE_HASMAN); }
-    zone_mask[z] = zone_mask[z] | (1 << 23) | (1 << 24);
-    puts("zone trace ok\n");
-    return 0;
-}
+// DTRACE-01: `zone trace nombre` (agregaba 23 y 24 para que la zona leyera sus
+// propios eventos) ya no existe: el trazador es solo de la zona global
+// (zone_gate). `zone trace` cae en `zone fail 11`, como un subcomando que no hay.
 
 // `zone par`: escribe `par` (src/user/par.lap) en el disco.
 fn zone_plant_par() -> i64 {
@@ -1098,7 +1098,6 @@ fn cmd_zone() -> i64 {
     if (fs_is("par")) { return zone_plant_par(); }
     if (fs_is("parcpu")) { return zone_plant_parcpu(); }
     if (fs_is("sched")) { return zone_sched(pos); }
-    if (fs_is("trace")) { return zone_trace(pos); }
     if (fs_is("fork")) { return zone_fork(pos); }
     if (fs_is("pair")) { return zone_pair_run(pos); }
     // ZONAS-01 (zman.lap): zonas con manifiesto.
