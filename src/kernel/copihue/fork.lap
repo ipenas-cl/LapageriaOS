@@ -569,7 +569,8 @@ fn sys_exec(uname: i64) -> i64 {
         let k = 0;
         let nn = proc_npages[pi];
         while (k < nn) {
-            free_page(proc_pages[pi * 32 + k]);
+            let kl: i64 = 0;
+            pmm_unref(proc_pages[pi * 32 + k], &kl);
             k = k + 1;
         }
         charge_zone = 0;
@@ -591,8 +592,11 @@ fn sys_exec(uname: i64) -> i64 {
     write_cr3(proc_pml4[pi]);
     let f = 0;
     i = 0;
+    // COW-01: la imagen vieja puede estar compartida con el padre o un hijo
+    // (fork): se suelta la referencia; el marco vuelve si era la última.
     while (i < oldn) {
-        if (free_page(ux_old[i]) == PMM_OK) { f = f + 1; }
+        let left: i64 = 0;
+        if (pmm_unref(ux_old[i], &left) == PMM_OK) { f = f + 1; }
         i = i + 1;
     }
     charge_zone = 0;

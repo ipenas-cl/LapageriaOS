@@ -445,10 +445,15 @@ fn release_proc(pi: i64) -> i64 {
     let n = proc_npages[pi];
     let f = 0;
     let i = 0;
+    // COW-01: cada página registrada suelta su referencia (pmm_unref). Un
+    // marco que otro proceso todavía comparte tras fork se queda con él; el
+    // último que lo suelta lo devuelve al pool, y la zona que lo pagó recupera
+    // la página (pmm_zone). f cuenta las páginas que este proceso soltó.
     while (i < n) {
         let pa = proc_pages[pi * 32 + i];
-        let r = free_page(pa);
-        if (r == PMM_OK && page_is_free(pa) != 0) {
+        let left: i64 = 0;
+        let r = pmm_unref(pa, &left);
+        if (r == PMM_OK && (left > 0 || page_is_free(pa) != 0)) {
             f = f + 1;
             released_ok = released_ok + 1;
         } else {
