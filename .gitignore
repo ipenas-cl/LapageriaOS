@@ -36,6 +36,8 @@ src/kernel/copihue/ptab_img.lap
 src/kernel/copihue/wblk_img.lap
 src/kernel/copihue/fsw_img.lap
 src/kernel/copihue/falla_img.lap
+src/kernel/copihue/cow_img.lap
+src/kernel/copihue/cowq_img.lap
 
 *.o
 *.img

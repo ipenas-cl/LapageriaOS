@@ -19,6 +19,7 @@
 #   qemu-http-test  Solo el servidor HTTP/1.0 de anillo 3 (tests/qemu_http_test.sh).
 #   qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh).
 #   qemu-dtrace-test  Solo el trazador con filtros, maestro y negación por zona (tests/qemu_dtrace_test.sh).
+#   qemu-cow-test  Solo la copia en escritura de fork: refcount, cuota de zona y sin fugas (tests/qemu_cow_test.sh).
 #   qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh).
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
@@ -187,6 +188,8 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/wblk_img.lap \
                      $(KERNEL_SRC)/copihue/fsw_img.lap \
                      $(KERNEL_SRC)/copihue/falla_img.lap \
+                     $(KERNEL_SRC)/copihue/cow_img.lap \
+                     $(KERNEL_SRC)/copihue/cowq_img.lap \
                      $(KERNEL_SRC)/copihue/fork.lap \
                      $(KERNEL_SRC)/copihue/zone_img.lap \
                      $(KERNEL_SRC)/copihue/atk_img.lap \
@@ -475,6 +478,26 @@ $(FALLA_IMG): src/user/falla.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FALLA_AXE) src/user/falla.lap > $(BUILD_DIR)/falla.sizes
 	scripts/chksizes.sh $(BUILD_DIR)/falla.sizes entry=0x400000 data=0 bss=0
 	scripts/mkaxe.sh -a $(FALLA_AXE) $@ falla_fill
+
+# COW-01: cow (copia en escritura tras fork en la zona global: refcount,
+# escrituras de anillo 3 y de anillo 0, fork múltiple y anidado, sin fugas) y
+# cowq (la cuota de la zona al copiar). AXE2 del compilador. `fork plant` los
+# escribe; tests/qemu_cow_test.sh los corre. cow tiene `val` en la página de
+# datos y `kbuf` sola en la de bss (align(4096)).
+COW_AXE = $(BUILD_DIR)/cow.axe
+COW_IMG = $(KERNEL_SRC)/copihue/cow_img.lap
+COWQ_AXE = $(BUILD_DIR)/cowq.axe
+COWQ_IMG = $(KERNEL_SRC)/copihue/cowq_img.lap
+
+$(COW_IMG): src/user/cow.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(COW_AXE) src/user/cow.lap > $(BUILD_DIR)/cow.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/cow.sizes entry=0x400000 data_at=0x401000 bss_at=0x402000 bss=4096
+	scripts/mkaxe.sh -a $(COW_AXE) $@ cow_fill
+
+$(COWQ_IMG): src/user/cowq.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(COWQ_AXE) src/user/cowq.lap > $(BUILD_DIR)/cowq.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/cowq.sizes entry=0x400000 data_at=0x401000
+	scripts/mkaxe.sh -a $(COWQ_AXE) $@ cowq_fill
 
 # Programa de la zona. Misma cabecera AXE1; zone plant lo escribe como ztest.
 ZONE_BIN = $(BUILD_DIR)/zona.bin
@@ -765,6 +788,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_cow_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
@@ -827,6 +851,11 @@ qemu-shellpreempt-test: $(OS_IMAGE)
 .PHONY: qemu-fork-test
 qemu-fork-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
+
+# COW-01: solo la copia en escritura de fork (tests/qemu_cow_test.sh).
+.PHONY: qemu-cow-test
+qemu-cow-test: $(OS_IMAGE) $(DATA_IMG)
+	$(TESTS_DIR)/qemu_cow_test.sh $(OS_IMAGE)
 
 # Solo scripts/mkaxe.sh (EX-02): cabeceras AXE1 y AXE2, relleno, bss y rechazos.
 # No arranca QEMU.
@@ -960,6 +989,7 @@ help:
 	@echo "  make qemu-http-test  Solo el servidor HTTP/1.0 de anillo 3 (tests/qemu_http_test.sh)."
 	@echo "  make qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh)."
 	@echo "  make qemu-dtrace-test  Solo el trazador con filtros, maestro y negación por zona (tests/qemu_dtrace_test.sh)."
+	@echo "  make qemu-cow-test  Solo la copia en escritura de fork: refcount, cuota de zona y sin fugas (tests/qemu_cow_test.sh)."
 	@echo "  make qemu-zswitch-test  Solo el cambio de zona en switch_to (tests/qemu_zswitch_test.sh)."
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."

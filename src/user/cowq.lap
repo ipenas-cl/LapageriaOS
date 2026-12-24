@@ -1,0 +1,116 @@
+// cowq: la cuota de la zona al copiar una página COW (COW-01). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o cowq.axe cowq.lap
+//
+// `fork plant` lo escribe en la raíz como cowq. tests/qemu_cow_test.sh lo
+// corre en una zona con `zone fork` (zone exec <zona> cowq):
+//
+//   cowq start stat=S       mem_stat (33) desde la zona: MSTAT_E_DENIED (-80)
+//   fork                    el hijo comparte val (0x401000) con el padre
+//   cowq child alloc=N err=E
+//                           el hijo pide páginas (syscall 8) hasta que la zona
+//                           llega a su cuota: E = ZONE_E_QUOTA (-42)
+//   (el hijo escribe val)   la copia COW necesita un marco y la zona no tiene:
+//                           el kernel imprime `cow deny pid=P va=... why=quota`
+//                           y termina al hijo (vector 14, código 270)
+//   cowq parent wait=C      C = 270 (256 + 14)
+//   cowq parent val=33      el marco compartido no cambió
+//   cowq parent wrote=66    el padre escribe val: el marco ya tiene una sola
+//                           referencia y no hace falta cuota
+//
+// Si el hijo sobreviviera a la escritura imprime `cowq child survived` y sale
+// con 9.
+
+let val: i64 = 11;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn kv(k: *u8, v: i64) {
+    say(k);
+    put_num(v);
+}
+
+fn child_part() {
+    let n: i64 = 0;
+    let r: i64 = 0;
+    while (n < 64) {
+        r = syscall(8);
+        if (r != 0) { break; }
+        n = n + 1;
+    }
+    kv("cowq child alloc=", n);
+    kv(" err=", r);
+    emit(10);
+    val = 22;
+    say("cowq child survived");
+    emit(10);
+    syscall(5, 9);
+}
+
+fn cowq_main() {
+    val = 33;
+    kv("cowq start stat=", syscall(33, 0, 0));
+    emit(10);
+    let pid = syscall(29);
+    if (pid == 0) {
+        child_part();
+        return;
+    }
+    if (pid < 0) {
+        kv("cowq fork err=", pid);
+        emit(10);
+        return;
+    }
+    let (w, code) = syscall2(31, pid, 0);
+    kv("cowq parent wait=", code);
+    kv(" pid=", w - pid);
+    emit(10);
+    kv("cowq parent val=", val);
+    emit(10);
+    val = 66;
+    kv("cowq parent wrote=", val);
+    emit(10);
+}
+
+naked fn _start() {
+    cowq_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
