@@ -2,8 +2,8 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.51, commit
-`08d74e862309b79610065f3531fc5ec95731a1a9` (PIN51). Hasta PIN51 el pin era v0.45.50,
+Compilador fijado en el Makefile: v0.45.52, commit
+`d0befa304020b221c74d2904a754f7f24415c2cf` (PIN52). Hasta PIN52 el pin era v0.45.51, commit `08d74e862309b79610065f3531fc5ec95731a1a9` (PIN51). Hasta PIN51 el pin era v0.45.50,
 commit `cc5652c1f74b06eebb34560b308d8f3afc17af78` (PIN50). Hasta PIN50 el pin era v0.45.47, commit `2fe96b56e598cf22156ccd65b377dfa706eb23ad` (PIN47). Hasta PIN47 el pin era v0.45.44,
 commit `676307499c3db5d97347c2c25448efca2934e490` (PIN44). Hasta PIN44 el pin era v0.45.34,
 commit
@@ -40,6 +40,16 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## PIN52 (pin v0.45.52)
+
+Pin de Copihue v0.45.51 → v0.45.52 (`d0befa304020b221c74d2904a754f7f24415c2cf`),
+en el PR 103, tras mergear `d659d66` (PR 105, ACPI-01). Sin errores ni avisos
+de compilación y sin cambios de código. v0.45.52 quita los topes del mapa de
+`--flat`, suma `$` al ensamblador propio, corrige la sección vacía de
+`--flat --elf` y vuelve dinámicas las tablas de traits, métodos e `impl`.
+Los binarios salen idénticos byte a byte a los de v0.45.51 sobre el mismo
+árbol. No hay pedido nuevo a Copihue.
 
 ## PIN51 (pin v0.45.51)
 

@@ -6,6 +6,23 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+PIN52, pin de Copihue v0.45.51 → v0.45.52 (`d0befa3`), en la rama `pin-v0.45.50` (PR 103),
+tras mergear `origin/main` `d659d66` (PR 105, ACPI-01). El árbol compila sin
+errores ni avisos con v0.45.52; no hizo falta cambiar código.
+
+- v0.45.52 (190, 191, 192): el mapa de `--flat` ya no tiene tope de 2048
+  etiquetas ni 64 secciones; el ensamblador propio acepta `$`, byte a byte
+  igual a `nasm`; una sección vacía fuera de imagen en `--flat --elf` ya no
+  da error falso; las tablas de traits, métodos e `impl` crecen con el
+  programa. Nada de esto cambia el código del kernel.
+- Se conserva el merge de `d659d66` (ACPI-01 y FS-06) y el arreglo de la
+  carrera de `tests/qemu_smf01_test.sh`.
+- `kernel.bin` (1209745 B, 2363 sectores), `stage2.bin` (2566 B), el cargador
+  UEFI (`loader.bin` 8506 B) y los 72 `.axe`/`.sizes` de usuario son
+  idénticos byte a byte (`cmp`) a los de v0.45.51 sobre el mismo árbol.
+  `.bss` 1190520 B en `0x528000`, fin de imagen `0x64aa78`.
+- El `make qemu-test` completo lo corre el CI del PR 103.
+
 PIN51, pin de Copihue v0.45.50 → v0.45.51 (`08d74e8`), sobre `f6aa112`
 (PR 104, FS-06), en la rama `pin-v0.45.50` (PR 103). El árbol compila sin
 errores ni avisos con v0.45.51; no hizo falta cambiar código del kernel.
