@@ -32,6 +32,7 @@
 #   qemu-smf01-test  Solo la supervisión y el reinicio automático de zonas (SMF-01), con reinicio (tests/qemu_smf01_test.sh).
 #   qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh, ZONA-SVC-01).
 #   qemu-apic01-test  Solo el Local APIC, el timer del LAPIC calibrado y `apic`, BIOS y UEFI (tests/qemu_apic01_test.sh, APIC-01).
+#   qemu-memsec01-test  Solo NXE, WP, W^X estricto, guardas, #PF clasificado y `memsec`, BIOS y UEFI (tests/qemu_memsec01_test.sh, MEM-SEC-01).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
@@ -905,6 +906,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_obs02_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red05_test.sh $(OS_IMAGE)
 	$(MAKE) qemu-apic01-test
+	$(MAKE) qemu-memsec01-test
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -984,6 +986,12 @@ qemu-zonasvc01-test: $(OS_IMAGE)
 .PHONY: qemu-apic01-test
 qemu-apic01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
 	$(TESTS_DIR)/qemu_apic01_test.sh $(OS_IMAGE) $(UEFI_ESP)
+
+# MEM-SEC-01: EFER.NXE, CR0.WP, W^X estricto, guardas de pila, clasificación del
+# #PF y `memsec`, por BIOS y por UEFI (tests/qemu_memsec01_test.sh). Sin OVMF falla.
+.PHONY: qemu-memsec01-test
+qemu-memsec01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
+	$(TESTS_DIR)/qemu_memsec01_test.sh $(OS_IMAGE) $(UEFI_ESP)
 
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
