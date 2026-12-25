@@ -6,6 +6,48 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+MEM-SEC-01, seguridad de memoria estilo OpenBSD (W^X estricto, NX, guardas de
+pila, `#PF` clasificado), desde `25745ba` (PR 102, APIC-01). Pin de Copihue sin
+cambios (v0.45.47). Un archivo fuente nuevo, `src/kernel/copihue/memsec.lap`,
+importado después de `vm.lap` y en `COPIHUE_KERNEL_SRC`; cuatro programas de
+usuario (`src/user/msnx.lap`, `mswx.lap`, `msguard.lap`, `msmap.lap`).
+docs/memsec.md.
+
+- EFER.NXE y CR0.WP: siguen en `nx_init`, el mismo camino por BIOS y por UEFI;
+  `memsec` los lee en vivo (`nxe=1 wp=1 wx=on cpu_nx=1` en los dos). Sin NX en
+  la CPU, CR0.WP se prende igual y `memsec` dice `nxe=0 wx=off cpu_nx=0`.
+- Mapeador (`paging.lap`): con NXE, `map_in` y `protect_in` niegan toda hoja
+  W+X con `MAP_E_WX` (18) antes de bajar por las tablas (sin tabla ni hoja
+  nueva) y suben `wx_map_denied`. `MAP_E_GUARD` (19): `map_user_r` (sched.lap,
+  nueva; `map_user` la envuelve) no mapea nunca la guarda del proceso.
+- Guardas: `proc_guard[pi]` (`0x40E000` AXE1, `0x411000` AXE2), fijada por
+  `legacy_fill` e `image_fill`, heredada por fork, guardada y repuesta por
+  exec desde anillo 3. El AXE1 arma siempre la guarda: `build_guard` desaparece
+  (todos los que llamaban lo ponían en 1).
+- `#PF` de anillo 3 (`exc14` → `ms_note`): `guard` (no presente en la
+  guarda), `nx` (fetch de una hoja de usuario con NX), `wx` (escritura en una
+  hoja de usuario sin W ni `PTE_COW`) u `other`, cada una con su contador; el
+  kill agrega `memsec kill kind=<clase> pid=<n> err=... cr2=...`.
+- Syscall 36 `mem_map(va, prot)` en `0x600000..0x6FFFFF`: RW+NX, RX o R (W+NX
+  primero, `protect_in` después); W+X -90, guarda -91, rango -92, ya mapeada
+  -93, sin marco -94, prot -95, sin planificador -96, cuota -97. Toma `LK_ZONE`.
+- Shell: `memsec` (estado, contadores, hojas reales de `.text`/`.data`/`.bss`/
+  pila del shell, `kguard=24/24`, `wx_leaves`, política de usuario, último
+  `#PF`), `memsec test-wx-map` (rechazo en anillo 0, `denied=2`), `memsec
+  plant`; `memsec fail 2 unknown` y `memsec fail 1 args`.
+- Prueba: `tests/qemu_memsec01_test.sh` (`make qemu-memsec01-test`, en `make
+  qemu-test`), BIOS y UEFI: 10 `ok` cada uno y `PASS qemu_memsec01_test (BIOS
+  y UEFI)`. Contra `25745ba` falla con salida 1 (`unknown command: memsec`;
+  docs/memsec01-vs-base-25745ba.log).
+- `make qemu-test` (OVMF de Homebrew, UEFI incluido, `/usr/sbin:/sbin` en el
+  PATH): 516 `ok`, 0 `FAIL`, 0 `SKIP`, salida 0; 20 `ok` son de
+  `qemu_memsec01_test.sh`. Los cuatro «FAIL» de la salida están dentro de
+  líneas `ok` (las `uefi: FAIL step=...` esperadas y el «sin FAIL» de la
+  prueba de CPU).
+- Tamaños: `boot.bin` 512 B, `stage2.bin` 2490 B, `kernel.bin` 1204335 B
+  (2353 sectores; base 1174770 B), `.bss` 1182328 B en `0x527000`, fin de
+  imagen `0x647a78` (base `0x63fa78`, tope `0x800000`).
+
 APIC-01, Local APIC (xAPIC) y timer del LAPIC calibrado, desde `981dad0`
 (PR 99, ZONA-SVC-01). Pin de Copihue sin cambios (v0.45.47). Un archivo
 fuente nuevo, `src/kernel/copihue/apic.lap` (30 `.lap` en

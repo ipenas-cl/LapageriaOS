@@ -1,3 +1,70 @@
+# MEM-SEC-01: seguridad de memoria estilo OpenBSD (W^X, NX, guardas, `#PF` clasificado)
+
+Rama `mem-sec-01`, desde `25745ba` (main, PR 102: APIC-01). Sin push ni PR.
+Pin de Copihue sin cambios (`COPIHUE_COMMIT ?= v0.45.47`). Sin Python: kernel
+y programas de usuario en Copihue, prueba en bash. Archivo nuevo
+`src/kernel/copihue/memsec.lap` (después de `vm.lap`); cambios en
+`paging.lap`, `nx.lap`, `sched.lap`, `fork.lap`, `exec.lap`, `idt.lap`,
+`usermode.lap`, `lock.lap`, `shell.lap`, `kernel.lap` y el Makefile. Detalle
+en `docs/memsec.md`.
+
+## Qué hay
+
+- **EFER.NXE y CR0.WP** activos por BIOS y por UEFI (`memsec`: `nxe=1 wp=1
+  wx=on cpu_nx=1` en los dos). Sin NX en la CPU: WP igual, `nxe=0 wx=off`.
+- **W^X en el mapeador**: `map_in`/`protect_in` con W y sin NX → `MAP_E_WX`
+  (18), sin tabla ni hoja, `wx_map_denied + 1`. La guarda → `MAP_E_GUARD` (19).
+- **Guardas** bajo la pila de todo proceso de usuario (`proc_guard`: `0x40E000`
+  AXE1, `0x411000` AXE2): exec, fork (heredada, sin hoja en el hijo), exec
+  desde anillo 3 y demos. `build_guard` desaparece. Pilas de anillo 0: las 24
+  guardas de siempre, verificadas (`kguard=24/24`).
+- **`#PF` de anillo 3 clasificado** (`guard`, `nx`, `wx`, `other`) por error
+  code, CR2 y la hoja; contador por clase; muere solo el infractor con
+  `memsec kill kind=...`.
+- **Syscall 36 `mem_map(va, prot)`**: RW+NX, RX o R; W+X -90, guarda -91,
+  rango -92, repetida -93, sin marco -94, prot -95, sin contexto -96, cuota -97.
+- **`memsec`**, `memsec test-wx-map`, `memsec plant`; `memsec fail 2 unknown`,
+  `memsec fail 1 args`.
+
+## `tests/qemu_memsec01_test.sh`
+
+`make qemu-memsec01-test`, también en `make qemu-test`. **10 `ok` por BIOS, 10
+por UEFI y `PASS qemu_memsec01_test (BIOS y UEFI)`**
+(`docs/memsec01-vs-mem-sec-01.log`): estado inicial, argumentos,
+`test-wx-map`, (a) `msnx` err 0x15 en la pila → `nx_faults=1`, (b) `mswx` err
+0x07 en `0x400000` → `wx_faults=1`, (c) `msguard` hijo de fork y padre err
+0x06 en `0x411xxx` → `guard_faults=2`, (d) `msmap` -90/-91/-92/-95/0/-93/0 →
+`wx_map_denied=3`, y después echo, PIT, `nx` (audit wx=0) y contadores exactos
+sin `kernel halted` ni `#DF`.
+
+**Contra la base `25745ba`** (compilada en `/tmp/memsec01-base` con el mismo
+Copihue, borrada después) **falla** con salida 1
+(`docs/memsec01-vs-base-25745ba.log`):
+
+```
+FAIL: [bios] falta la línea 'memsec nxe=1 wp=1 wx=on cpu_nx=1' (memsec|unknown command: memsec (try 'help')|lapageria> )
+```
+
+## Batería
+
+`make all && make qemu-test` (OVMF de Homebrew, UEFI incluido,
+`/usr/sbin:/sbin` en el PATH): **516 `ok`, 0 `FAIL`, 0 `SKIP`**, salida 0; 20
+`ok` son de `qemu_memsec01_test.sh`. Los cuatro «FAIL» están dentro de líneas
+`ok` (las `uefi: FAIL step=...` esperadas y «sin FAIL» de la prueba de CPU).
+Una corrida anterior se cortó a los 10 min por el tope del entorno (138 `ok`,
+0 FAIL hasta ahí), no por la prueba.
+
+## Tamaños
+
+| | base `25745ba` | `mem-sec-01` |
+|---|---|---|
+| `boot.bin` | 512 B | 512 B |
+| `stage2.bin` | 2490 B | 2490 B |
+| `kernel.bin` | 1174770 B (2295 sectores) | 1204335 B (2353 sectores) |
+| `.bss` | 1182328 B en `0x51f000` | 1182328 B en `0x527000` |
+| fin de imagen | `0x63fa78` | `0x647a78` (tope `0x800000`) |
+| `lapageriaos.img` | 4198912 B | 4198912 B |
+
 # APIC-01: Local APIC (xAPIC) y timer del LAPIC calibrado contra el PIT
 
 Rama `apic-01`, desde `981dad0` (main, PR 99: ZONA-SVC-01). Sin push ni PR.
