@@ -98,6 +98,8 @@ typeline() {
     sleep 0.2
 }
 prompts() { grep -c "lapageria> " "$SERIAL" 2>/dev/null || true; }
+# 0 si el serial termina en el prompt (el shell espera una tecla).
+idle() { [ "$(tail -c 11 "$SERIAL" 2>/dev/null)" = "lapageria> " ]; }
 typewait() {
     local before n i
     before=$(prompts)
@@ -122,7 +124,23 @@ win() {
 # want <comando> <línea exacta>: corre el comando y exige la línea en su salida.
 want() {
     typewait "$1" "${3:-50}"
+    # El prompt nuevo puede verse en el archivo serial antes de que la salida
+    # del comando termine de volcarse (o antes de que salga el prompt que la
+    # cierra). Se relee la ventana hasta 5 s, hasta que aparece la línea exacta
+    # y la ventana ya está cerrada por el prompt siguiente; si no, falla igual.
+    local i
+    for i in $(seq 50); do
+        if win "$1" | grep -qx -- "$2" && winclosed "$1"; then return 0; fi
+        sleep 0.1
+    done
     win "$1" | grep -qx -- "$2" || fail "'$1' debía dar '$2': $(win "$1" | tr '\n' '|')"
+}
+# 0 si la última corrida del comando $1 ya terminó con el prompt siguiente.
+winclosed() {
+    clean | awk -v c="lapageria> $1" '
+        $0 == c { cap = 1; closed = 0; next }
+        cap && /^lapageria> / { cap = 0; closed = 1 }
+        END { exit closed ? 0 : 1 }'
 }
 inwin() { win "$1" | grep -qx -- "$2" || fail "'$1' sin '$2': $(win "$1" | tr '\n' '|')"; }
 # mf <archivo> <línea>...: escribe un archivo nuevo, una línea por `fs append`.
@@ -261,6 +279,24 @@ ZG=5
 want "zone policy g always 5" "zone policy g always max=5 ok"
 typewait "zone boot g bg" 100
 waitline "gasta" 100
+# gasta escribe `gasta` una sola vez al arrancar. Si sale después del prompt de
+# `zone boot g bg`, el shell reimprime el prompt debajo (shell_reprompt), pero
+# recién cuando llega la próxima tecla: ese prompt extra lo contaría el
+# typewait siguiente y `want` leería la salida antes de tiempo (misma carrera
+# que en qemu_obs02_test.sh, PR 100). Si `gasta` quedó después del último
+# prompt, un ret con la línea vacía saca el prompt reimpreso y el suyo, y se
+# esperan los dos con el shell en el prompt.
+if ! idle; then
+    [ "$(clean | tail -c 6)" = gasta ] || fail "tras gasta el serial no termina en 'gasta' ni en el prompt"
+    before=$(prompts)
+    mon "sendkey ret"
+    for i in $(seq 600); do
+        [ "$(prompts)" -ge $((before + 2)) ] && idle && break
+        kill -0 "$QPID" 2>/dev/null || fail "qemu terminó esperando el prompt reimpreso"
+        sleep 0.05
+    done
+    [ "$(prompts)" -ge $((before + 2)) ] && idle || fail "ret tras gasta: sin el prompt reimpreso y el propio (tope 30s)"
+fi
 typewait "spin 20" 100
 want "zone stat g" "zone stat g estado=running restart=always restarts=0/5 last_exit=- halt=0 pend=0 proc=1"
 want "zone halt g" "zone halted g pag=0" 100
