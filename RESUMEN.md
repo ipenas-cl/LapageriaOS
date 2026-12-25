@@ -114,6 +114,42 @@ retiro de (e1) antes de tomar el candado). Comparación alternada de
 
 `grep -c '^import ' src/kernel/copihue/kernel.lap` = 62.
 
+## Arreglo de CI: fin real de la imagen (`stage2_big_test`)
+
+La CI de la rama (run 51739703199) pasó
+414 `ok`, pero falló en `tests/stage2_big_test.sh` con «la memoria en 0x610000
+no coincide con el archivo». La etapa 2 no tenía nada que ver.
+
+- **Causa:** el fin de imagen se calculaba como `kernel.bin` + la suma de los
+  `res*` de la `.bss` (en `make`, `stage2_big_test.sh` y
+  `qemu_bigkernel_test.sh`). `nasm -f bin` empieza la `.bss`
+  (`section .bss align=4096`) en el borde de 4 KiB que sigue a
+  `.text` + `.data` (`0x4FA253` → `0x4FB000`), y el `align 4096, resb 1` de
+  `kstk_area` también rellena. El mapa de nasm (`[map all]`) da
+  `__bss_end` = `0xFFFFFFFF80610EE8`, y la suma daba `0x60FE94`. La parte 1
+  comparaba desde `0x610000`. Al volcar la memoria, los 3816 bytes de
+  `0x610000..0x610EE7` (`cmp -l`: todos en 0, porque es la `.bss` que limpia
+  `_start`) diferían del relleno aleatorio, y todo lo demás coincidía. En
+  `5237a0a` el fin real es `0x60DD68` (la suma daba `0x60DA6C`): quedaba
+  664 B bajo `0x610000` por suerte.
+- **Arreglo:** `scripts/kimage_end.sh kernel.bin kernel.asm` imprime el
+  inicio y el fin reales de la `.bss` con las alineaciones de nasm. Ante una
+  línea de `.bss` que no sabe medir falla, en vez de subestimar. Lo usan los
+  tres: `make` imprime `bss 1138408 at 0x4fb000, image end 0x610ee8`;
+  `stage2_big_test.sh` compara desde `0x620000` (30 trozos de 64 KiB, y las
+  partes 2 y 3 siguen igual); en `qemu_bigkernel_test.sh` las tolerancias
+  de 8 KiB pasan a ser igualdades con el `nx map` del kernel en ejecución
+  (BIOS y UEFI: `bss 0x806d8000..0x807edee8`, exacto).
+- **Batería:** `make qemu-test` (UEFI incluido) **425 `ok`, 0 `FAIL`,
+  0 `SKIP`**, salida 0, a la primera.
+
+| `smf-01` actual | |
+|---|---|
+| `stage2.bin` | 2521 B |
+| `kernel.bin` | 1024595 B, 2002 sectores |
+| `.bss` | 1138408 B desde `0x4FB000` (la suma de `res*` da 1137729) |
+| fin de imagen | `0x610EE8` (antes se informaba `0x60FE94`; tope `0x800000`) |
+
 ## Qué queda fuera
 
 - Sin dependencias entre zonas, métodos propios de arranque o parada, ni

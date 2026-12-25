@@ -80,8 +80,11 @@
 # 0x400000..KERNEL_IMAGE_END, VA 0xFFFFFFFF80400000..): archivo + .bss
 # tienen que caber ahí. La .bss no ocupa sectores (nasm -f bin no la
 # escribe; _start la pone a cero). Tope del archivo: KERNEL_MAX_SECTORS =
-# KERNEL_SECTOR_CAP (la región entera). make suma los resb y resq de la .bss
-# y falla si KERNEL_PHYS + kernel.bin + .bss pasa de KERNEL_IMAGE_END. La
+# KERNEL_SECTOR_CAP (la región entera). make calcula el fin real de la imagen
+# (__bss_end) con scripts/kimage_end.sh: la .bss empieza alineada a 4096
+# después de kernel.bin y lleva sus `align` internos (SMF-01: sumar solo los
+# res* la dejaba hasta ~8 KiB corta), y falla si ese fin pasa de
+# KERNEL_IMAGE_END. La
 # etapa 2 y el cargador UEFI vuelven a validar el tamaño al arrancar. Ver
 # docs/higher-half.md.
 
@@ -249,7 +252,7 @@ $(STAGE2): $(BOOT_SRC)/stage2.lap $(KERNEL) $(COPIHUE) | $(BUILD_DIR)
 
 # Un solo archivo raíz. Los import de kernel.lap tienen que seguir el orden
 # de COPIHUE_KERNEL_SRC (sin contar el propio kernel.lap).
-$(KERNEL): $(COPIHUE_KERNEL_SRC) $(COPIHUE) | $(BUILD_DIR)
+$(KERNEL): $(COPIHUE_KERNEL_SRC) $(COPIHUE) scripts/kimage_end.sh | $(BUILD_DIR)
 	@echo "Compiling kernel with Copihue..."
 	@set -eu; \
 	  root=$(KERNEL_SRC)/copihue/kernel.lap; \
@@ -275,9 +278,11 @@ endif
 	nasm -f bin -o $@ $(BUILD_DIR)/kernel.asm
 	@set -eu; \
 	  size=$$(wc -c < $@ | tr -d ' '); \
-	  bss=$$(awk '/^__bss_start:/{s=1; next} /^__bss_end:/{s=0} s && /resb /{b += $$NF} s && /resw /{b += $$NF * 2} s && /resd /{b += $$NF * 4} s && /resq /{b += $$NF * 8} END{print b + 0}' $(BUILD_DIR)/kernel.asm); \
-	  end=$$(( $(KERNEL_LOAD_ADDR) + size + bss )); \
-	  printf 'kernel.bin: %s bytes, bss %s, image end 0x%x (max 0x%x)\n' "$$size" "$$bss" "$$end" "$(KERNEL_IMAGE_END)"; \
+	  lay=$$(scripts/kimage_end.sh $@ $(BUILD_DIR)/kernel.asm) || { rm -f $@; exit 1; }; \
+	  bss_at=$${lay% *}; bss_end=$${lay#* }; \
+	  bss=$$(( bss_end - bss_at )); \
+	  end=$$(( $(KERNEL_LOAD_ADDR) + bss_end )); \
+	  printf 'kernel.bin: %s bytes, bss %s at 0x%x, image end 0x%x (max 0x%x)\n' "$$size" "$$bss" "$$(( $(KERNEL_LOAD_ADDR) + bss_at ))" "$$end" "$(KERNEL_IMAGE_END)"; \
 	  test "$$size" -le $(KERNEL_MAX_BYTES) || { echo "kernel too large for stage 2"; rm -f $@; exit 1; }; \
 	  test "$$end" -le $(KERNEL_IMAGE_END) || { echo "kernel image and bss reach 0x$$(printf '%x' $$end), past 0x$$(printf '%x' $(KERNEL_IMAGE_END))"; rm -f $@; exit 1; }
 

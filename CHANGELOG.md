@@ -51,6 +51,22 @@ docs/zonas.md («Supervisión y reinicio (SMF-01)»).
   `FAIL`, 0 `SKIP`. `kernel.bin` 909077 B (antes 900096), `.bss` 1072001 B
   (antes 1071617), fin de imagen `0x5e3a96` (antes `0x5e1601`), `stage2.bin`
   2521 B.
+- Arreglo de CI (`tests/stage2_big_test.sh`: «la memoria en 0x610000 no
+  coincide con el archivo»). No era la etapa 2. El fin de imagen se calculaba
+  como `kernel.bin` + la suma de los `res*` de la `.bss`, pero `nasm -f bin`
+  alinea el inicio de la `.bss` a 4096 y el `align 4096, resb 1` de
+  `kstk_area` agrega hasta 4095 bytes. Con `kernel.bin` de 1024595 B el fin
+  calculado era `0x60FE94` y `__bss_end` real `0x610EE8` (mapa de nasm). La
+  prueba comparaba desde `0x610000` y los 3816 bytes de
+  `0x610000..0x610EE7` (`.bss` del kernel, en cero) diferían del relleno
+  aleatorio; de `0x610EE8` en adelante todo coincidía. En `main` el fin real
+  (`0x60DD68`) quedaba 664 B bajo `0x610000` por suerte. Nuevo
+  `scripts/kimage_end.sh`: inicio y fin reales de la `.bss` con las
+  alineaciones de nasm, y error ante una línea de `.bss` desconocida. Lo usan
+  el chequeo de `make` (que ahora imprime `bss N at 0x..., image end 0x...`),
+  `stage2_big_test.sh` (parte 1 desde `0x620000`, 30 trozos de 64 KiB;
+  partes 2 y 3 sin cambios) y `qemu_bigkernel_test.sh`, cuyas tolerancias de
+  8 KiB pasan a ser igualdades con el `nx map` del kernel en ejecución.
 
 ZONA-NET-01, IP exclusiva por zona y aislamiento de la red por zona, desde
 `6a709f4` (PR 86, COW-01; pin de Copihue v0.45.44, sin cambiarlo).
