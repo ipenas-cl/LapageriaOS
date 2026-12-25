@@ -1,0 +1,277 @@
+// APIC-01: Local APIC (xAPIC) del procesador de arranque y su timer.
+//
+// Detección: CPUID hoja 1, EDX bit 9 (APIC en el chip). Después el MSR
+// IA32_APIC_BASE (0x1B): bit 11 es el habilitado global, bit 10 el modo
+// x2APIC (registros por MSR, sin MMIO: no se usa aquí) y los bits 12..51 la
+// página física de los registros (0xFEE00000 en QEMU y casi todo el hardware).
+//
+// Mapeo: esa página va en las tablas base (CR3 0x1000), en LAPIC_VA, con
+// 0x1B = presente, escritura, PWT y PCD (sin caché: es MMIO), NX y SIN bit de
+// usuario: anillo 3 nunca la ve. Como el BAR del e1000 (net_cr3_in, net.lap),
+// el PML4 privado de un proceso no la tiene: el manejador del timer conmuta a
+// CR3 0x1000 para el EOI y vuelve al CR3 que encontró.
+//
+// Arranque (apic_init, después de idt_init: el PIT ya cuenta `ticks`):
+//   - SVR (0xF0) = 0x100 | 0xFF: APIC habilitado por software, espurio 0xFF.
+//   - TPR (0x80) = 0: acepta todas las prioridades.
+//   - LINT0 (0x350) = ExtINT y LINT1 (0x360) = NMI: el modo «virtual wire» en
+//     que el 8259 sigue entregando IRQ0 (PIT), IRQ1 (teclado), red y disco
+//     por el LAPIC. El PIC y el PIT quedan como estaban.
+//   - Calibración contra el PIT: divisor 16 (DCR 0x3E0 = 0x3), LVT timer
+//     (0x320) enmascarado, cuenta inicial (0x380) 0xFFFFFFFF al borde de un
+//     tick del PIT, LAPIC_CAL_TICKS ticks del PIT (100 Hz) después se lee la
+//     cuenta actual (0x390). lapic_init_cnt = cuentas por 10 ms (un tick).
+//   - Timer periódico en el vector 0x40: LVT = 0x20000 | 0x40, cuenta
+//     inicial = lapic_init_cnt. Cada interrupción suma lapic_ticks y manda
+//     EOI (0 en 0xB0). El espurio (0xFF) suma lapic_spurious y NO manda EOI.
+//
+// Sin LAPIC (o x2APIC, o deshabilitado en el MSR, o sin mapeo, o sin
+// calibración) el kernel sigue con el PIT y el PIC: lapic_state dice por qué,
+// una causa por valor. Nada entra en pánico.
+
+const LAPIC_VA = 0x3FFFF000;
+const LAPIC_VEC_TIMER = 0x40;
+const LAPIC_VEC_SPUR = 0xFF;
+const LAPIC_CAL_TICKS = 10;
+
+// lapic_state: un valor por causa (regla sshhole). 0 todavía no se probó.
+const LAPIC_S_NONE = 0;
+const LAPIC_S_ON = 1;
+// CPUID no tiene la hoja 1 o EDX bit 9 está en 0.
+const LAPIC_S_NOCPU = 2;
+// IA32_APIC_BASE bit 11 (APIC Global Enable) en 0.
+const LAPIC_S_OFF = 3;
+// IA32_APIC_BASE bit 10: el firmware lo dejó en x2APIC (sin MMIO).
+const LAPIC_S_X2 = 4;
+// map_in de la página de registros falló (lapic_map_err tiene el MAP_E_*).
+const LAPIC_S_MAP = 5;
+// La versión leída no es de un xAPIC (registro en todo unos o en cero).
+const LAPIC_S_BADVER = 6;
+// La cuenta no bajó durante la calibración (lapic_init_cnt quedaría en 0).
+const LAPIC_S_NOCAL = 7;
+
+// Códigos del comando `apic` (apic fail <n> <slug>).
+const APIC_E_ARGS = 1;
+
+let lapic_state: i64 = 0;
+let lapic_va: i64 = 0;
+let lapic_base: i64 = 0;
+let lapic_msr: i64 = 0;
+let lapic_map_err: i64 = 0;
+let lapic_init_cnt: i64 = 0;
+let lapic_cal_elapsed: i64 = 0;
+let volatile lapic_ticks: i64 = 0;
+let volatile lapic_spurious: i64 = 0;
+// Ticks del LAPIC que llegaron en anillo 3, y los que encontraron otro CR3
+// (el PML4 privado de un proceso) y conmutaron a 0x1000 para el EOI.
+let volatile lapic_user: i64 = 0;
+let volatile lapic_cr3sw: i64 = 0;
+
+fn lapic_state_name(s: i64) -> *u8 {
+    if (s == LAPIC_S_NONE) { return "unprobed"; }
+    if (s == LAPIC_S_ON) { return "active"; }
+    if (s == LAPIC_S_NOCPU) { return "nocpu"; }
+    if (s == LAPIC_S_OFF) { return "disabled"; }
+    if (s == LAPIC_S_X2) { return "x2apic"; }
+    if (s == LAPIC_S_MAP) { return "nomap"; }
+    if (s == LAPIC_S_BADVER) { return "badver"; }
+    if (s == LAPIC_S_NOCAL) { return "nocal"; }
+    return "?";
+}
+
+fn lapic_rd(off: i64) -> i64 {
+    let p: *volatile u32 = (lapic_va + off) as *volatile u32;
+    return p[0] & 0xFFFFFFFF;
+}
+
+fn lapic_wr(off: i64, v: i64) -> i64 {
+    let p: *volatile u32 = (lapic_va + off) as *volatile u32;
+    p[0] = v as u32;
+    return 0;
+}
+
+// CR3 base (0x1000) mientras se tocan los registros: un proceso de anillo 3
+// tiene su PML4 sin LAPIC_VA. Devuelve el CR3 anterior para lapic_cr3_out.
+fn lapic_cr3_in() -> i64 {
+    let old = read_cr3();
+    if (old != 0x1000) { write_cr3(0x1000); }
+    return old;
+}
+
+fn lapic_cr3_out(old: i64) -> i64 {
+    if (old != 0x1000) { write_cr3(old); }
+    return 0;
+}
+
+// Vector 0x40: timer periódico del LAPIC. Cuenta y EOI. No planifica: el
+// planificador sigue en el PIT (irq_timer, vector 32).
+interrupt fn irq_lapic_timer(frame: *InterruptFrame) {
+    lapic_ticks = lapic_ticks + 1;
+    if ((frame.cs & 3) == 3) { lapic_user = lapic_user + 1; }
+    let old = lapic_cr3_in();
+    if (old != 0x1000) { lapic_cr3sw = lapic_cr3sw + 1; }
+    lapic_wr(0xB0, 0);
+    lapic_cr3_out(old);
+}
+
+// Vector 0xFF: interrupción espuria del LAPIC. Sin EOI (SDM 10.9).
+interrupt fn irq_lapic_spurious() {
+    lapic_spurious = lapic_spurious + 1;
+}
+
+// 1 si CPUID dice que hay LAPIC en el chip (hoja 1, EDX bit 9).
+fn lapic_cpu_ok() -> i64 {
+    if (cpuid(0) < 1) { return 0; }
+    if ((cpuid_edx(1) & 0x200) == 0) { return 0; }
+    return 1;
+}
+
+// Página física de IA32_APIC_BASE: bits 12..51. El << 12 >> 24 << 12 deja
+// fuera los bits bajos (BSP, x2APIC, habilitado) y los altos reservados.
+fn lapic_msr_base(msr: i64) -> i64 {
+    return ((msr << 12) >> 24) << 12;
+}
+
+// Cuentas del timer en LAPIC_CAL_TICKS ticks del PIT, con el LVT enmascarado.
+// 0 si la cuenta no bajó.
+fn lapic_calibrate() -> i64 {
+    lapic_wr(0x3E0, 0x3);
+    lapic_wr(0x320, 0x10000 | LAPIC_VEC_TIMER);
+    // Al borde de un tick del PIT, para medir ticks enteros.
+    let t0 = ticks;
+    while (ticks == t0) { hlt(); }
+    lapic_wr(0x380, 0xFFFFFFFF);
+    let t1 = ticks;
+    while (ticks < t1 + LAPIC_CAL_TICKS) { hlt(); }
+    let cur = lapic_rd(0x390);
+    lapic_wr(0x380, 0);
+    let elapsed = 0xFFFFFFFF - cur;
+    if (cur == 0) { elapsed = 0; }
+    lapic_cal_elapsed = elapsed;
+    return elapsed / LAPIC_CAL_TICKS;
+}
+
+// Detecta, mapea, habilita, calibra y arranca el timer. Imprime una línea:
+// `apic: lapic active base=0x... id=... init_cnt=...` o `apic: lapic
+// unavailable (<causa>)`. Devuelve lapic_state.
+fn apic_init() -> i64 {
+    lapic_state = apic_probe();
+    if (lapic_state == LAPIC_S_ON) {
+        puts("apic: lapic active base=");
+        put_hex(lapic_base);
+        puts(" id=");
+        put_int((lapic_rd(0x20) >> 24) & 0xFF);
+        puts(" init_cnt=");
+        put_int(lapic_init_cnt);
+        puts("\n");
+    } else {
+        puts("apic: lapic unavailable (");
+        puts(lapic_state_name(lapic_state));
+        puts(")\n");
+    }
+    return lapic_state;
+}
+
+fn apic_probe() -> i64 {
+    if (lapic_cpu_ok() == 0) { return LAPIC_S_NOCPU; }
+    lapic_msr = rdmsr(0x1B) as i64;
+    if ((lapic_msr & 0x800) == 0) { return LAPIC_S_OFF; }
+    if ((lapic_msr & 0x400) != 0) { return LAPIC_S_X2; }
+    lapic_base = lapic_msr_base(lapic_msr);
+    let r = map_in(0x1000, LAPIC_VA, lapic_base, 0x1B | pte_nx_bit());
+    if (r == MAP_E_EXISTS && pte_pa(nx_leaf(0x1000, LAPIC_VA)) == lapic_base) { r = MAP_OK; }
+    if (r != MAP_OK) {
+        lapic_map_err = r;
+        return LAPIC_S_MAP;
+    }
+    lapic_va = LAPIC_VA;
+    let ver = lapic_rd(0x30);
+    if (ver == 0 || ver == 0xFFFFFFFF) {
+        lapic_va = 0;
+        return LAPIC_S_BADVER;
+    }
+    // Software enable + espurio 0xFF; todas las prioridades; virtual wire.
+    lapic_wr(0xF0, 0x100 | LAPIC_VEC_SPUR);
+    lapic_wr(0x80, 0);
+    lapic_wr(0x350, 0x700);
+    lapic_wr(0x360, 0x400);
+    let cnt = lapic_calibrate();
+    if (cnt <= 0) {
+        lapic_wr(0x320, 0x10000 | LAPIC_VEC_TIMER);
+        return LAPIC_S_NOCAL;
+    }
+    lapic_init_cnt = cnt;
+    lapic_wr(0x320, 0x20000 | LAPIC_VEC_TIMER);
+    lapic_wr(0x380, lapic_init_cnt);
+    return LAPIC_S_ON;
+}
+
+// `apic`: estado y registros. Con argumentos: apic fail 1 args (no lee nada).
+fn cmd_apic() -> i64 {
+    let i = 4;
+    while (i < line_len && line[i] == ' ') { i = i + 1; }
+    if (i < line_len) {
+        puts("apic fail ");
+        put_int(APIC_E_ARGS);
+        puts(" args\n");
+        return APIC_E_ARGS;
+    }
+    puts("apic state=");
+    puts(lapic_state_name(lapic_state));
+    puts("\n");
+    if (lapic_state != LAPIC_S_ON) {
+        if (lapic_state == LAPIC_S_MAP) {
+            puts("apic map=");
+            puts(map_err_name(lapic_map_err));
+            puts("\n");
+        }
+        return 0;
+    }
+    let iflags: u64 = irq_save();
+    let old = lapic_cr3_in();
+    let id = (lapic_rd(0x20) >> 24) & 0xFF;
+    let ver = lapic_rd(0x30);
+    let svr = lapic_rd(0xF0);
+    let lvt = lapic_rd(0x320);
+    let cur = lapic_rd(0x390);
+    lapic_cr3_out(old);
+    irq_restore(iflags);
+    puts("apic base=");
+    put_hex(lapic_base);
+    puts(" msr=");
+    put_hex(lapic_msr);
+    puts("\n");
+    puts("apic id=");
+    put_int(id);
+    puts(" version=");
+    put_hex(ver & 0xFF);
+    puts(" maxlvt=");
+    put_int((ver >> 16) & 0xFF);
+    puts("\n");
+    puts("apic svr=");
+    put_hex(svr);
+    puts(" lvt_timer=");
+    put_hex(lvt);
+    puts(" cur=");
+    put_int(cur);
+    puts("\n");
+    puts("apic init_cnt=");
+    put_int(lapic_init_cnt);
+    puts(" cal_ticks=");
+    put_int(LAPIC_CAL_TICKS);
+    puts(" cal_elapsed=");
+    put_int(lapic_cal_elapsed);
+    puts("\n");
+    puts("apic lapic_ticks=");
+    put_int(lapic_ticks);
+    puts(" spurious=");
+    put_int(lapic_spurious);
+    puts(" user=");
+    put_int(lapic_user);
+    puts(" cr3sw=");
+    put_int(lapic_cr3sw);
+    puts(" pit_ticks=");
+    put_int(ticks);
+    puts("\n");
+    return 0;
+}

@@ -1,0 +1,23 @@
+# tests/qemu_apic01_test.sh contra la rama apic-01 (build/lapageriaos.img, build/uefi/esp, Copihue v0.45.47)
+# imagen: build/lapageriaos.img  ESP: build/uefi/esp  OVMF_CODE=/opt/homebrew/share/qemu/edk2-x86_64-code.fd
+# 2026-12-25T12:38:16Z
+ok   [bios] arranque: apic: lapic active base=0xfee00000 id=0 init_cnt=624743
+ok   [bios] base física 0xfee00000 = IA32_APIC_BASE & ~0xfff (msr=0xfee00900: BSP y habilitado, sin x2APIC)
+ok   [bios] APIC ID 0, versión 0x14, max LVT 5
+ok   [bios] SVR=0x000001ff (bit 8 y espurio 0xff), LVT timer=0x00020040 (periódico, vector 0x40)
+ok   [bios] calibrado contra el PIT: 6247437 cuentas en 10 ticks, init_cnt=624743 por 10 ms
+ok   [bios] lapic_ticks 29 -> 112 (+83) con pit_ticks 240 -> 324 (+84): interrupciones reales del vector 0x40 a ~100 Hz, spurious 0
+ok   [bios] 'apic foo' da 'apic fail 1 args' sin estado; 'apic   ' (solo espacios) no es un argumento
+ok   [bios] irqs: kbd_lost 0 y lapic_ticks 182; PIT (380 -> 410) y teclado por el 8259 siguen andando
+ok   [bios] sched (dos procesos de anillo 3, PML4 propio): lapic_ticks 236 -> 298, user=30, cr3sw=30 (EOI con CR3 0x1000 y vuelta), sched ok
+ok   [uefi] arranque: apic: lapic active base=0xfee00000 id=0 init_cnt=625225
+ok   [uefi] base física 0xfee00000 = IA32_APIC_BASE & ~0xfff (msr=0xfee00900: BSP y habilitado, sin x2APIC)
+ok   [uefi] APIC ID 0, versión 0x14, max LVT 5
+ok   [uefi] SVR=0x000001ff (bit 8 y espurio 0xff), LVT timer=0x00020040 (periódico, vector 0x40)
+ok   [uefi] calibrado contra el PIT: 6252250 cuentas en 10 ticks, init_cnt=625225 por 10 ms
+ok   [uefi] lapic_ticks 40 -> 126 (+86) con pit_ticks 251 -> 337 (+86): interrupciones reales del vector 0x40 a ~100 Hz, spurious 0
+ok   [uefi] 'apic foo' da 'apic fail 1 args' sin estado; 'apic   ' (solo espacios) no es un argumento
+ok   [uefi] irqs: kbd_lost 0 y lapic_ticks 197; PIT (395 -> 424) y teclado por el 8259 siguen andando
+ok   [uefi] sched (dos procesos de anillo 3, PML4 propio): lapic_ticks 252 -> 310, user=29, cr3sw=29 (EOI con CR3 0x1000 y vuelta), sched ok
+PASS qemu_apic01_test (BIOS y UEFI)
+# exit=0

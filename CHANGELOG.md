@@ -38,6 +38,50 @@ ni avisos con v0.45.50; no hizo falta cambiar código del kernel.
   sesión no tenía `/usr/sbin`; sin fallos de prueba hasta ahí).
   `make copihue-gaps-test` 3 `ok`, salida 0.
 
+APIC-01, Local APIC (xAPIC) y timer del LAPIC calibrado, desde `981dad0`
+(PR 99, ZONA-SVC-01). Pin de Copihue sin cambios (v0.45.47). Un archivo
+fuente nuevo, `src/kernel/copihue/apic.lap` (30 `.lap` en
+`src/kernel/copihue`), importado después de `idt.lap` y en
+`COPIHUE_KERNEL_SRC`; cambios en `idt.lap`, `kernel.lap` y `shell.lap`.
+docs/apic.md.
+
+- Detección: CPUID hoja 1 EDX bit 9 e IA32_APIC_BASE (MSR 0x1B, `rdmsr` de 64
+  bits): bit 11 habilitado, bit 10 x2APIC (no se usa), base en los bits
+  12..51. En QEMU, BIOS y UEFI: MSR `0xfee00900`, base `0xfee00000`.
+- Mapeo: la página de la base en las tablas base (CR3 `0x1000`) en
+  `LAPIC_VA = 0x3FFFF000`, flags `0x1B | NX` (PWT y PCD, sin bit de usuario).
+  El PML4 de un proceso no la tiene: el manejador del timer conmuta a CR3
+  `0x1000` para el EOI y vuelve (como `net_cr3_in` del e1000).
+- IDT de 48 a 256 entradas (`limit` 4095); 0..47 intactas. Vector 0x40
+  (`irq_lapic_timer`: `lapic_ticks`, `lapic_user`, `lapic_cr3sw` y EOI) y 0xFF
+  (`irq_lapic_spurious`: `lapic_spurious`, sin EOI).
+- Habilitado: SVR = `0x1ff`, TPR 0, LINT0 ExtINT y LINT1 NMI (virtual wire:
+  el 8259 sigue entregando PIT, teclado, red y disco). Calibración contra 10
+  ticks del PIT con divisor 16 y el LVT enmascarado; `init_cnt` = cuentas por
+  10 ms (~620000 en QEMU). Timer periódico: LVT `0x00020040`.
+- El PIT (IRQ0, vector 32) y el 8259 no cambian: el planificador sigue en el
+  PIT. Sin LAPIC el kernel sigue y `lapic_state` dice por qué, una causa por
+  valor: `nocpu`, `disabled`, `x2apic`, `nomap`, `badver`, `nocal`.
+- Shell: `apic` (estado, base, MSR, APIC ID, versión, max LVT, SVR, LVT
+  timer, `init_cnt`, `cal_elapsed`, `lapic_ticks`, `spurious`, `user`,
+  `cr3sw`, `pit_ticks`), permitido con zonas en segundo plano; `apic <algo>`
+  da `apic fail 1 args`. `irqs` agrega `lapic_ticks <n>`.
+- Makefile: `.PHONY` tenía dos pares de nombres pegados
+  (`qemu-testqemu-shell-test`, `qemu-vm-testmkaxe-test`); quedan separados, y
+  entra `qemu-apic01-test`.
+- Prueba: `tests/qemu_apic01_test.sh` (`make qemu-apic01-test`, en `make
+  qemu-test`), 9 `ok` por BIOS y 9 por UEFI (OVMF) y `PASS qemu_apic01_test
+  (BIOS y UEFI)`. Contra una imagen de `981dad0` falla (salida 1) en el
+  primer paso (sin línea `apic:` al arrancar): docs/apic01-vs-base-981dad0.log
+  y docs/apic01-vs-apic-01.log. `make qemu-test` completo (BIOS y UEFI con
+  OVMF de Homebrew, `tcpdump` en el PATH): **472 `ok`**, 13 `PASS:` y `PASS
+  qemu_apic01_test (BIOS y UEFI)`, 0 `FAIL`, 0 `SKIP`, salida 0 (una corrida
+  anterior sin `/usr/sbin` en el PATH se cortó en `qemu_zoneip_test` con
+  `FAIL: falta tcpdump`, de entorno; hasta ahí 339 `ok`).
+  `kernel.bin` 1141225 B (antes 1140676), `.bss` 1145464 B (antes 1141368),
+  fin de imagen `0x62ea78` (antes `0x62da78`), `stage2.bin` 2490 B,
+  `boot.bin` 512 B, `lapageriaos.img` 4198912 B.
+
 FS-05, `fs send` y `fs recv` de snapshots con verificación de integridad al
 estilo de ZFS, desde `676a757` (PR 98, PIN47; Copihue v0.45.47, sin cambiar
 el pin). docs/fs.md, «Send y recv (FS-05)».

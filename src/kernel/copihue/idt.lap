@@ -55,7 +55,10 @@ struct PfFrame {
 }
 
 let volatile ticks: i64 = 0;
-let idt: [IdtEntry; 48];
+// APIC-01: 256 entradas (limit 4095). 0..47 como siempre; 0x40 es el timer
+// del LAPIC y 0xFF su espurio (apic.lap). Las demás quedan en cero (no
+// presentes): un `int n` a ellas da #GP o #NP, como antes daba #GP por límite.
+let idt: [IdtEntry; 256];
 
 fn exc_name(vec: i64) -> *u8 {
     if (vec == 0) { return "#DE divide error"; }
@@ -431,7 +434,9 @@ fn idt_init() -> i64 {
     while (i < 40) { set_gate(i, &irq_master); i = i + 1; }
     while (i < 48) { set_gate(i, &irq_slave); i = i + 1; }
     let idtr: DescPtr;
-    idtr.limit = (48 * 16 - 1) as u16;
+    set_gate(LAPIC_VEC_TIMER, &irq_lapic_timer);
+    set_gate(LAPIC_VEC_SPUR, &irq_lapic_spurious);
+    idtr.limit = (256 * 16 - 1) as u16;
     idtr.base = idt as u64;
     lidt(&idtr);
     ltr(0x40);
