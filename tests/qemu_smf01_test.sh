@@ -7,15 +7,15 @@
 #
 #   Arranque 1.
 #   (0) Bordes: `zone policy|clear|stat` sobre una zona inexistente 30, la
-#       global 50; política inválida 81; max inválido (65, x, -1, de más) 82;
-#       `zone clear` de una zona que no está en maintenance 84. Valores por
+#       global 50; política inválida 86; max inválido (65, x, -1, de más) 87;
+#       `zone clear` de una zona que no está en maintenance 89. Valores por
 #       defecto: never, 3, last_exit=-.
 #   (1) f (falla) con on-failure 2: `zone boot f` corre 3 veces (2 reinicios
 #       automáticos en primer plano) y queda en maintenance: restarts=2/2,
 #       last_exit=270 en zone stat, zone ls y zone list; zone-state en el
 #       trazador: 0>1 1>2 2>3 3>2 2>3 3>2 2>6.
-#   (2) `zone boot f` en maintenance: 83. `zone clear f` la deja defined con
-#       restarts=0; otro `zone clear f`: 84; `zone clear nada`: 30. Y el
+#   (2) `zone boot f` en maintenance: 88. `zone clear f` la deja defined con
+#       restarts=0; otro `zone clear f`: 89; `zone clear nada`: 30. Y el
 #       reinicio en segundo plano sin tocar el teclado: b (falla) con
 #       on-failure 1 y `zone boot b bg` se reinicia una vez sola y pasa a
 #       maintenance, sin fuga de memoria.
@@ -25,7 +25,7 @@
 #       no se reinicia (halt=1, last_exit=301, ni un zone-state 4>2).
 #   (5) `zone save` de p y f escribe restart=on-failure y max_restarts=2;
 #       manifiestos a mano: sin las claves (formato de antes) carga con never
-#       y 3; restart=sometimes 81, max_restarts=99 82, fuera de orden 73.
+#       y 3; restart=sometimes 86, max_restarts=99 87, fuera de orden 73.
 #   Arranque 2. p y f vuelven con on-failure y max 2 (zone policy, zone show);
 #       el viejo con never 3; `zone boot f` vuelve a dar 2 reinicios y
 #       maintenance: la política recargada se aplica.
@@ -174,24 +174,24 @@ ZF=1
 # (0) bordes
 want "zone policy nada on-failure" "zone fail 30 zona-inexistente"
 want "zone policy global always" "zone fail 50 zona-sin-manifiesto"
-want "zone policy f sometimes" "zone fail 81 politica-invalida"
-want "zone policy f on" "zone fail 81 politica-invalida"
-want "zone policy f on-failure 65" "zone fail 82 max-restarts-invalido"
-want "zone policy f on-failure x" "zone fail 82 max-restarts-invalido"
-want "zone policy f on-failure -1" "zone fail 82 max-restarts-invalido"
-want "zone policy f on-failure 2 3" "zone fail 82 max-restarts-invalido"
+want "zone policy f sometimes" "zone fail 86 politica-invalida"
+want "zone policy f on" "zone fail 86 politica-invalida"
+want "zone policy f on-failure 65" "zone fail 87 max-restarts-invalido"
+want "zone policy f on-failure x" "zone fail 87 max-restarts-invalido"
+want "zone policy f on-failure -1" "zone fail 87 max-restarts-invalido"
+want "zone policy f on-failure 2 3" "zone fail 87 max-restarts-invalido"
 want "zone policy f" "zone policy f restart=never restarts=0/3"
 want "zone stat f" "zone stat f estado=defined restart=never restarts=0/3 last_exit=- halt=0 pend=0 proc=0"
 want "zone stat nada" "zone fail 30 zona-inexistente"
 want "zone stat global" "zone fail 50 zona-sin-manifiesto"
 want "zone clear nada" "zone fail 30 zona-inexistente"
 want "zone clear global" "zone fail 50 zona-sin-manifiesto"
-want "zone clear f" "zone fail 84 zona-no-en-mantenimiento"
+want "zone clear f" "zone fail 89 zona-no-en-mantenimiento"
 zls f | grep -q " tot=0 restart=never restarts=0/3$" || fail "zone ls f sin restart=never restarts=0/3: $(zls f)"
 zl f | grep -q " ip=-$" || fail "zone list f (never, sin reinicios) tenía que quedar como antes: $(zl f)"
 want "zone policy f on-failure 2" "zone policy f on-failure max=2 ok"
 want "zone policy f" "zone policy f restart=on-failure restarts=0/2"
-echo "ok   (0) zone policy/stat/clear: inexistente 30, global 50, política inválida 81, max inválido (65, x, -1, de más) 82, clear sin maintenance 84; por defecto never 0/3 last_exit=-"
+echo "ok   (0) zone policy/stat/clear: inexistente 30, global 50, política inválida 86, max inválido (65, x, -1, de más) 87, clear sin maintenance 89; por defecto never 0/3 last_exit=-"
 
 # (1) on-failure 2 con falla: 2 reinicios y maintenance
 typewait "zone boot f" 900
@@ -212,12 +212,12 @@ ST=$(zstates $ZF)
 [ "$ST" = "0>1 1>2 2>3 3>2 2>3 3>2 2>6 " ] || fail "zone-state de f: [$ST], esperaba 0>1 1>2 2>3 3>2 2>3 3>2 2>6"
 echo "ok   (1) on-failure 2: falla corre 3 veces (2 reinicios automáticos, last_exit=270) y f queda maintenance (zone stat, zone ls, zone list restarts=2/2); zone-state [$ST]"
 
-# (2) maintenance: boot 83, clear, clear otra vez 84; reinicio en segundo plano sin teclado
-want "zone boot f" "zone fail 83 zona-en-mantenimiento"
-want "zone boot f bg" "zone fail 83 zona-en-mantenimiento"
+# (2) maintenance: boot 88, clear, clear otra vez 89; reinicio en segundo plano sin teclado
+want "zone boot f" "zone fail 88 zona-en-mantenimiento"
+want "zone boot f bg" "zone fail 88 zona-en-mantenimiento"
 want "zone clear f" "zone clear f ok estado=defined restarts=0"
 want "zone stat f" "zone stat f estado=defined restart=on-failure restarts=0/2 last_exit=270 halt=0 pend=0 proc=0"
-want "zone clear f" "zone fail 84 zona-no-en-mantenimiento"
+want "zone clear f" "zone fail 89 zona-no-en-mantenimiento"
 want "zone clear nada" "zone fail 30 zona-inexistente"
 mf /m/b "name=b" "program=falla" "syscalls=1,5,28"
 want "zone create /m/b" "zone created 2 b defined"
@@ -233,7 +233,7 @@ B=$(clean | grep '^zone bg fin mem=' | tail -1)
 [ "$(echo "$B" | sed 's/.*mem=\([0-9]*\) .*/\1/')" = "$(echo "$B" | sed 's/.*antes=//')" ] || fail "fuga en segundo plano: $B"
 want "zone stat b" "zone stat b estado=maintenance restart=on-failure restarts=1/1 last_exit=270 halt=0 pend=0 proc=0"
 want "zone clear b" "zone clear b ok estado=defined restarts=0"
-echo "ok   (2) maintenance: zone boot (y bg) 83; zone clear -> defined restarts=0; otra vez 84; inexistente 30; b (falla) en segundo plano se reinicia sola sin teclado y pasa a maintenance, sin fuga ($B)"
+echo "ok   (2) maintenance: zone boot (y bg) 88; zone clear -> defined restarts=0; otra vez 89; inexistente 30; b (falla) en segundo plano se reinicia sola sin teclado y pasa a maintenance, sin fuga ($B)"
 
 # (3) on-failure con exit 0: no se reinicia
 mf /m/p "name=p" "program=zpget"
@@ -284,14 +284,14 @@ smf /etc/zonas/mb $(GOOD_BODY mb) "max_restarts=99"
 smf /etc/zonas/ob $(GOOD_BODY ob) "max_restarts=2" "restart=always"
 typewait "zone disk" 50
 inwin "zone disk" "zone disk old ok autoboot=0 sin-cargar"
-inwin "zone disk" "zone disk rb fail 81 politica-invalida"
-inwin "zone disk" "zone disk mb fail 82 max-restarts-invalido"
+inwin "zone disk" "zone disk rb fail 86 politica-invalida"
+inwin "zone disk" "zone disk mb fail 87 max-restarts-invalido"
 inwin "zone disk" "zone disk ob fail 73 manifiesto-corrupto"
 inwin "zone disk" "zone disk p ok autoboot=0 definida"
 inwin "zone disk" "zone disk f ok autoboot=0 definida"
 typewait "echo apagar" 30
 stop_qemu
-echo "ok   (5) zone save p/f: restart=on-failure y max_restarts=2 después de autoboot (zone show); a mano: sin claves se lee, restart=sometimes 81, max_restarts=99 82, fuera de orden 73"
+echo "ok   (5) zone save p/f: restart=on-failure y max_restarts=2 después de autoboot (zone show); a mano: sin claves se lee, restart=sometimes 86, max_restarts=99 87, fuera de orden 73"
 
 # ================= Arranque 2 =================
 start_qemu

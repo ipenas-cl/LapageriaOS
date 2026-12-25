@@ -33,9 +33,9 @@
 //                          cuota sigue siendo byte a byte el de antes. Un valor
 //                          malo (sin cifras, '-', 0, más de 1024) es 80.
 //   restart=<never|on-failure|always>  SMF-01, opcional: política de reinicio.
-//                          Se escribe solo si no es never. Otro valor: 81.
+//                          Se escribe solo si no es never. Otro valor: 86.
 //   max_restarts=<0..64>   SMF-01, opcional: se escribe solo si no es 3. Otro
-//                          valor: 82. Sin estas dos líneas (un manifiesto de
+//                          valor: 87. Sin estas dos líneas (un manifiesto de
 //                          antes de SMF-01) la zona carga con never y 3.
 //   crc=<8 hex>           CRC-32 (el de blk.lap, en minúsculas) de todos los
 //                          bytes anteriores a esta línea
@@ -402,7 +402,7 @@ fn zp_parse(path: *u8) -> i64 {
         if (r != 0) { return r; }
     }
     // SMF-01: restart= y max_restarts=, opcionales, en ese orden, después de
-    // dquota. Un valor malo: 81 o 82. Cualquier otra línea (o una repetida, o
+    // dquota. Un valor malo: 86 o 87. Cualquier otra línea (o una repetida, o
     // fuera de orden) sigue siendo 73.
     if (zp_at("restart") != 0) {
         r = zp_field("restart");

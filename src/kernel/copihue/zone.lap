@@ -29,7 +29,7 @@ const ZS_HALTED = 4;
 const ZS_CPUSTOP = 5;
 // SMF-01: mantenimiento (estilo `svcs` maintenance). La zona falló más veces
 // de las que su política de reinicio permite (max_restarts): no se reinicia
-// sola ni se puede arrancar con `zone boot` (83) hasta `zone clear`.
+// sola ni se puede arrancar con `zone boot` (88) hasta `zone clear`.
 const ZS_MAINT = 6;
 
 
@@ -118,18 +118,18 @@ const ZE_DQBAD = 80;
 const ZE_IPBUSY = 84;
 const ZE_IPGLOBAL = 85;
 // SMF-01 (zman.lap, docs/zonas.md «Supervisión y reinicio»): política de
-// reinicio que no es never, on-failure ni always (81, en `zone policy` y en
+// reinicio que no es never, on-failure ni always (86, en `zone policy` y en
 // `restart=` de un manifiesto); max_restarts fuera de 0..64 o mal escrito
-// (82, en `zone policy` y en `max_restarts=`); `zone boot` (o la syscall 32)
-// sobre una zona en mantenimiento (83: primero `zone clear`), y `zone clear`
-// sobre una zona que no está en mantenimiento (84). Zona inexistente sigue
+// (87, en `zone policy` y en `max_restarts=`); `zone boot` (o la syscall 32)
+// sobre una zona en mantenimiento (88: primero `zone clear`), y `zone clear`
+// sobre una zona que no está en mantenimiento (89). Zona inexistente sigue
 // siendo 30 y la global o una zona sin manifiesto 50. Un reinicio automático
 // que no puede arrancar el programa da el código de siempre (51..55, 66) en
 // `zone restart <nombre> fail <n> <nombre del código>`.
-const ZE_POLBAD = 81;
-const ZE_RMAXBAD = 82;
-const ZE_MAINT = 83;
-const ZE_NOTMAINT = 84;
+const ZE_POLBAD = 86;
+const ZE_RMAXBAD = 87;
+const ZE_MAINT = 88;
+const ZE_NOTMAINT = 89;
 // Tope de max_restarts (y valor por defecto: 3).
 const ZONE_RMAX_TOP = 64;
 const ZONE_RMAX_DEF = 3;

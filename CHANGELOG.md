@@ -6,6 +6,52 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+SMF-01, supervisión y reinicio automático de zonas al estilo de Solaris SMF,
+desde `a2e7f80` (PR 92, FS-04). Pin de Copihue sin cambios (v0.45.44).
+`kernel.lap` sigue con 62 `import` (63 archivos fuente, tope 64): ningún
+`*_img.lap` ni programa de usuario nuevo; el código va en `zman.lap`,
+`zone.lap`, `zpersist.lap`, `sched.lap`, `keyboard.lap` y `shell.lap`.
+docs/zonas.md («Supervisión y reinicio (SMF-01)»).
+
+- Estado nuevo `maintenance` (`ZS_MAINT` = 6), por `zm_set_st` (deja
+  `zone-state`, sonda 20). Por zona: política de reinicio (`never` por
+  defecto, `on-failure`, `always`), `max_restarts` (0..64, 3 por defecto),
+  `restarts`, `last_exit` y la marca de `zone halt` manual.
+- Cuando se va el último proceso de una zona running (`zm_last_gone`) se
+  anota `last_exit` (el exit, 256 + vector por un fallo, 300 cputot, 301
+  `zone halt`, 302 `proc_kill`; `release_proc` lo pasa en `zone_rel_code`).
+  Si la política lo pide (`always`, u `on-failure` con `last_exit` ≠ 0) y
+  `restarts < max_restarts`, suma un reinicio y lo deja pendiente; si no
+  quedan, `maintenance`. `zone halt` nunca reinicia; cpu-stopped tampoco.
+- El reinicio se hace desde un punto seguro, nunca desde la IRQ ni la
+  syscall: en primer plano, el mismo `zone boot` vuelve a correr la zona al
+  volver `sched_go`; en segundo plano, el shell esperando una tecla
+  (`kbd_getc` → `zm_restart_poll`, con `LK_FS` y `LK_ZONE` como un comando),
+  que el PIT despierta aunque nadie teclee. Cada reinicio imprime `zone
+  restart <nombre> <n>/<max> last_exit=<c>`; si el programa ya no se puede
+  armar, `zone restart <nombre> fail <n> ...` y `maintenance`.
+- Comandos (solo la zona global; permitidos con zonas en segundo plano):
+  `zone policy <nombre> [never|on-failure|always [max]]`, `zone clear
+  <nombre>` (de `maintenance` a `defined`, `restarts=0`) y `zone stat
+  <nombre>`. `zone ls` muestra `restart=` y `restarts=` en toda zona con
+  manifiesto; `zone list`, solo si la zona se aparta de lo de siempre (las
+  líneas que miran las pruebas viejas no cambian).
+- Un código por hecho (regla `sshhole`): 30 zona inexistente, 50 global o sin
+  manifiesto, 86 `politica-invalida`, 87 `max-restarts-invalido`, 88
+  `zona-en-mantenimiento` (`zone boot` y -88 en la syscall 32), 89
+  `zona-no-en-mantenimiento` (`zone clear`).
+- Persistencia: `restart=` y `max_restarts=` opcionales en `/etc/zonas/<n>`
+  (y en el manifiesto de `zone create`), después de `dquota`, solo si no son
+  los de por defecto: los manifiestos de antes cargan con never y 3 y una zona
+  sin supervisión se guarda byte a byte igual.
+- Prueba: `tests/qemu_smf01_test.sh` (`make qemu-smf01-test`, en `make
+  qemu-test`), 7 `ok`, dos arranques sobre el mismo disco, con falla, hola,
+  zpget y gasta. Falla contra una imagen de `a2e7f80` (`zone fail 11` en el
+  primer `zone policy`). `make qemu-test` completo con UEFI: **400 `ok`**, 0
+  `FAIL`, 0 `SKIP`. `kernel.bin` 909077 B (antes 900096), `.bss` 1072001 B
+  (antes 1071617), fin de imagen `0x5e3a96` (antes `0x5e1601`), `stage2.bin`
+  2521 B.
+
 ZONA-NET-01, IP exclusiva por zona y aislamiento de la red por zona, desde
 `6a709f4` (PR 86, COW-01; pin de Copihue v0.45.44, sin cambiarlo).
 docs/zonas.md «IP exclusiva con zone ip» y docs/red.md «IP exclusiva por zona

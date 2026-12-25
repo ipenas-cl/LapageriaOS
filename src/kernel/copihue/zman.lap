@@ -534,8 +534,8 @@ fn zm_value(bit: i64) -> i64 {
     // 0, más de 1024, más de 4 cifras) es ZE_DQBAD: un solo código para el valor
     // malo de esta clave, distinto de los de los demás campos.
     if (bit == 512) { return zm_dq_value(); }
-    // SMF-01: restart=<never|on-failure|always> (81 si no) y
-    // max_restarts=<0..64> (82 si no; 0 vale: la primera falla ya es
+    // SMF-01: restart=<never|on-failure|always> (86 si no) y
+    // max_restarts=<0..64> (87 si no; 0 vale: la primera falla ya es
     // maintenance).
     if (bit == 1024) { return zm_pol_value(); }
     if (bit == 2048) { return zm_rmax_value(); }
@@ -715,7 +715,7 @@ fn zm_fill(slot: i64) -> i64 {
 // ---- arranque y alto ----
 
 // 0 si la zona z se puede arrancar, o un código. SMF-01: una zona en
-// maintenance no arranca (83) hasta `zone clear`.
+// maintenance no arranca (88) hasta `zone clear`.
 fn zm_boot_check(z: i64) -> i64 {
     if (z <= 0 || z >= 8) { return ZE_NOMAN; }
     if (zone_st[z] == 0) { return ZE_NOMAN; }
@@ -1178,7 +1178,7 @@ fn zm_smf_zone(pos: i64) -> i64 {
 //   con política: zone policy <nombre> <política> max=<n> ok
 //   sin política: zone policy <nombre> restart=<p> restarts=<n>/<max>
 // max_restarts (0..64) queda como estaba si no se da. Códigos: 30 zona
-// inexistente, 50 global o sin manifiesto, 81 política inválida, 82
+// inexistente, 50 global o sin manifiesto, 86 política inválida, 87
 // max_restarts inválido (o algo más después). Cambiar la política no toca el
 // contador ni el estado; `zone save` la guarda (restart=, max_restarts=).
 fn zm_policy_cmd(pos: i64) -> i64 {
@@ -1221,7 +1221,7 @@ fn zm_policy_cmd(pos: i64) -> i64 {
 
 // zone clear <nombre> (como `svcadm clear`): una zona en maintenance vuelve a
 // defined con el contador de reinicios en 0, lista para `zone boot`. No la
-// arranca. Códigos: 30, 50, 84 si no está en maintenance (sea cual sea su
+// arranca. Códigos: 30, 50, 89 si no está en maintenance (sea cual sea su
 // estado: no hay nada que limpiar).
 //   zone clear <nombre> ok estado=defined restarts=0
 fn zm_clear_cmd(pos: i64) -> i64 {
@@ -1281,7 +1281,7 @@ fn zm_stat_cmd(pos: i64) -> i64 {
 //   op 2 halt: 0, o -30, -50, -45 (no está running).
 //   op 3 estado: zone_st (0 sin manifiesto, 1 defined, 2 running, 3 exited,
 //        4 halted, 5 cpu-stopped, 6 maintenance), o -30.
-//   SMF-01: boot sobre una zona en maintenance da -83.
+//   SMF-01: boot sobre una zona en maintenance da -88.
 //   otra op: -22. Nombre sin NUL: -12. Fuera de la global: -2.
 fn zm_sys_boot(z: i64) -> i64 {
     let c = zm_boot_check(z);
