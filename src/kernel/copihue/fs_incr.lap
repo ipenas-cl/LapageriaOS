@@ -1,0 +1,641 @@
+// FS-06: flujos incrementales al estilo de `zfs send -i`, sobre el formato
+// LFS5 de FS-05 (fs_send.lap). El formato, el orden de las comprobaciones y
+// la tabla de códigos están en docs/fs.md («Send y recv incremental (FS-06)»).
+//
+// `fs send -i <base> <snap> <ruta>` manda solo lo que cambia de <base> a
+// <snap>, más la identidad de <base> (nombre) y su huella: el CRC32 IEEE del
+// payload que tendría `fs send <base>` (el árbol entero en preorden, con el
+// orden de cada directorio y los bytes de cada archivo). La huella depende
+// solo del contenido: un snapshot recibido tiene la misma que su origen.
+//
+// Cabecera incremental (flags 2), 60 bytes, little-endian:
+//   0   4  magic "LFS5"
+//   4   4  versión (1)
+//   8   4  flags (2: incremental)
+//   12  4  cantidad de registros, 1..1024
+//   16  4  largo del payload en bytes
+//   20  4  generación del snapshot <snap>
+//   24 12  nombre de <snap>, con ceros al final
+//   36 12  nombre de <base>, con ceros al final
+//   48  4  generación de <base> (informativa)
+//   52  4  huella de <base>
+//   56  4  CRC32 IEEE de los bytes 0..55 (la cabecera)
+//   60  .. payload: un árbol de operaciones en preorden
+//   fin 4  CRC32 IEEE de todo lo anterior, de punta a punta
+//
+// Operación: op (1 byte), largo del nombre (1), el nombre, un u32 y, según
+// la op, más bytes. Las de un directorio "parchado" ('D') dan sus entradas
+// nuevas en orden; cada entrada de la base tiene que aparecer una sola vez
+// ('=', '-', 'M', 'T' o 'D'):
+//   '=' (0x3D) u32 = tipo de la entrada de la base: se queda igual (mismo
+//       inodo, bloques COW compartidos).
+//   '-' (0x2D) u32 = tipo de la entrada de la base: se borra.
+//   'M' (0x4D) u32 = tamaño, y los bytes: archivo modificado.
+//   'D' (0x44) u32 = cantidad de operaciones hijas (>= 1): directorio de la
+//       base con cambios adentro. La raíz es un 'D' sin nombre.
+//   '+' (0x2B) seguido de un registro FS-05 (nodo con su subárbol entero):
+//       entrada nueva.
+//   'T' (0x54) seguido de un registro FS-05 de otro tipo que el de la base:
+//       archivo <-> directorio.
+//
+// `fs recv` valida todo (cabecera, CRC, base, huella, operaciones contra la
+// base, bloques) sin asignar nada; después escribe solo los nodos nuevos y los
+// directorios parchados, de abajo hacia arriba, y publica en un solo
+// fs_commit (fs_recv en fs_send.lap). Sin arreglos locales indexados.
+
+const SR_OPKEEP = 61;
+const SR_OPDEL = 45;
+const SR_OPMOD = 77;
+const SR_OPDIR = 68;
+const SR_OPADD = 43;
+const SR_OPTYP = 84;
+
+let sr_tmp: [u8; 32];
+let sr_fpn: i64;
+// `fs send -i <base> ...`: el nombre de la base (shell.lap).
+let sr_bname: [u8; 64];
+// recv: qué directorio de la base hay en fs_dt (sr_hbase y sr_broot están
+// en fs_send.lap, con sr_tdep).
+let sr_dtino: i64;
+let sr_inm: [u8; 16];
+// send: pila del recorrido base/snap (como fs diff).
+let sr_wa: [i64; 33];
+let sr_wb: [i64; 33];
+let sr_wph: [i64; 33];
+let sr_wix: [i64; 33];
+let sr_wrs: [i64; 33];
+let sr_wco: [i64; 33];
+let sr_wrn: [i64; 33];
+let sr_wrc: [i64; 33];
+let sr_wch: [i64; 33];
+let sr_wnm: [u8; 528];
+// recv: modo de cada nivel (0 nodo nuevo, 1 directorio de la base parchado),
+// el inodo de la base, sus entradas y cuáles ya se nombraron (bit j).
+let sr_mode: [i64; 33];
+let sr_bino: [i64; 33];
+let sr_bn: [i64; 33];
+let sr_bm: [i64; 33];
+
+// ---- huella ----
+
+// CRC32 IEEE sin cerrar: `c` es el estado (0xFFFFFFFF al empezar).
+fn sr_crcu(c0: i64, p: *u8, n: i64) -> i64 {
+    let c = c0;
+    let i = 0;
+    while (i < n) {
+        c = c ^ (p[i] & 255);
+        let b = 0;
+        while (b < 8) {
+            let bit = c & 1;
+            c = (c >> 1) & 0x7FFFFFFF;
+            if (bit != 0) { c = c ^ 0xEDB88320; }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Los bytes de un registro FS-05 (tipo, largo, nombre, u32) al CRC.
+fn sr_fprec(c: i64, kind: i64, name: *u8, val: i64) -> i64 {
+    let nl = sr_namelen(name);
+    sr_tmp[0] = kind as u8;
+    sr_tmp[1] = nl as u8;
+    let i = 0;
+    while (i < nl) {
+        sr_tmp[2 + i] = name[i];
+        i = i + 1;
+    }
+    sr_put32(sr_tmp, 2 + nl, val);
+    sr_fpn = sr_fpn + 1;
+    return sr_crcu(c, sr_tmp, 6 + nl);
+}
+
+// El registro de un archivo y sus bytes, bloque por bloque (cada uno con su
+// CRC de bloque). El estado nuevo, o -(código).
+fn sr_fpfile(c0: i64, ino: i64, name: *u8) -> i64 {
+    let r = fs_ino_load(ino);
+    if (r != 0) { return 0 - r; }
+    let h: *FsIno = fs_ip(fs_ib);
+    if (h.kind != 1) { return 0 - 8; }
+    let size = h.size;
+    let nb = h.nblocks;
+    r = fs_ino_blocks();
+    if (r != 0) { return 0 - r; }
+    let c = sr_fprec(c0, 1, name, size);
+    let left = size;
+    let k = 0;
+    while (k < nb && left > 0) {
+        let b = fs_bl[k];
+        if (fs_range(b) == 0) { return 0 - 8; }
+        r = blk_read(b);
+        if (r != 0) { return 0 - r; }
+        let m = left;
+        if (m > 512) { m = 512; }
+        c = sr_crcu(c, blk_data, m);
+        left = left - m;
+        k = k + 1;
+    }
+    if (left != 0) { return 0 - 8; }
+    return c;
+}
+
+// Huella del árbol con raíz `root`: el CRC32 de lo que sr_serialize pondría
+// después de la cabecera, sin armarlo (fs_big puede tener un flujo). Deja la
+// cantidad de nodos en sr_fpn. La huella, o -(código).
+fn sr_fp(root: i64) -> i64 {
+    sr_fpn = 0;
+    let r = sr_dt(root);
+    if (r != 0) { return 0 - r; }
+    let c = sr_fprec(0xFFFFFFFF, 2, "", fs_dn);
+    let d = 0;
+    sr_ino[0] = root;
+    sr_ix[0] = 0;
+    while (d >= 0) {
+        let i = sr_ix[d];
+        if (i >= fs_dn) {
+            d = d - 1;
+            if (d >= 0) {
+                r = sr_dt(sr_ino[d]);
+                if (r != 0) { return 0 - r; }
+            }
+        } else {
+            sr_ix[d] = i + 1;
+            let e: *FsDe = fs_de(fs_dt, i);
+            let ek = e.kind;
+            let ei = e.ino;
+            fs_zero(sr_nm, 16);
+            fs_copy(sr_nm, e as *u8, 15);
+            if (ek == 1) {
+                c = sr_fpfile(c, ei, sr_nm);
+                if (c < 0) { return c; }
+            } else {
+                if (ek != 2) { return 0 - 8; }
+                if (d + 1 >= SR_DEPTH) { return 0 - 69; }
+                r = sr_dt(ei);
+                if (r != 0) { return 0 - r; }
+                c = sr_fprec(c, 2, sr_nm, fs_dn);
+                d = d + 1;
+                sr_ino[d] = ei;
+                sr_ix[d] = 0;
+            }
+        }
+    }
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+// `fs huella <snap>`: `fs huella ok snap=S huella=0x... nodos=N`.
+fn fs_huella(snap: *u8) -> i64 {
+    if (sr_snapname_ok(snap) == 0) { return 51; }
+    let r = sr_mount();
+    if (r != 0) { return r; }
+    let si = fs_snap_find(snap);
+    if (si < 0) { return 52; }
+    let shot: *FsSnap = fs_snap(fs_super, si);
+    let fp = sr_fp(shot.root);
+    if (fp < 0) { return 0 - fp; }
+    puts("fs huella ok snap=");
+    fs_puts_name(snap);
+    puts(" huella=");
+    put_hex(fp);
+    puts(" nodos=");
+    put_int(sr_fpn);
+    putc('\n');
+    return 0;
+}
+
+// ---- send -i ----
+
+// Las tablas de la base (df_ta) y del snapshot (df_tb) del nivel d.
+fn sr_wload(d: i64) -> i64 {
+    let r = df_load(sr_wa[d], 0);
+    if (r != 0) { return r; }
+    return df_load(sr_wb[d], 1);
+}
+
+// Abre el nivel d: un 'D' con la cuenta en 0 (se completa al cerrar).
+fn sr_wpush(d: i64, name: *u8, ia: i64, ib: i64) -> i64 {
+    sr_wrs[d] = sr_len;
+    sr_wrn[d] = sr_nrec;
+    let r = sr_emit(SR_OPDIR, name, 0);
+    if (r != 0) { return r; }
+    sr_wco[d] = sr_len - 4;
+    sr_wa[d] = ia;
+    sr_wb[d] = ib;
+    sr_wph[d] = 0;
+    sr_wix[d] = 0;
+    sr_wrc[d] = 0;
+    sr_wch[d] = 0;
+    let q = (sr_wnm as i64 + d * 16) as *u8;
+    fs_zero(q, 16);
+    fs_copy(q, name, sr_namelen(name));
+    return sr_wload(d);
+}
+
+// '+' o 'T': la op y el nodo entero (registro FS-05) del nivel d + 1.
+fn sr_wnode(op: i64, d: i64, kind: i64, ino: i64) -> i64 {
+    if (sr_len + 1 + 4 > SR_MAX) { return 66; }
+    if (kind == 2 && d + 1 >= SR_DEPTH) { return 69; }
+    fs_big[sr_len] = op as u8;
+    sr_len = sr_len + 1;
+    if (kind == 1) { return sr_file(1, ino, sr_inm); }
+    sr_tdep = d + 1;
+    let r = sr_tree(ino, sr_inm);
+    sr_tdep = 0;
+    return r;
+}
+
+// Arma en fs_big, después de la cabecera incremental, el árbol de
+// operaciones de la base `rb` al snapshot `rs`. Un directorio con otro inodo
+// pero sin cambios adentro (ni de orden) se rebobina a un '='. 0, 66, 69, o
+// el código de leer.
+fn sr_isend(rb: i64, rs: i64) -> i64 {
+    sr_len = SR_HDRI;
+    sr_nrec = 0;
+    sr_tdep = 0;
+    let r = sr_wpush(0, "", rb, rs);
+    if (r != 0) { return r; }
+    let d = 0;
+    while (d >= 0) {
+        let i = sr_wix[d];
+        if (sr_wph[d] == 0) {
+            if (i >= df_nb) {
+                sr_wph[d] = 1;
+                sr_wix[d] = 0;
+                if (df_na != df_nb) { sr_wch[d] = 1; }
+            } else {
+                sr_wix[d] = i + 1;
+                let g: *FsDe = fs_de(df_tb, i);
+                let gk = g.kind;
+                let gi = g.ino;
+                let gs = g.size;
+                if (df_kind_ok(gk) == 0) { return 8; }
+                fs_zero(sr_inm, 16);
+                fs_copy(sr_inm, g as *u8, 15);
+                let j = df_find(df_ta, df_na, sr_inm);
+                sr_wrc[d] = sr_wrc[d] + 1;
+                if (j != i) { sr_wch[d] = 1; }
+                if (j < 0) {
+                    r = sr_wnode(SR_OPADD, d, gk, gi);
+                    if (r != 0) { return r; }
+                } else {
+                    let f: *FsDe = fs_de(df_ta, j);
+                    let fk = f.kind;
+                    let fi = f.ino;
+                    let fsz = f.size;
+                    if (df_kind_ok(fk) == 0) { return 8; }
+                    if (fk != gk) {
+                        sr_wch[d] = 1;
+                        r = sr_wnode(SR_OPTYP, d, gk, gi);
+                        if (r != 0) { return r; }
+                    } else {
+                        if (gk == 1) {
+                            let same = 0;
+                            if (fi == gi) { same = 1; }
+                            else {
+                                if (fsz == gs) {
+                                    let sm = df_same(fi, gi);
+                                    if (sm < 0) { return 0 - sm; }
+                                    same = sm;
+                                }
+                            }
+                            if (same != 0) { r = sr_emit(SR_OPKEEP, sr_inm, 1); }
+                            else {
+                                sr_wch[d] = 1;
+                                r = sr_file(SR_OPMOD, gi, sr_inm);
+                            }
+                            if (r != 0) { return r; }
+                        } else {
+                            if (fi == gi) {
+                                r = sr_emit(SR_OPKEEP, sr_inm, 2);
+                                if (r != 0) { return r; }
+                            } else {
+                                if (d + 1 >= SR_DEPTH) { return 69; }
+                                r = sr_wpush(d + 1, sr_inm, fi, gi);
+                                if (r != 0) { return r; }
+                                d = d + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (i >= df_na) {
+                if (d > 0 && sr_wch[d] == 0) {
+                    sr_len = sr_wrs[d];
+                    sr_nrec = sr_wrn[d];
+                    r = sr_emit(SR_OPKEEP, (sr_wnm as i64 + d * 16) as *u8, 2);
+                    if (r != 0) { return r; }
+                } else {
+                    sr_put32(fs_big, sr_wco[d], sr_wrc[d]);
+                    if (d > 0) { sr_wch[d - 1] = 1; }
+                }
+                d = d - 1;
+                if (d >= 0) {
+                    r = sr_wload(d);
+                    if (r != 0) { return r; }
+                }
+            } else {
+                sr_wix[d] = i + 1;
+                let e: *FsDe = fs_de(df_ta, i);
+                let ek = e.kind;
+                if (df_kind_ok(ek) == 0) { return 8; }
+                fs_zero(sr_inm, 16);
+                fs_copy(sr_inm, e as *u8, 15);
+                if (df_find(df_tb, df_nb, sr_inm) < 0) {
+                    sr_wrc[d] = sr_wrc[d] + 1;
+                    sr_wch[d] = 1;
+                    r = sr_emit(SR_OPDEL, sr_inm, ek);
+                    if (r != 0) { return r; }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// Cabecera incremental y CRC final. Deja el largo total en sr_len.
+fn sr_iseal(name: *u8, gen: i64, base: *u8, bgen: i64, fp: i64) -> i64 {
+    fs_zero(fs_big, SR_HDRI);
+    fs_big[0] = 0x4C;
+    fs_big[1] = 0x46;
+    fs_big[2] = 0x53;
+    fs_big[3] = 0x35;
+    sr_put32(fs_big, 4, SR_VER);
+    sr_put32(fs_big, 8, SR_FINC);
+    sr_put32(fs_big, 12, sr_nrec);
+    sr_put32(fs_big, 16, sr_len - SR_HDRI);
+    sr_put32(fs_big, 20, gen);
+    let i = 0;
+    while (i < 11 && (name[i] & 255) != 0) {
+        fs_big[24 + i] = name[i];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 11 && (base[i] & 255) != 0) {
+        fs_big[36 + i] = base[i];
+        i = i + 1;
+    }
+    sr_put32(fs_big, 48, bgen);
+    sr_put32(fs_big, 52, fp);
+    sr_put32(fs_big, SR_HDRI - 4, crc32(fs_big, SR_HDRI - 4));
+    sr_put32(fs_big, sr_len, crc32(fs_big, sr_len));
+    sr_len = sr_len + 4;
+    return 0;
+}
+
+// `fs send -i <base> <snap> <ruta>`: solo las diferencias de `base` a `snap`,
+// con el nombre y la huella de `base`, en el archivo `ruta` (un commit).
+// 77 nombre de base, 51 nombre de origen, 73 base inexistente, 52 origen
+// inexistente; después, como `fs send`.
+fn fs_send_i(base: *u8, snap: *u8, path: *u8) -> i64 {
+    if (sr_snapname_ok(base) == 0) { return 77; }
+    if (sr_snapname_ok(snap) == 0) { return 51; }
+    let r = sr_mount();
+    if (r != 0) { return r; }
+    let bi = fs_snap_find(base);
+    if (bi < 0) { return 73; }
+    let si = fs_snap_find(snap);
+    if (si < 0) { return 52; }
+    let bshot: *FsSnap = fs_snap(fs_super, bi);
+    let broot = bshot.root;
+    let bgen = bshot.gen;
+    let shot: *FsSnap = fs_snap(fs_super, si);
+    let root = shot.root;
+    let gen = shot.gen;
+    r = sr_path(path);
+    if (r != 0) { return r; }
+    if (sr_pidx < 0 && fs_dn >= 64) { return 70; }
+    let fp = sr_fp(broot);
+    if (fp < 0) { return 0 - fp; }
+    r = sr_isend(broot, root);
+    if (r != 0) { return r; }
+    sr_iseal(snap, gen, base, bgen, fp);
+    let crc = sr_get32(fs_big, sr_len - 4);
+    r = sr_out(path);
+    if (r != 0) { return r; }
+    puts("fs send ok snap=");
+    fs_puts_name(snap);
+    puts(" base=");
+    fs_puts_name(base);
+    puts(" registros=");
+    put_int(sr_nrec);
+    puts(" bytes=");
+    put_int(sr_len);
+    puts(" crc=");
+    put_hex(crc);
+    puts(" huella=");
+    put_hex(fp);
+    putc('\n');
+    return 0;
+}
+
+// ---- recv incremental ----
+
+// El directorio `ino` de la base en fs_dt (si ya está, no lo relee).
+fn sr_base(ino: i64) -> i64 {
+    if (sr_dtino == ino) { return 0; }
+    sr_dtino = 0 - 1;
+    let r = sr_dt(ino);
+    if (r != 0) { return r; }
+    sr_dtino = ino;
+    return 0;
+}
+
+// Abre el nivel d (nombre en sr_nm): modo 0 nodo nuevo con n entradas, 1
+// directorio `bino` de la base con n operaciones.
+fn sr_ilvl(d: i64, mode: i64, n: i64, bino: i64) -> i64 {
+    sr_mode[d] = mode;
+    sr_start[d] = sr_en;
+    sr_left[d] = n;
+    sr_nent[d] = n;
+    sr_bino[d] = bino;
+    sr_bm[d] = 0;
+    sr_bn[d] = 0;
+    fs_copy((sr_lvname as i64 + d * 16) as *u8, sr_nm, 16);
+    if (mode != 0) {
+        let r = sr_base(bino);
+        if (r != 0) { return r; }
+        sr_bn[d] = fs_dn;
+    }
+    return 0;
+}
+
+// Recorre el payload incremental contra la base `broot`. build 0: valida
+// todo (cada op contra la entrada de la base, que cada entrada de la base se
+// nombre una sola vez, repetidos, tamaños, profundidad, cuenta de registros,
+// que no sobre ni falte un byte) y deja en sr_need los bloques que hacen
+// falta, sin escribir nada. build 1: escribe los archivos nuevos y los
+// directorios nuevos o parchados (de abajo hacia arriba); un '=' reusa el
+// inodo de la base. Deja la raíz en sr_root. 0, 75 operaciones malformadas,
+// el código de leer la base o (build 1) el de escribir.
+fn sr_iwalk(build: i64, broot: i64) -> i64 {
+    let end = SR_HDRI + sr_get32(fs_big, 16);
+    let nrec = sr_get32(fs_big, 12);
+    sr_en = 0;
+    sr_need = 0;
+    sr_root = 0;
+    sr_dtino = 0 - 1;
+    let p = sr_rec(SR_HDRI, end);
+    if (p < 0) { return 75; }
+    if (sr_rk != SR_OPDIR || sr_rnl != 0) { return 75; }
+    let r = sr_ilvl(0, 1, sr_rv, broot);
+    if (r != 0) { return r; }
+    let cnt = 1;
+    let d = 0;
+    while (1) {
+        if (sr_left[d] == 0) {
+            let st = sr_start[d];
+            let n = sr_en - st;
+            if (sr_mode[d] == 0) {
+                if (n != sr_nent[d]) { return 75; }
+            } else {
+                let k = 0;
+                while (k < sr_bn[d]) {
+                    if (((sr_bm[d] >> k) & 1) == 0) { return 75; }
+                    k = k + 1;
+                }
+                if (n > 64) { return 75; }
+            }
+            sr_need = sr_need + 1 + (n * 32 + 511) / 512;
+            let ino = 0;
+            if (build != 0) {
+                fs_zero(fs_dt, 2048);
+                fs_copy(fs_dt, (sr_e as i64 + st * 32) as *u8, n * 32);
+                fs_dn = n;
+                sr_dtino = 0 - 1;
+                ino = fs_dir_store();
+                if (ino < 0) { return 0 - ino; }
+            }
+            sr_en = st;
+            if (d == 0) {
+                sr_root = ino;
+                if (p != end) { return 75; }
+                if (cnt != nrec) { return 75; }
+                return 0;
+            }
+            d = d - 1;
+            if (sr_add((sr_lvname as i64 + (d + 1) * 16) as *u8, 2, ino, n * 32) < 0) { return 75; }
+        } else {
+            if (p >= end) { return 75; }
+            let op = fs_big[p] & 255;
+            let np = 0;
+            let kind = 0;
+            if (sr_mode[d] == 0) {
+                np = sr_rec(p, end);
+                kind = sr_rk;
+                op = 0;
+            } else {
+                if (op == SR_OPADD || op == SR_OPTYP) {
+                    np = sr_rec(p + 1, end);
+                    kind = sr_rk;
+                } else {
+                    np = sr_rec(p, end);
+                    if (op == SR_OPMOD) { kind = 1; }
+                }
+            }
+            if (np < 0) { return 75; }
+            cnt = cnt + 1;
+            if (cnt > nrec) { return 75; }
+            sr_left[d] = sr_left[d] - 1;
+            if (sr_rname_ok() == 0) { return 75; }
+            let bk = 0;
+            let bi = 0;
+            let bs = 0;
+            if (sr_mode[d] != 0) {
+                r = sr_base(sr_bino[d]);
+                if (r != 0) { return r; }
+                let j = fs_dt_find(sr_nm);
+                if (j >= 0) {
+                    if (((sr_bm[d] >> j) & 1) != 0) { return 75; }
+                    sr_bm[d] = sr_bm[d] | (1 << j);
+                    let be: *FsDe = fs_de(fs_dt, j);
+                    bk = be.kind;
+                    bi = be.ino;
+                    bs = be.size;
+                    if (df_kind_ok(bk) == 0) { return 8; }
+                }
+                if (op == SR_OPADD) {
+                    if (j >= 0) { return 75; }
+                } else {
+                    if (j < 0) { return 75; }
+                }
+                if (op == SR_OPKEEP || op == SR_OPDEL) {
+                    if (sr_rv != bk) { return 75; }
+                } else {
+                    if (op == SR_OPMOD) {
+                        if (bk != 1) { return 75; }
+                    } else {
+                        if (op == SR_OPDIR) {
+                            if (bk != 2 || sr_rv < 1) { return 75; }
+                        } else {
+                            if (op == SR_OPTYP) {
+                                if (kind == bk) { return 75; }
+                            } else {
+                                if (op != SR_OPADD) { return 75; }
+                            }
+                        }
+                    }
+                }
+            }
+            let st2 = sr_start[d];
+            if (op != SR_OPDEL) {
+                if (df_find((sr_e as i64 + st2 * 32) as *u8, sr_en - st2, sr_nm) >= 0) { return 75; }
+            }
+            if (op == SR_OPKEEP) {
+                if (sr_add(sr_nm, bk, bi, bs) < 0) { return 75; }
+            } else {
+                if (op != SR_OPDEL) {
+                    if (op == SR_OPDIR) {
+                        if (d + 1 >= SR_DEPTH) { return 75; }
+                        d = d + 1;
+                        r = sr_ilvl(d, 1, sr_rv, bi);
+                        if (r != 0) { return r; }
+                    } else {
+                        if (kind == 1) {
+                            let size = sr_rv;
+                            if (size > SR_MAX) { return 75; }
+                            if (sr_rdata + size > end) { return 75; }
+                            let nb = (size + 511) / 512;
+                            sr_need = sr_need + 1 + nb;
+                            if (nb > 16) { sr_need = sr_need + 1; }
+                            let fino = 0;
+                            if (build != 0) {
+                                fino = fs_file_store((fs_big as i64 + sr_rdata) as *u8, size);
+                                if (fino < 0) { return 0 - fino; }
+                            }
+                            if (sr_add(sr_nm, 1, fino, size) < 0) { return 75; }
+                            np = sr_rdata + size;
+                        } else {
+                            if (kind != 2) { return 75; }
+                            if (sr_rv > 64) { return 75; }
+                            if (d + 1 >= SR_DEPTH) { return 75; }
+                            d = d + 1;
+                            r = sr_ilvl(d, 0, sr_rv, 0);
+                            if (r != 0) { return r; }
+                        }
+                    }
+                }
+            }
+            p = np;
+        }
+    }
+    return 75;
+}
+
+// Después de sr_check (cabecera y CRC sanos) de un flujo incremental: la base
+// de la cabecera tiene que existir (73) y tener la huella de la cabecera
+// (74); las operaciones se validan contra ella (75). Deja sr_broot y
+// sr_need.
+fn fs_irecv_check() -> i64 {
+    fs_zero(sr_hbase, 16);
+    fs_copy(sr_hbase, (fs_big as i64 + 36) as *u8, 12);
+    let bi = fs_snap_find(sr_hbase);
+    if (bi < 0) { return 73; }
+    let bshot: *FsSnap = fs_snap(fs_super, bi);
+    sr_broot = bshot.root;
+    let fp = sr_fp(sr_broot);
+    if (fp < 0) { return 0 - fp; }
+    if (fp != sr_get32(fs_big, 52)) { return 74; }
+    return sr_iwalk(0, sr_broot);
+}

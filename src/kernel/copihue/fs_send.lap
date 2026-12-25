@@ -26,6 +26,10 @@
 // mitad de camino recarga el superbloque (fs_reload): los bloques escritos
 // siguen libres en el bitmap del disco y no queda nada huérfano.
 //
+// FS-06: flags 2 es un flujo incremental (`fs send -i`), con una cabecera de
+// 60 bytes (nombre y huella de la base) y un payload de operaciones; ver
+// fs_incr.lap. sr_check reconoce los dos; fs_recv aplica cada uno.
+//
 // Sin arreglos locales indexados (ver put_hex en console.lap): todo en .bss.
 
 const SR_HDR = 40;
@@ -33,6 +37,9 @@ const SR_VER = 1;
 const SR_MAX = 73728;
 const SR_MAXREC = 1024;
 const SR_DEPTH = 32;
+// FS-06: flujo incremental (fs_incr.lap): flags 2 y cabecera de 60 bytes.
+const SR_HDRI = 60;
+const SR_FINC = 2;
 
 let sr_ino: [i64; 33];
 let sr_ix: [i64; 33];
@@ -55,6 +62,14 @@ let sr_rdata: i64;
 // `fs rvfault <n>`: el próximo `fs recv` simula que el disco se llena en la
 // asignación n de la reconstrucción (fs_fault en fs_alloc). Solo para pruebas.
 let sr_fault: i64;
+// FS-06: el flujo de fs_big es incremental (1) y el largo de su cabecera.
+let sr_inc: i64;
+let sr_hdr: i64;
+// FS-06: la base que nombra la cabecera incremental y su raíz (fs_incr.lap);
+// sr_tdep, la profundidad a la que empieza un subárbol que arma sr_tree.
+let sr_hbase: [u8; 16];
+let sr_broot: i64;
+let sr_tdep: i64;
 
 fn sr_get32(p: *u8, off: i64) -> i64 {
     let v = p[off] & 255;
@@ -167,16 +182,33 @@ fn sr_emit(kind: i64, name: *u8, val: i64) -> i64 {
     return 0;
 }
 
-// Arma en fs_big el flujo del árbol con raíz `root`, sin cabecera ni CRC.
-// Preorden, en el orden de cada directorio. Una sola tabla de directorio
-// (fs_dt), la del nivel de arriba de la pila; al volver se recarga la del
-// padre. 0, 66 no cabe, 69 más de SR_DEPTH niveles, o el código de leer.
-fn sr_serialize(root: i64) -> i64 {
-    sr_len = SR_HDR;
-    sr_nrec = 0;
+// Un archivo como registro (tipo `kind`: 1 en un flujo entero, 'M' en uno
+// incremental) seguido de sus bytes, al final de fs_big.
+fn sr_file(kind: i64, ino: i64, name: *u8) -> i64 {
+    let r = fs_ino_load(ino);
+    if (r != 0) { return r; }
+    let h: *FsIno = fs_ip(fs_ib);
+    if (h.kind != 1) { return 8; }
+    let size = h.size;
+    r = sr_emit(kind, name, size);
+    if (r != 0) { return r; }
+    if (sr_len + size + 4 > SR_MAX) { return 66; }
+    let n = fs_read_ino(ino, (fs_big as i64 + sr_len) as *u8, size);
+    if (n < 0) { return 0 - n; }
+    if (n != size) { return 8; }
+    sr_len = sr_len + size;
+    return 0;
+}
+
+// El subárbol del directorio `root` (registro con nombre `name` y todos sus
+// hijos) al final de fs_big. Preorden, en el orden de cada directorio. Una
+// sola tabla de directorio (fs_dt), la del nivel de arriba de la pila; al
+// volver se recarga la del padre. 0, 66 no cabe, 69 más de SR_DEPTH
+// niveles, o el código de leer.
+fn sr_tree(root: i64, name: *u8) -> i64 {
     let r = sr_dt(root);
     if (r != 0) { return r; }
-    r = sr_emit(2, "", fs_dn);
+    r = sr_emit(2, name, fs_dn);
     if (r != 0) { return r; }
     let d = 0;
     sr_ino[0] = root;
@@ -197,21 +229,12 @@ fn sr_serialize(root: i64) -> i64 {
             fs_zero(sr_nm, 16);
             fs_copy(sr_nm, e as *u8, 15);
             if (ek == 1) {
-                r = fs_ino_load(ei);
+                r = sr_file(1, ei, sr_nm);
                 if (r != 0) { return r; }
-                let h: *FsIno = fs_ip(fs_ib);
-                if (h.kind != 1) { return 8; }
-                let size = h.size;
-                r = sr_emit(1, sr_nm, size);
-                if (r != 0) { return r; }
-                if (sr_len + size + 4 > SR_MAX) { return 66; }
-                let n = fs_read_ino(ei, (fs_big as i64 + sr_len) as *u8, size);
-                if (n < 0) { return 0 - n; }
-                if (n != size) { return 8; }
-                sr_len = sr_len + size;
+                // sr_file no toca fs_dt.
             } else {
                 if (ek != 2) { return 8; }
-                if (d + 1 >= SR_DEPTH) { return 69; }
+                if (sr_tdep + d + 1 >= SR_DEPTH) { return 69; }
                 r = sr_dt(ei);
                 if (r != 0) { return r; }
                 r = sr_emit(2, sr_nm, fs_dn);
@@ -223,6 +246,13 @@ fn sr_serialize(root: i64) -> i64 {
         }
     }
     return 0;
+}
+
+// Arma en fs_big el flujo del árbol con raíz `root`, sin cabecera ni CRC.
+fn sr_serialize(root: i64) -> i64 {
+    sr_len = SR_HDR;
+    sr_nrec = 0;
+    return sr_tree(root, "");
 }
 
 // Cabecera y CRC final. Deja el largo total en sr_len.
@@ -248,26 +278,12 @@ fn sr_seal(name: *u8, gen: i64) -> i64 {
     return 0;
 }
 
-// `fs send <snap> <ruta>`: el árbol entero del snapshot `snap` como flujo en
-// el archivo `ruta` del árbol vivo (lo crea o lo reemplaza con fs_write: un
-// commit). El snapshot no cambia.
-fn fs_send(snap: *u8, path: *u8) -> i64 {
-    if (sr_snapname_ok(snap) == 0) { return 51; }
-    let r = sr_mount();
-    if (r != 0) { return r; }
-    let si = fs_snap_find(snap);
-    if (si < 0) { return 52; }
-    let shot: *FsSnap = fs_snap(fs_super, si);
-    let root = shot.root;
-    let gen = shot.gen;
-    r = sr_path(path);
-    if (r != 0) { return r; }
-    if (sr_pidx < 0 && fs_dn >= 64) { return 70; }
-    r = sr_serialize(root);
-    if (r != 0) { return r; }
-    sr_seal(snap, gen);
-    let crc = sr_get32(fs_big, sr_len - 4);
-    // Cuota de la zona del destino (ZONA-QUOTA-01), como `fs cp`.
+// Escribe el flujo ya sellado de fs_big[0..sr_len) en el archivo `path` del
+// árbol vivo (sr_path ya lo miró): la cuota de la zona del destino
+// (ZONA-QUOTA-01, como `fs cp`) y fs_write (un commit). 0, 71, 65 o el código
+// de escribir.
+fn sr_out(path: *u8) -> i64 {
+    let r = 0;
     if (fs_zone_of(path, fs_zqn) != 0) {
         let z = fs_zq_idx(fs_zqn);
         if (z > 0) {
@@ -287,6 +303,30 @@ fn fs_send(snap: *u8, path: *u8) -> i64 {
         if (r == 6) { return 65; }
         return r;
     }
+    return 0;
+}
+
+// `fs send <snap> <ruta>`: el árbol entero del snapshot `snap` como flujo en
+// el archivo `ruta` del árbol vivo (lo crea o lo reemplaza con fs_write: un
+// commit). El snapshot no cambia.
+fn fs_send(snap: *u8, path: *u8) -> i64 {
+    if (sr_snapname_ok(snap) == 0) { return 51; }
+    let r = sr_mount();
+    if (r != 0) { return r; }
+    let si = fs_snap_find(snap);
+    if (si < 0) { return 52; }
+    let shot: *FsSnap = fs_snap(fs_super, si);
+    let root = shot.root;
+    let gen = shot.gen;
+    r = sr_path(path);
+    if (r != 0) { return r; }
+    if (sr_pidx < 0 && fs_dn >= 64) { return 70; }
+    r = sr_serialize(root);
+    if (r != 0) { return r; }
+    sr_seal(snap, gen);
+    let crc = sr_get32(fs_big, sr_len - 4);
+    r = sr_out(path);
+    if (r != 0) { return r; }
     puts("fs send ok snap=");
     fs_puts_name(snap);
     puts(" nodos=");
@@ -432,34 +472,56 @@ fn sr_walk(build: i64) -> i64 {
     return 63;
 }
 
+// Un nombre de snapshot de 12 bytes en fs_big[off..off+12): 1..11 bytes
+// imprimibles y ceros hasta el final. 1 sí, 0 no.
+fn sr_hname_ok(off: i64) -> i64 {
+    let i = 0;
+    while (i < 12 && (fs_big[off + i] & 255) != 0) {
+        let c = fs_big[off + i] & 255;
+        if (c < 33 || c > 126) { return 0; }
+        i = i + 1;
+    }
+    if (i == 0 || i > 11) { return 0; }
+    while (i < 12) {
+        if ((fs_big[off + i] & 255) != 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
 // Valida el flujo de fs_big[0..sr_len), en este orden: 62 no llega a la
-// cabecera; 60 magic; 64 CRC de la cabecera; 61 versión; 62 más corto que lo
-// que dice la cabecera; 63 más largo; 64 CRC de punta a punta; 63 flags,
-// cuenta de registros, nombre de origen o estructura.
+// cabecera; 60 magic; 64 CRC de la cabecera (76 si es incremental); 61
+// versión; 62 más corto que lo que dice la cabecera; 63 más largo; 64 CRC de
+// punta a punta; 63 flags, cuenta de registros, nombre de origen (o de base)
+// y, en uno entero, la estructura. FS-06: flags 2 (sin verificar todavía)
+// dice que la cabecera es la incremental de 60 bytes; deja sr_inc y sr_hdr.
+// Un incremental sigue con fs_irecv_check (base, huella, operaciones).
 fn sr_check() -> i64 {
+    sr_inc = 0;
+    sr_hdr = SR_HDR;
     if (sr_len < SR_HDR + 4) { return 62; }
     if ((fs_big[0] & 255) != 0x4C || (fs_big[1] & 255) != 0x46) { return 60; }
     if ((fs_big[2] & 255) != 0x53 || (fs_big[3] & 255) != 0x35) { return 60; }
-    if (crc32(fs_big, 36) != sr_get32(fs_big, 36)) { return 64; }
+    if (sr_get32(fs_big, 8) == SR_FINC) {
+        sr_inc = 1;
+        sr_hdr = SR_HDRI;
+        if (sr_len < SR_HDRI + 4) { return 62; }
+        if (crc32(fs_big, SR_HDRI - 4) != sr_get32(fs_big, SR_HDRI - 4)) { return 76; }
+    } else {
+        if (crc32(fs_big, 36) != sr_get32(fs_big, 36)) { return 64; }
+    }
     if (sr_get32(fs_big, 4) != SR_VER) { return 61; }
-    let total = SR_HDR + sr_get32(fs_big, 16) + 4;
+    let total = sr_hdr + sr_get32(fs_big, 16) + 4;
     if (sr_len < total) { return 62; }
     if (sr_len > total) { return 63; }
     if (crc32(fs_big, total - 4) != sr_get32(fs_big, total - 4)) { return 64; }
-    if (sr_get32(fs_big, 8) != 0) { return 63; }
+    if (sr_inc == 0 && sr_get32(fs_big, 8) != 0) { return 63; }
     let nrec = sr_get32(fs_big, 12);
     if (nrec < 1 || nrec > SR_MAXREC) { return 63; }
-    // Nombre de origen: 1..11 bytes imprimibles y ceros hasta el byte 35.
-    let i = 0;
-    while (i < 12 && (fs_big[24 + i] & 255) != 0) {
-        let c = fs_big[24 + i] & 255;
-        if (c < 33 || c > 126) { return 63; }
-        i = i + 1;
-    }
-    if (i == 0 || i > 11) { return 63; }
-    while (i < 12) {
-        if ((fs_big[24 + i] & 255) != 0) { return 63; }
-        i = i + 1;
+    if (sr_hname_ok(24) == 0) { return 63; }
+    if (sr_inc != 0) {
+        if (sr_hname_ok(36) == 0) { return 63; }
+        return 0;
     }
     return sr_walk(0);
 }
@@ -477,7 +539,11 @@ fn sr_free() -> i64 {
 
 // `fs recv <ruta> <snap>`: lee el flujo del archivo `ruta` (árbol vivo), lo
 // valida entero y arma el árbol en bloques nuevos como snapshot `snap`, en
-// un solo commit. El árbol vivo y los otros snapshots no cambian.
+// un solo commit. El árbol vivo y los otros snapshots no cambian. FS-06: si
+// el flujo es incremental (flags 2), la base sale de la cabecera; tiene que
+// existir (73) y tener la huella de la cabecera (74); las operaciones se
+// validan contra ella (75) y se aplican sobre una copia COW de su árbol: lo
+// que no cambia sigue apuntando a los mismos inodos.
 fn fs_recv(path: *u8, snap: *u8) -> i64 {
     if (sr_snapname_ok(snap) == 0) { return 59; }
     if (sr_reserved(snap) != 0) { return 58; }
@@ -496,12 +562,17 @@ fn fs_recv(path: *u8, snap: *u8) -> i64 {
     sr_len = n;
     r = sr_check();
     if (r != 0) { return r; }
+    if (sr_inc != 0) {
+        r = fs_irecv_check();
+        if (r != 0) { return r; }
+    }
     if (sr_need > sr_free()) { return 65; }
     // Reconstrucción: fs_alloc marca solo en el bitmap en memoria.
     fs_fault = sr_fault;
     sr_fault = 0;
     fs_fault_hit = 0;
-    r = sr_walk(1);
+    if (sr_inc != 0) { r = sr_iwalk(1, sr_broot); }
+    else { r = sr_walk(1); }
     fs_fault = 0;
     if (r != 0) {
         fs_reload();
@@ -524,7 +595,13 @@ fn fs_recv(path: *u8, snap: *u8) -> i64 {
     }
     puts("fs recv ok snap=");
     fs_puts_name(snap);
-    puts(" nodos=");
+    if (sr_inc != 0) {
+        puts(" base=");
+        fs_puts_name(sr_hbase);
+        puts(" registros=");
+    } else {
+        puts(" nodos=");
+    }
     put_int(sr_get32(fs_big, 12));
     puts(" bloques=");
     put_int(sr_need);
@@ -596,11 +673,17 @@ fn fs_trunc(path: *u8, len: i64) -> i64 {
 
 // `fs reseal <ruta>`: recalcula el CRC de la cabecera (si la hay) y el final,
 // para armar un flujo con CRC bueno y otro defecto (versión, estructura).
+// FS-06: con flags 2 la cabecera es la incremental (CRC en el byte 56).
 fn fs_reseal(path: *u8) -> i64 {
     let n = fs_read(path, fs_big, SR_MAX);
     if (n < 0) { return 0 - n; }
     if (n < SR_HDR + 4) { return 9; }
-    sr_put32(fs_big, 36, crc32(fs_big, 36));
+    if (sr_get32(fs_big, 8) == SR_FINC) {
+        if (n < SR_HDRI + 4) { return 9; }
+        sr_put32(fs_big, SR_HDRI - 4, crc32(fs_big, SR_HDRI - 4));
+    } else {
+        sr_put32(fs_big, 36, crc32(fs_big, 36));
+    }
     sr_put32(fs_big, n - 4, crc32(fs_big, n - 4));
     let r = fs_write(path, fs_big, n);
     if (r != 0) { return r; }

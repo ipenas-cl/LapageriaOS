@@ -191,7 +191,8 @@ fn cmd_help() -> i64 {
     puts("  ahci w <lba> [p]  escribe un sector SATA (byte i = p+i) y lo verifica\n");
     puts("  nvme            detecta un controlador NVMe (sin driver)\n");
     puts("  fs              archivos, directorios, cp, mv, snapshots, diff, scrub, migrate\n");
-    puts("  fs send|recv    fs send <snap> <ruta>; fs recv <ruta> <snap> (flujo LFS5 con CRC32)\n");
+    puts("  fs send|recv    fs send [-i <base>] <snap> <ruta>; fs recv <ruta> <snap> (LFS5, CRC32)\n");
+    puts("  fs huella <snap>  huella (CRC32 del arbol) de un snapshot\n");
     puts("  exec <nombre>   programa del disco en anillo 3\n");
     puts("  exec2 <a> <b>   dos programas del disco a la vez\n");
     puts("  fork plant|nomem|free  programas de fork/exec/wait, fork sin memoria, pool\n");
@@ -321,10 +322,14 @@ fn fs_cm_why(r: i64) -> i64 {
 }
 
 // FS-05: `fs send|recv fail <código> <motivo>`, un motivo por código
-// (docs/fs.md «Send y recv (FS-05)»).
+// (docs/fs.md «Send y recv (FS-05)»). FS-06: rv 2 es `fs huella`; 73..77 los
+// agrega el flujo incremental.
 fn fs_sr_fail(rv: i64, r: i64) -> i64 {
-    if (rv != 0) { puts("fs recv fail "); }
-    else { puts("fs send fail "); }
+    if (rv == 2) { puts("fs huella fail "); }
+    else {
+        if (rv != 0) { puts("fs recv fail "); }
+        else { puts("fs send fail "); }
+    }
     put_int(r);
     putc(' ');
     fs_sr_why(r);
@@ -356,6 +361,11 @@ fn fs_sr_why(r: i64) -> i64 {
     if (r == 70) { puts("directorio-lleno"); return 0; }
     if (r == 71) { puts("cuota-de-zona"); return 0; }
     if (r == 72) { puts("falla-inyectada"); return 0; }
+    if (r == 73) { puts("base-inexistente"); return 0; }
+    if (r == 74) { puts("base-huella"); return 0; }
+    if (r == 75) { puts("ops-malformadas"); return 0; }
+    if (r == 76) { puts("stream-crc-cabecera"); return 0; }
+    if (r == 77) { puts("base-nombre"); return 0; }
     if (r == 5) { puts("crc-bloque"); return 0; }
     if (r == 8) { puts("fs-roto"); return 0; }
     if (r >= 1 && r <= 4) { puts("disco"); return 0; }
@@ -583,20 +593,44 @@ fn cmd_fs() -> i64 {
     // FS-05: `fs send <snap> <ruta>` y `fs recv <ruta> <snap>`. Un código y
     // un motivo por causa (fs_sr_why, docs/fs.md). Los nombres se leen con
     // fs_scanp para que uno largo sea `origen-nombre`/`destino-nombre` y no
-    // `argumentos`.
+    // `argumentos`. FS-06: `fs send -i <base> <snap> <ruta>` manda un flujo
+    // incremental; `fs recv` reconoce solo el tipo de flujo.
     if (fs_is("send") || fs_is("recv")) {
         let rv = fs_is("recv");
         pos = fs_scanp(pos, fs_path);
         if (pos < 0) { return fs_sr_fail(rv, 50); }
+        let inc = 0;
+        if (rv == 0 && fs_path[0] == 45 && fs_path[1] == 105 && fs_path[2] == 0) {
+            inc = 1;
+            pos = fs_scanp(pos, sr_bname);
+            if (pos < 0 || sr_bname[0] == 0) { return fs_sr_fail(rv, 50); }
+            pos = fs_scanp(pos, fs_path);
+            if (pos < 0) { return fs_sr_fail(rv, 50); }
+        }
         pos = fs_scanp(pos, fs_path2);
         if (pos < 0) { return fs_sr_fail(rv, 50); }
         while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
         if (pos < line_len || fs_path[0] == 0 || fs_path2[0] == 0) { return fs_sr_fail(rv, 50); }
         let rs = 0;
         if (rv != 0) { rs = fs_recv(fs_path, fs_path2); }
-        else { rs = fs_send(fs_path, fs_path2); }
+        else {
+            if (inc != 0) { rs = fs_send_i(sr_bname, fs_path, fs_path2); }
+            else { rs = fs_send(fs_path, fs_path2); }
+        }
         if (rs == 12) { return fs_fail(rs); }
         if (rs != 0) { return fs_sr_fail(rv, rs); }
+        return 0;
+    }
+    // FS-06: `fs huella <snap>`, la huella (CRC32 del árbol entero) de un
+    // snapshot, la misma que viaja en la cabecera de `fs send -i`.
+    if (fs_is("huella")) {
+        pos = fs_scanp(pos, fs_path);
+        if (pos < 0) { return fs_sr_fail(2, 50); }
+        while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+        if (pos < line_len || fs_path[0] == 0) { return fs_sr_fail(2, 50); }
+        let rh = fs_huella(fs_path);
+        if (rh == 12) { return fs_fail(rh); }
+        if (rh != 0) { return fs_sr_fail(2, rh); }
         return 0;
     }
     // FS-05, pruebas: mutaciones controladas de un archivo (fs_send.lap).
@@ -717,6 +751,8 @@ fn bg_cmd_ok() -> i64 {
         // FS-05: `fs send` escribe un archivo y `fs recv` publica un
         // snapshot, todo bajo LK_FS y en un solo commit cada uno.
         if (fs_is("send") || fs_is("recv")) { return 1; }
+        // FS-06: `fs huella` solo lee.
+        if (fs_is("huella")) { return 1; }
         if (fs_is("scrub") || fs_is("check") || fs_is("bigw") || fs_is("bigr")) { return 1; }
         return 0;
     }
