@@ -90,6 +90,29 @@ y docs/zonas.md «Cuota».
   completo: **332 `ok`** (las 325 que registra DTRACE-01 y las 7 de `qemu_cow_test.sh`), ningún `FAIL` ni
   `SKIP`, UEFI incluido.
 
+OBS-02, historial del shell y `top`, desde `693709f` (Copihue v0.45.44, sin
+cambios de pin). Un anillo fijo de 16 líneas en la `.bss` guarda cada línea
+no vacía distinta de la anterior; `history` las lista numeradas y `history
+clear` lo vacía. `keyboard.lap` traduce `E0 48` / `E0 50` (flechas arriba y
+abajo) a los códigos internos `0x81` / `0x82` (`KBD_UP`, `KBD_DOWN`); los
+break y las demás teclas extendidas se siguen descartando. En `read_line` las
+flechas reemplazan la línea (pantalla y búfer) por la entrada anterior o
+siguiente; abajo desde la más nueva la deja vacía. `uptime` nuevo. `top`
+imprime ticks, tiempo, marcos libres/total (`pmm_total`, nuevo en
+`pmm.lap`), zonas vivas y `running` y procesos vivos, una fila por zona
+(estado, procesos, páginas/cuota, cuota de disco) y una por proceso (pid,
+zona, estado, ticks), copiados con IF = 0 bajo `LK_ZONE`. `history`,
+`uptime` y `top` entran en `bg_cmd_ok`. Errores propios:
+`history fail 1 subcomando-desconocido`, `history fail 2 sobra-argumento`,
+`top fail 1 sobra-argumento`, `uptime fail 1 sobra-argumento`. Ningún
+`import` ni `*_img.lap` nuevo (62 `import`). Prueba nueva
+`tests/qemu_obs02_test.sh` (`make qemu-obs02-test`, en `make qemu-test`):
+falla contra la imagen de `693709f` (`unknown command: history`) y pasa en
+`obs-02`. `kernel.bin` 953350 → 958164 B, `.bss` 1071809 → 1073857 B, fin de
+imagen `0x5ee6c7` → `0x5f0195`; `stage2.bin` sigue en 2521 B.
+`make qemu-test` completo, UEFI incluido: **412 `ok`**, 0 `FAIL`, 0 `SKIP`, salida 0. Tres corridas anteriores se cortaron en pruebas que dependen de tiempos con la máquina cargada (load ~13-16): dos en `qemu_dtrace2_test` r4 (`kbd_lost` +9 y +12, esperaba +13) y una en `qemu_shellpreempt_test` (b); las dos pasaron solas (dtrace2 5 de 5, shellpreempt entera) y la cuarta batería completa dio 412 `ok`.
+Detalle en `docs/trace.md` («Historial y `top` (OBS-02)»).
+
 PIN44, pin de Copihue v0.45.34 → v0.45.44 (`6763074`), desde `44cfa71`.
 Salta v0.45.35 a v0.45.43. v0.45.44 corrige la regla del acumulador en
 funciones naked (hallazgos 163 a 166: `lodsb()`, `int(n)` y `popfd()`), que
