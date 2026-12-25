@@ -470,10 +470,10 @@ se intentó. El único corte «de red» de las pruebas sigue siendo `set_link`.
 ## Servidor HTTP (WEB)
 
 `src/user/httpd.lap` es un servidor HTTP/1.0 mínimo de anillo 3, sobre las
-syscalls TCP 17, 18, 20, 21 y 22. No agrega syscalls. Es un AXE2 del
-compilador (`--flat 0x400000 --axe2 --checked`): las cadenas van en la página
-de datos y los búferes (petición de 2048, cabecera de 512, cuerpo de 1024) en
-la bss. Con `--checked`, un índice fuera de un arreglo global es un `ud2` y
+syscalls TCP 17, 18, 20, 21 y 22 (HTTP-02 suma la 33 y la 34, abajo). Es un
+AXE2 del compilador (`--flat 0x400000 --axe2 --checked`): las cadenas van en
+la página de datos y los búferes (petición de 2048, cabecera de 512, cuerpo
+de 2048 y trozo de archivo de 4096) en la bss. Con `--checked`, un índice fuera de un arreglo global es un `ud2` y
 muere solo httpd. `tcp plant` lo escribe en la raíz como `httpd`.
 
 ```
@@ -491,15 +491,15 @@ tanto esperan en la cola del escuchador). Lee hasta la línea en blanco
 
 | Petición | Respuesta |
 |---|---|
-| `GET` o `HEAD` `/` | 200, `text/html; charset=utf-8`, una página con el lema `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` y un enlace a `/estado` |
+| `GET` o `HEAD` `/` | 200, `text/html; charset=utf-8`: `/www/index.html` si existe (HTTP-02); si no, una página con el lema `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` y enlaces a `/estado`, `/zonas` y `/fs` |
 | `GET` o `HEAD` `/estado` | 200, `text/plain` (abajo); 503 si la syscall 7 no da los datos (en una zona) |
-| otra ruta | 404 |
+| `/zonas`, `/fs`, otra ruta | HTTP-02, abajo: el resumen en vivo o un archivo de `/www`; 400, 403, 404 o 500 |
 | método que no es `GET` ni `HEAD` | 501, con `Allow: GET, HEAD` |
 | sin dos espacios, ruta sin `/` inicial, versión que no es `HTTP/1.0` ni `HTTP/1.1`, o más de 2048 bytes sin línea en blanco | 400 |
 | el par cierra o pasan 5 s antes de la línea en blanco | nada: cierra |
 
 `HEAD` lleva la misma cabecera que `GET` (con el `Content-Length` del cuerpo)
-y no manda el cuerpo. La consulta (`?...`) no cuenta para la ruta. No hay
+y no manda el cuerpo. La consulta (`?...`) no cuenta para `/` ni para los endpoints (en un archivo de `/www` es 400). No hay
 HTTP/0.9 (una línea sin versión es 400), ni keep-alive, ni cuerpo de petición
 (se ignora). Por cada respuesta httpd imprime `httpd <código> <método>
 <ruta>` (`httpd 400 -` si la línea no se entendió; la ruta, hasta 48
@@ -582,6 +582,73 @@ ZONAS-IP: si la raíz de httpd tiene el archivo `sitio` (hasta 32 bytes), la
 página de `/` agrega `<p>sitio: ...</p>` con su texto (letras, cifras,
 espacio, `.`, `-` y `_`; lo demás se salta). Con una zona por IP se ve cuál
 contestó. Sin el archivo no cambia nada (la prueba WEB no lo crea).
+
+## HTTP-02: archivos de `/www`, `/zonas` y `/fs`
+
+httpd sirve archivos del FS v2 bajo `/www` y dos páginas de observabilidad
+en vivo. Dos syscalls nuevas (`zone.lap`, despacho en `usermode.lap`); ningún
+`import` ni `*_img.lap` nuevo.
+
+| Petición | Respuesta |
+|---|---|
+| `GET`/`HEAD` `/` | `/www/index.html` si existe (200, `text/html`); si no existe o no hay FS v2, la página de siempre |
+| `/estado`, `/zonas`, `/fs` | los endpoints; se enrutan **antes** que `/www`, así que `/www/estado`, `/www/zonas` o `/www/fs` no los tapan. La consulta no cuenta |
+| `/<ruta>` | el archivo `/www/<ruta>`: `.html`/`.htm` `text/html`, `.css` `text/css`, el resto `text/plain` (todos `charset=utf-8`) |
+
+Códigos, uno por hecho (regla `sshhole`):
+
+| Código | Cuándo |
+|---|---|
+| 400 | ruta mala, rechazada **antes** de tocar el FS: algo que no sea letra ASCII, cifra, `-`, `_`, `.` o `/` (control, NUL, `>= 0x7f`, `\`, `%`, `#`, `:`, `~`...); un nombre vacío (`//`, `/` al final); un nombre que empieza con `.` (`.`, `..`, ocultos); un nombre de más de 15 bytes; más de 63 bytes; una consulta en un archivo |
+| 403 | directorio (no hay listado); zona sin la syscall 33 en su máscara; `/zonas` o `/fs` fuera de la zona global |
+| 404 | no existe (también si un nombre del medio es un archivo, o si no hay FS v2) |
+| 500 | error de disco o FS roto (p. ej. CRC malo), o un código inesperado de la syscall (el cuerpo trae el número) |
+| 503 | `/fs` sin FS v2; `/estado` en una zona (como antes) |
+
+**Syscall 33 `www_read(buf, max, off)` → `(bytes, tamaño)`.** La ruta
+relativa a `/www` va en la página de E/S + `0x800` (hasta 63 bytes y un 0).
+El kernel la vuelve a validar (`www_rel_ok`) y arma `/www/<ruta>` en la zona
+global o `/zonas/<nombre>/www/<ruta>` en una zona: no hay forma de salir de
+`/www` de la raíz de la zona. Copia hasta `max` (1..4096) bytes desde `off`
+al búfer del usuario (`uptr_range_ok`, escribible) y da en `rdx` el tamaño
+del archivo; httpd manda el archivo de a 4096 bytes. En una zona es un bit
+más de la máscara: `zone create` no lo da y un manifiesto lo pide con
+`syscalls=...,33` (`zm_sys_allowed`). Sin él, -1 como cualquier syscall
+fuera de la máscara (la prueba de ataques de zona sigue viendo -1 en todo
+número que no tiene); en `/` httpd sirve entonces la página de siempre.
+Códigos: -5 E/S o
+FS roto, -7 no existe, -13 ruta inválida (cuenta en `niega`), -14 búfer malo,
+-19 sin FS v2, -20 un nombre del medio no es directorio, -21 es un
+directorio, -22 argumentos.
+
+**Syscall 34 `obs(tipo, buf, max)`.** Solo la zona global: ningún manifiesto
+la puede pedir, así que fuera de la global es -1 (máscara, suma `niega`), y
+`obs_sys` lo vuelve a mirar. Tipo 1: un registro de 144 bytes por zona viva (ranura, `zone_st`,
+tope y páginas, máximo, procesos, `niega`, `fuga`, cuota y ticks de CPU, tope
+total, IP, bg y nombre); `rax` = registros escritos, `rdx` = zonas vivas. Tipo
+2: 304 bytes del superbloque vivo (bloques totales, usados según el bitmap,
+libres, snapshots, generación, raíz y, por snapshot, nombre, generación y
+raíz). Errores: -14, -19, -22, -5.
+
+**Candados.** Las dos toman `LK_FS | LK_ZONE` al entrar (`lk_sys_mask`,
+como la 6 y la 7), juntos y en el orden de `lock.lap`; no duermen, así que
+los sueltan al volver (`lk_drop_owner`). Si el shell tiene uno, la syscall
+espera con `lk_park`, como siempre.
+
+Ejemplo (la corrida de la prueba; `generacion` y `raiz` varían):
+```
+/zonas                                   /fs
+zonas_vivas 2                            bloques_total 1024
+zona 0 global estado=global pag=0/- ...  bloques_usados 101
+zona 1 w estado=sin-manifiesto           bloques_libres 923
+  pag=0/16 max=0 proc=0/2 niega=0        snaps 1
+  fuga=0 cpu=0/20 ticks=0 tope=- ip=-    generacion 24
+  bg=0                                   raiz 70
+                                         snap s1 gen=21 raiz=55
+```
+
+`bloques_usados` y `bloques_libres` son los de `fs stat` (bitmap); el desglose
+vivo / snapshots / huérfanos sigue siendo de `fs stat` en el shell.
 
 ## IP locales (ZONAS-IP)
 
@@ -904,14 +971,37 @@ QEMU propio, `hostfwd` de un puerto del host al 80. `fs format`, `tcp plant`,
 | (a) `GET /` | 200, `text/html; charset=utf-8`, `Content-Length` igual a los bytes del cuerpo, `<h1>LapageriaOS</h1>` y el lema exacto `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` |
 | (b) bordes | `HEAD /` con el mismo `Content-Length` y 0 bytes de cuerpo; `/nada` 404; `POST` 501 con `Allow: GET, HEAD`; 400 para `HOLA`, `HTTP/2.0`, ruta sin `/` y 3000 bytes sin línea en blanco; `/?a=1` con `\n\n` da 200; una conexión que no manda nada no recibe respuesta, se cierra a los 5 s y el `GET` que esperaba en la cola se atiende |
 | (c) `/estado` | dos lecturas con 2 s del host: `ticks` avanza entre 100 y 600 (se vio 202), `segundos` = `ticks / 100`, `mem_libre_kib` = 4 × páginas, la memoria libre es igual en las dos, `zona_ticks_cobrados` no baja ni pasa de `ticks`, `peticiones` = respuestas que vio el host |
-| (d) carga y salida | 20 `GET /estado?i=N` seguidos dan 200; a los 60 s sin conexiones `httpd fin peticiones=32` (las que contó el host), `exec ok`, `exit ... freed=10`, `tcp stat` con `used 0 lst 0 bad 0` |
+| (d) carga y salida | 20 `GET /estado?i=N` seguidos dan 200; a los 60 s sin conexiones `httpd fin peticiones=32` (las que contó el host), `exec ok`, `exit ... freed=13` (10 antes de HTTP-02: los búferes nuevos suman 3 páginas), `tcp stat` con `used 0 lst 0 bad 0` |
 | (e) zona | `zone create w 16`, `zone net w`, `zone exec w httpd`: `/` da 200, `/estado` 503 con `syscall 7 = -13`, la zona termina con `niega` > 0 y `pag=0` |
 
 La memoria libre se cruza con la del arranque (`pmm free=` del registro):
-arranque 31456 = `/estado` 31420 + 10 de httpd + 26 que tomaron `fs format`,
+arranque 31456 = `/estado` 31417 + 13 de httpd + 26 que tomaron `fs format`,
 `tcp plant` y `net up`. Ese 26 salió igual en dos corridas; la prueba lo
 imprime pero solo exige que no sea negativo. Dura unos 2 min 15 s (dos esperas
 de 60 s).
+
+### HTTP-02: `/www`, `/zonas` y `/fs`, `tests/qemu_http02_test.sh`
+
+QEMU propio, `hostfwd` al 80. Desde el shell, antes de `exec httpd`:
+`/www/index.html`, `/www/hola.txt`, `/www/sub/a.txt`, `/www/roto.txt`,
+archivos «sombra» `/www/zonas`, `/www/fs` y `/www/estado`, un secreto en
+`/etc/zonas`, `fs snap s1` y `zone create w 16`; `fs stat` y `zone ls` dan
+los valores esperados y al final `fs corrupt /www/roto.txt`.
+
+| Paso | Qué se exige |
+|---|---|
+| (a) | `GET /` sirve `/www/index.html` exacto (200, `text/html`); `HEAD /` misma cabecera, sin cuerpo |
+| (b) | `/hola.txt` y `/sub/a.txt`: 200, `text/plain`, contenido exacto |
+| (c) | `/zonas`: `zonas_vivas 2`, la global y `zona 1 w ... pag=0/16 ...` con los `proc` de `zone ls`; `/fs`: total, usados, libres y snaps iguales a `fs stat`, y `snap s1`; `/estado` con ticks. Ninguno es el archivo sombra |
+| (d) | `/noexiste`, `/etc/zonas` (existe, pero fuera de `/www`), `/sub/noexiste.txt`, `/hola.txt/x`: 404; `/sub`: 403; `/roto.txt`: 500 sin su contenido |
+| (e) | 26 rutas malas en crudo (`/../etc/zonas`, `/..`, `/www/../etc/zonas`, `//`, `/./hola.txt`, `/sub//a.txt`, `/sub/`, `\`, `%2e%2e`, `?` y `#` en un archivo, control, NUL, `0x7f`, UTF-8, 64 bytes, nombre de 16, `~`, `;`, `:`...): todas 400, sin el secreto ni contenido de `/www` |
+| (f) | `httpd fin peticiones=40`; `lock`: todo libre, `viejos=0 bug=0 desorden=0` |
+| (g) | `zone exec w httpd` (zona de `zone create`, sin la 33): `/hola.txt` 403 sin contenido, `/` la página con el lema, `/zonas` y `/fs` 403; `niega` >= 4, `pag=0` |
+| (h) | zona `ww` con manifiesto `syscalls=...,33`, `ip=10.0.2.16`, `zone boot ww bg` (otro `hostfwd`): `/hola.txt` es el de `/zonas/ww/www`, `/index.html` y `/sub/a.txt` (globales) 404, `/` la página con el lema, `/zonas` y `/fs` 403, `..` y `//` 400; `zone halt` con `pag=0`, `lock` limpio, `tcp stat used 0` |
+
+Contra la base `a33aacb` (imagen armada antes de los cambios) falla en (a):
+`GET /` da la página fija, no `/www/index.html` (salida 1). Dura unos 3 min
+(dos esperas de 60 s).
 
 ### RED-04: `tests/qemu_red04_test.sh`
 

@@ -232,14 +232,16 @@ fn zm_num(hi: i64) -> i64 {
 
 // Syscalls que un manifiesto puede pedir. Fuera quedan 0, 2 (`user leak`),
 // 9 (cambiar de zona), 10 y 11 (avisos de las demos), 23 y 24 (el trazador,
-// DTRACE-01), 27 (zone_destroy) y 32 (zone_ctl), que son de la zona global, y
-// todo número desde 33.
+// DTRACE-01), 27 (zone_destroy), 32 (zone_ctl) y 34 (obs, HTTP-02), que son de
+// la zona global, y todo número desde 35. La 33 (www_read) sí.
 fn zm_sys_allowed(n: i64) -> i64 {
     if (n == 1) { return 1; }
     if (n >= 3 && n <= 8) { return 1; }
     if (n >= 12 && n <= 22) { return 1; }
     if (n == 25 || n == 26) { return 1; }
     if (n >= 28 && n <= 31) { return 1; }
+    // HTTP-02: 33 www_read, la /www de la propia raíz.
+    if (n == 33) { return 1; }
     return 0;
 }
 

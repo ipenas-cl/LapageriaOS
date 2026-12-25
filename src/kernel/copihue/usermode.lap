@@ -216,6 +216,19 @@ fn sys_body(nr: i64, ch: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> SysRes {
         if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, r); }
         return SysRes { r: r, r2: 0 };
     }
+    // HTTP-02 (zone.lap): 33 www_read(buf, max, off) -> (bytes, tamaño), un
+    // archivo de <raíz de la zona>/www; 34 obs(tipo, buf, max), resumen de
+    // zonas (1) o del FS v2 (2), solo la zona global (zone_gate).
+    if (nr == 33) {
+        let w: SysRes = www_sys_read(ch, a2, a3);
+        if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, w.r); }
+        return w;
+    }
+    if (nr == 34) {
+        let o: SysRes = obs_sys(ch, a2, a3);
+        if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, o.r); }
+        return o;
+    }
     if (tr_en[1] != 0) { trace_hit(1, proc_pid[cur_i], nr, 0); }
     return SysRes { r: 0, r2: 0 };
 }

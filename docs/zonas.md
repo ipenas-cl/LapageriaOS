@@ -263,6 +263,8 @@ las de trazas se acotan:
 | 26 `proc_kill(pid)` | da de baja a otro proceso: sus páginas y su cupo de zona vuelven. `-22` si es el propio | `zone sched` |
 | 28 `cpu_ticks` | ticks que el kernel ha cobrado a la propia zona (el `tot` de `zone cpu`); solo lee el contador propio. Los programas de prueba lo usan para gastar CPU por ticks y no por vueltas | `zone sched` |
 | 23 `trace_ctl`, 24 `trace_read` | solo la zona global (DTRACE-01): fuera de ella, cualquier operación da `TRACE_E_DENIED` (-70), antes de mirar la máscara; deja `zone-deny` con `b` = 5 y suma `niega` | ninguna (un manifiesto no las puede pedir) |
+| 33 `www_read(buf, max, off)` | HTTP-02: lee `<raíz de la zona>/www/<ruta>` (la ruta en la página de E/S + `0x800`); nunca sale de esa `/www`. Ver docs/red.md, «HTTP-02» | `syscalls=...,33` en el manifiesto; `zone create` no la da. Sin ella, -1 como cualquier otra (y httpd sirve la página de siempre en `/`) |
+| 34 `obs(tipo, buf, max)` | HTTP-02: resumen de zonas o del FS v2 (`/zonas`, `/fs` de httpd). Solo la zona global: fuera da -1 (máscara), suma `niega` | ninguna (un manifiesto no la puede pedir) |
 
 `zone sched nombre` agrega 4, 25, 26 y 28. Una zona nueva no tiene ninguna.
 Antes de DTRACE-01, `zone trace nombre` agregaba 23 y 24 y la zona leía sus
