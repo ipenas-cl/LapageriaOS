@@ -1,9 +1,4 @@
-    nothave "msnx survived"
-    [ "$(countre 'user killed .*')" -eq 1 ] || fail "msnx: se mató más de un proceso ($(flat))"
-    local cr2
-    cr2=$(field 'memsec kill' cr2)
-    counters 1 0 0 2 0
-    want "memsec last kind=nx pid=1 err=0x00000015 cr2=$cr2"#!/usr/bin/env bash
+#!/usr/bin/env bash
 # MEM-SEC-01: seguridad de memoria estilo OpenBSD (docs/memsec.md):
 # EFER.NXE y CR0.WP, W^X estricto en el mapeador y en las hojas, guardas sin
 # mapa bajo las pilas, clasificación del #PF de anillo 3 y el comando `memsec`.

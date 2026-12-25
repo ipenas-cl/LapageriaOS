@@ -1,13 +1,4 @@
-# tests/qemu_memsec01_test.sh contra la base 25745ba (compilada en /tmp/memsec01-base con Copihue v0.45.47, borrada después). Salida: 1.
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 1: nothave: command not found
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 2: countre: command not found
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 2: [: : integer expression expected
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 2: flat: command not found
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 2: fail: command not found
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 3: local: can only be used in a function
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 4: field: command not found
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 5: counters: command not found
-/Users/admin/lapageriaos-work/memsec01/tests/qemu_memsec01_test.sh: line 6: want: command not found
+# tests/qemu_memsec01_test.sh (reparado) contra la base 25745ba (compilada en un worktree temporal con Copihue v0.45.47, borrado después). Salida: 1.
 ok   [bios] arranque: nx efer on, nx wp on, hh on (NXE, WP y W^X del kernel en nx_init)
 FAIL: [bios] falta la línea 'memsec nxe=1 wp=1 wx=on cpu_nx=1' (memsec|unknown command: memsec (try 'help')|lapageria> )
 --- serial (últimas 40 líneas) ---
@@ -31,7 +22,7 @@ nx wp on
 hh on text=0xffffffff80400000
 timer: ticks=100
 timer: ticks=200
-apic: lapic active base=0xfee00000 id=0 init_cnt=625812
+apic: lapic active base=0xfee00000 id=0 init_cnt=623275
 lapageria> memsec
 unknown command: memsec (try 'help')
 lapageria> 
