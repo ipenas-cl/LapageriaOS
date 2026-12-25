@@ -268,12 +268,13 @@ bits 16 naked fn check_long_mode() {
     push(ecx);
     popfd();
     if (eax == ecx) { jmp no_long_mode; }
-    // `<` ensambla setl (con signo). 0x80000000 comparado así no es el jb
-    // del manual. El AND previo descarta un leaf básico (bit 31 en claro);
-    // en el rango 0x80000000..0xFFFFFFFF el orden con signo coincide con
-    // el orden sin signo. cpuid(0x80000000) es idempotente.
+    // PIN44: `<` con signo ensamblaba jnl, y 0x80000000 comparado así no es
+    // el jb del manual. Desde Copihue v0.45.43 (hallazgo 159) esa forma es
+    // error en bits 16; `(cpuid(0x80000000) as u32) < 0x80000001` compara sin
+    // signo y ensambla jnc. El AND previo descarta un leaf básico (bit 31 en
+    // claro). cpuid(0x80000000) es idempotente.
     if ((cpuid(0x80000000) & 0x80000000) == 0) { jmp no_long_mode; }
-    if (cpuid(0x80000000) < 0x80000001) { jmp no_long_mode; }
+    if ((cpuid(0x80000000) as u32) < 0x80000001) { jmp no_long_mode; }
     if ((cpuid_edx(0x80000001) & (1 << 29)) == 0) { jmp no_long_mode; }
 }
 
