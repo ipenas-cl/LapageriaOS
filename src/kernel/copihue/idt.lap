@@ -247,6 +247,9 @@ interrupt fn exc14(frame: *PfFrame) {
     // negada (cuota o sin marcos), muere solo ese proceso.
     let cw = cow_fault(read_cr2(), frame.error_code);
     if (cw == COW_DONE) { return; }
+    // MEM-SEC-01: todo #PF de anillo 3 que COW no resolvió se clasifica (nx,
+    // wx, guard u other, memsec.lap) antes de decidir qué hacer con él.
+    if ((frame.error_code & 4) != 0) { ms_note(frame.error_code, read_cr2(), frame.rip); }
     if (cw == COW_DENY) {
         user_kill(14, frame.error_code, 1, read_cr2());
         return;

@@ -1,0 +1,99 @@
+// MEM-SEC-01 (d): pedidos al mapeador desde anillo 3, syscall 36
+// mem_map(va, prot) (src/kernel/copihue/memsec.lap). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o msmap.axe msmap.lap
+//
+// `memsec plant` lo escribe en la raíz como msmap. Cada pedido imprime
+// `msmap <caso>=<resultado>`:
+//
+//   wx     0x600000 con PROT_W|PROT_X (6): el mapeador lo niega, -90
+//          (MMAP_E_WX), y wx_map_denied sube 1. No queda hoja: el pedido
+//          `w` de abajo, en la misma va, sale bien.
+//   guard  la guarda de su pila (0x411000) con PROT_W: -91 (MMAP_E_GUARD).
+//   badva  0x500000, fuera de 0x600000..0x6FFFFF: -92 (MMAP_E_BADVA).
+//   prot   prot 8: -95 (MMAP_E_PROT).
+//   w      0x600000 con PROT_W: 0; escribe 0x5A en 0x600010 y lo relee
+//          (`msmap rw=90`).
+//   again  0x600000 otra vez: -93 (MMAP_E_EXISTS).
+//   x      0x601000 con PROT_X: 0 (RX, en cero).
+//
+// Termina con `msmap done` y exit 0: ningún pedido lo mata.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn w_msmap() {
+    emit('m');
+    emit('s');
+    emit('m');
+    emit('a');
+    emit('p');
+    emit(' ');
+}
+
+fn line_eq(a: i64, b: i64, c: i64, v: i64) {
+    w_msmap();
+    emit(a);
+    if (b != 0) { emit(b); }
+    if (c != 0) { emit(c); }
+    emit('=');
+    put_num(v);
+    emit(10);
+}
+
+fn msmap_main() -> i64 {
+    line_eq('w', 'x', 0, syscall(36, 0x600000, 6));
+    line_eq('g', 'r', 'd', syscall(36, 0x411000, 2));
+    line_eq('b', 'a', 'd', syscall(36, 0x500000, 2));
+    line_eq('p', 'r', 't', syscall(36, 0x600000, 8));
+    let r: i64 = syscall(36, 0x600000, 2);
+    line_eq('w', 0, 0, r);
+    if (r == 0) {
+        let p: *u8 = 0x600010 as *u8;
+        p[0] = 0x5A;
+        line_eq('r', 'w', 0, p[0]);
+    }
+    line_eq('a', 'g', 'n', syscall(36, 0x600000, 2));
+    line_eq('x', 0, 0, syscall(36, 0x601000, 4));
+    w_msmap();
+    emit('d');
+    emit('o');
+    emit('n');
+    emit('e');
+    emit(10);
+    return 0;
+}
+
+naked fn _start() {
+    msmap_main();
+    rdi = rax;
+    rax = 5;
+    syscall();
+    hlt();
+}

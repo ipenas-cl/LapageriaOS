@@ -1,0 +1,57 @@
+// MEM-SEC-01 (a): ejecutar en la pila. Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o msnx.axe msnx.lap
+//
+// `memsec plant` lo escribe en la raíz como msnx. Dice `msnx go`, deja un `ret`
+// (0xC3) en un arreglo local (la pila, 0x412000..0x413000, RW+NX) y salta ahí.
+// Con W^X la CPU no ejecuta ese byte: #PF de fetch, presente, anillo 3 (err
+// 0x15) con CR2 en la pila; el kernel lo cuenta en nx_faults y mata solo a este
+// proceso. Si el `ret` corriera, volvería y diría `msnx survived` (exit 1).
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+// Salta a la dirección a (rdi). La vuelta, si la hay, es el `ret` de a.
+naked fn jump_to(a: i64) {
+    rax = rdi;
+    jmp rax;
+}
+
+fn msnx_main() -> i64 {
+    emit('m');
+    emit('s');
+    emit('n');
+    emit('x');
+    emit(' ');
+    emit('g');
+    emit('o');
+    emit(10);
+    let code: [u8; 16];
+    code[0] = 0xC3;
+    jump_to(code as i64);
+    emit('m');
+    emit('s');
+    emit('n');
+    emit('x');
+    emit(' ');
+    emit('s');
+    emit('u');
+    emit('r');
+    emit('v');
+    emit('i');
+    emit('v');
+    emit('e');
+    emit('d');
+    emit(10);
+    return 1;
+}
+
+naked fn _start() {
+    msnx_main();
+    rdi = rax;
+    rax = 5;
+    syscall();
+    hlt();
+}

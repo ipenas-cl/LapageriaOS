@@ -1,0 +1,50 @@
+// MEM-SEC-01 (b): escribir el propio texto. Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o mswx.axe mswx.lap
+//
+// `memsec plant` lo escribe en la raíz como mswx. Dice `mswx go` y escribe un
+// byte en 0x400000, la primera página de su .text (RX: presente, de usuario,
+// sin escritura). #PF de escritura, presente, anillo 3 (err 0x07) en una hoja
+// que no es COW: el kernel lo cuenta en wx_faults y mata solo a este proceso.
+// Si la escritura pasara, diría `mswx survived` (exit 1).
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn mswx_main() -> i64 {
+    emit('m');
+    emit('s');
+    emit('w');
+    emit('x');
+    emit(' ');
+    emit('g');
+    emit('o');
+    emit(10);
+    let p: *u8 = 0x400000 as *u8;
+    p[0] = 0x90;
+    emit('m');
+    emit('s');
+    emit('w');
+    emit('x');
+    emit(' ');
+    emit('s');
+    emit('u');
+    emit('r');
+    emit('v');
+    emit('i');
+    emit('v');
+    emit('e');
+    emit('d');
+    emit(10);
+    return 1;
+}
+
+naked fn _start() {
+    mswx_main();
+    rdi = rax;
+    rax = 5;
+    syscall();
+    hlt();
+}

@@ -1,0 +1,488 @@
+// MEM-SEC-01: seguridad de memoria estilo OpenBSD. Ver docs/memsec.md.
+//
+// Lo que ya estaba (nx.lap, paging.lap, sched.lap): EFER.NXE y CR0.WP en
+// nx_init, la imagen del kernel partida en 4 KiB (.text RX, lo demás RW+NX),
+// guardas sin hoja bajo cada pila de anillo 0 (kguard_va, kguard_proc_va) y el
+// código de usuario copiado con W+NX y protegido después a RX.
+//
+// Lo que suma este archivo:
+//   - Clasificación del #PF de anillo 3 por el código de error (P bit 0, W/R
+//     bit 1, U/S bit 2, RSVD bit 3, I/D bit 4), CR2 y la hoja de CR2:
+//       guard  no presente y CR2 en la guarda de la pila (proc_guard)
+//       nx     fetch (I/D) de una hoja de usuario presente con NX
+//       wx     escritura (W/R) en una hoja de usuario presente, sin escritura
+//              y sin PTE_COW (texto, páginas de solo lectura)
+//       other  todo lo demás (NULL, mitad alta del kernel, hueco, rsvd, COW
+//              negado por cuota)
+//     Cada clase tiene su contador; el proceso muere solo (user_kill) y el
+//     kill dice la clase en su propia línea (`memsec kill kind=...`).
+//   - Syscall 36 mem_map(va, prot): una página anónima en 0x600000..0x6FFFFF
+//     con PROT_W (2) y/o PROT_X (4). W+X lo niega el mapeador (map_in da
+//     MAP_E_WX y wx_map_denied sube) y vuelve MMAP_E_WX. Nunca la guarda.
+//   - El comando `memsec` (shell.lap): estado, contadores y protecciones.
+//
+// Las clases y los códigos de error son centinelas de un solo significado:
+// error (MMAP_E_NOMEM), negación de política (MMAP_E_WX, MMAP_E_GUARD) e
+// inexistente (MMAP_E_BADVA) no se mezclan, y 0 es solo éxito.
+
+const MS_K_NONE = 0;
+const MS_K_NX = 1;
+const MS_K_WX = 2;
+const MS_K_GUARD = 3;
+const MS_K_OTHER = 4;
+
+// Contadores de #PF de anillo 3 por clase. Solo suben; arrancan en 0.
+let ms_nx_faults: i64 = 0;
+let ms_wx_faults: i64 = 0;
+let ms_guard_faults: i64 = 0;
+let ms_other_faults: i64 = 0;
+// El último #PF clasificado (cualquier clase).
+let ms_last_kind: i64 = 0;
+let ms_last_pid: i64 = 0;
+let ms_last_err: i64 = 0;
+let ms_last_cr2: i64 = 0;
+let ms_last_rip: i64 = 0;
+// Clase del #PF que va a matar a la ranura (user_kill_now y doom_reap la
+// imprimen y la ponen en MS_K_NONE).
+let ms_pkind: [i64; NPROC];
+
+fn ms_kind_name(k: i64) -> *u8 {
+    if (k == MS_K_NX) { return "nx"; }
+    if (k == MS_K_WX) { return "wx"; }
+    if (k == MS_K_GUARD) { return "guard"; }
+    if (k == MS_K_OTHER) { return "other"; }
+    return "none";
+}
+
+// La guarda de la pila de quien corre en anillo 3: la de la ranura en curso
+// con el planificador prendido; sin él, el único anillo 3 es el de `user`
+// (usermode.lap), con la pila en 0x40F000 y la guarda en 0x40E000.
+fn ms_guard_now() -> i64 {
+    if (sched_on != 0) {
+        if (cur_i >= 0 && cur_i < NPROC) { return proc_guard[cur_i]; }
+        return 0;
+    }
+    return 0x40E000;
+}
+
+// Clase de un #PF. Solo anillo 3 (U/S = 1); de anillo 0 es MS_K_NONE.
+fn ms_classify(err: i64, cr2: i64) -> i64 {
+    if ((err & 4) == 0) { return MS_K_NONE; }
+    if ((err & 8) != 0) { return MS_K_OTHER; }
+    let page = (cr2 >> 12) << 12;
+    if ((err & 1) == 0) {
+        let g = ms_guard_now();
+        if (g != 0 && page == g) { return MS_K_GUARD; }
+        return MS_K_OTHER;
+    }
+    // Presente: se mira la hoja. La mitad alta no tiene hojas de usuario.
+    if (cr2 < 0 || cr2 >= 0x800000000000) { return MS_K_OTHER; }
+    let e = nx_leaf(cr3_root(), page);
+    if ((e & 1) == 0 || (e & 4) == 0) { return MS_K_OTHER; }
+    if ((err & 16) != 0) {
+        if ((e >> 63) != 0) { return MS_K_NX; }
+        return MS_K_OTHER;
+    }
+    if ((err & 2) != 0) {
+        if ((e & 2) == 0 && (e & PTE_COW) == 0) { return MS_K_WX; }
+        return MS_K_OTHER;
+    }
+    return MS_K_OTHER;
+}
+
+// exc14 (idt.lap) la llama con cada #PF de anillo 3 que no resolvió COW.
+// Cuenta, anota el último y deja la clase en ms_pkind para el kill.
+fn ms_note(err: i64, cr2: i64, rip: i64) -> i64 {
+    let k = ms_classify(err, cr2);
+    if (k == MS_K_NONE) { return k; }
+    if (k == MS_K_NX) { ms_nx_faults = ms_nx_faults + 1; }
+    else if (k == MS_K_WX) { ms_wx_faults = ms_wx_faults + 1; }
+    else if (k == MS_K_GUARD) { ms_guard_faults = ms_guard_faults + 1; }
+    else { ms_other_faults = ms_other_faults + 1; }
+    ms_last_kind = k;
+    ms_last_err = err;
+    ms_last_cr2 = cr2;
+    ms_last_rip = rip;
+    ms_last_pid = 0;
+    if (sched_on != 0 && cur_i >= 0 && cur_i < NPROC) {
+        ms_last_pid = proc_pid[cur_i];
+        ms_pkind[cur_i] = k;
+    }
+    return k;
+}
+
+// La línea que sigue a `user killed ...` de un #PF (user_kill_now, doom_reap).
+fn ms_kill_line(pi: i64) -> i64 {
+    if (pi < 0 || pi >= NPROC) { return 0; }
+    let k = ms_pkind[pi];
+    if (k == MS_K_NONE) { return 0; }
+    ms_pkind[pi] = MS_K_NONE;
+    puts("memsec kill kind=");
+    puts(ms_kind_name(k));
+    puts(" pid=");
+    put_int(proc_pid[pi]);
+    puts(" err=");
+    put_hex(ms_last_err);
+    puts(" cr2=");
+    put_hex64(ms_last_cr2);
+    puts("\n");
+    return 0;
+}
+
+// ---- syscall 36: mem_map(va, prot) ----
+
+const MMAP_LO = 0x600000;
+const MMAP_HI = 0x700000;
+const MMAP_PROT_W = 2;
+const MMAP_PROT_X = 4;
+// W+X: el mapeador lo niega (MAP_E_WX). Nunca se degrada a W ni a X.
+const MMAP_E_WX = -90;
+// La va es la guarda de la pila del proceso.
+const MMAP_E_GUARD = -91;
+// La va no está alineada o cae fuera de MMAP_LO..MMAP_HI.
+const MMAP_E_BADVA = -92;
+// Ya hay una hoja en esa va.
+const MMAP_E_EXISTS = -93;
+// No hubo marco (ni para la página ni para una tabla), o la lista del proceso
+// está llena.
+const MMAP_E_NOMEM = -94;
+// prot con bits que no son PROT_W ni PROT_X.
+const MMAP_E_PROT = -95;
+// Sin proceso en curso (no hay planificador).
+const MMAP_E_CTX = -96;
+// La zona llegó a su cuota de marcos.
+const MMAP_E_QUOTA = -97;
+
+fn ms_map_code(r: i64) -> i64 {
+    if (r == MAP_E_WX) { return MMAP_E_WX; }
+    if (r == MAP_E_GUARD) { return MMAP_E_GUARD; }
+    if (r == MAP_E_EXISTS) { return MMAP_E_EXISTS; }
+    if (r == MAP_E_NOMEM) { return MMAP_E_NOMEM; }
+    return MMAP_E_BADVA;
+}
+
+fn ms_sys_map(va: i64, prot: i64) -> i64 {
+    if (sched_on == 0) { return MMAP_E_CTX; }
+    let pi = cur_i;
+    if (pi < 0 || pi >= NPROC || proc_pml4[pi] == 0) { return MMAP_E_CTX; }
+    if ((prot & ~(MMAP_PROT_W | MMAP_PROT_X)) != 0) { return MMAP_E_PROT; }
+    if ((va & 4095) != 0) { return MMAP_E_BADVA; }
+    // La guarda antes que el rango: pedirla es una negación, no "fuera de rango".
+    if (proc_guard[pi] != 0 && va == proc_guard[pi]) { return MMAP_E_GUARD; }
+    if (va < MMAP_LO || va >= MMAP_HI) { return MMAP_E_BADVA; }
+    let root = proc_pml4[pi];
+    // Hoja final: presente y de usuario; W con PROT_W; NX sin PROT_X.
+    let fin = 5;
+    if ((prot & MMAP_PROT_W) != 0) { fin = fin | 2; }
+    if ((prot & MMAP_PROT_X) == 0) { fin = fin | pte_nx_bit(); }
+    if (pte_is_wx(fin) != 0) {
+        // Sin NXE no hay W^X que el mapeador pueda hacer cumplir; igual no se
+        // entrega una página W+X.
+        if (wx_strict == 0) { return MMAP_E_WX; }
+        // El mapeador lo niega antes de tomar tabla o marco (wx_check en map_in):
+        // pa 0 no llega a usarse.
+        let rw = map_user_r(pi, va, 0, fin);
+        if (rw == MAP_OK) {
+            // No pasa con wx_strict; si pasara, la hoja no queda.
+            let gone: i64 = 0;
+            unmap_in(root, va, &gone);
+        }
+        return MMAP_E_WX;
+    }
+    let z = proc_zone[pi];
+    charge_zone = z;
+    let pa = alloc_high_page();
+    if (pa == 0) {
+        charge_zone = 0;
+        if (pmm_last_err == PMM_E_QUOTA) { return MMAP_E_QUOTA; }
+        return MMAP_E_NOMEM;
+    }
+    // Primero W+NX: el kernel la pone en cero por la va del proceso.
+    let r = map_user_r(pi, va, pa, 7 | pte_nx_bit());
+    if (r != MAP_OK) {
+        free_page(pa);
+        charge_zone = 0;
+        return ms_map_code(r);
+    }
+    if (track(pi, pa) == 0) {
+        let gone: i64 = 0;
+        unmap_in(root, va, &gone);
+        free_page(pa);
+        charge_zone = 0;
+        return MMAP_E_NOMEM;
+    }
+    charge_zone = 0;
+    let old = read_cr3();
+    if (cr3_root() != root) { write_cr3(root); }
+    zero_va(va);
+    if (cr3_root() != ((old >> 12) << 12)) { write_cr3(old); }
+    // Después los permisos pedidos (RX, R o RW, siempre sin W+X).
+    if (fin != (7 | pte_nx_bit())) {
+        let rp = protect_in(root, va, fin);
+        if (rp != MAP_OK) {
+            // Error es error: la hoja no queda. El marco sigue en la lista del
+            // proceso y vuelve al PMM con su exit.
+            let gone2: i64 = 0;
+            unmap_in(root, va, &gone2);
+            return ms_map_code(rp);
+        }
+    }
+    return 0;
+}
+
+// ---- comando memsec ----
+
+const MS_E_ARGS = 1;
+const MS_E_SUB = 2;
+
+// 1 si la hoja de va (tablas activas) es presente, sin escritura y ejecutable.
+fn ms_leaf_rx(va: i64) -> i64 {
+    let e = nx_leaf(cr3_root(), va);
+    if ((e & 1) == 0 || (e & 2) != 0 || (e >> 63) != 0) { return 0; }
+    return 1;
+}
+
+// 1 si la hoja de va es presente, de escritura y NX.
+fn ms_leaf_rwnx(va: i64) -> i64 {
+    let e = nx_leaf(cr3_root(), va);
+    if ((e & 1) == 0 || (e & 2) == 0 || (e >> 63) == 0) { return 0; }
+    return 1;
+}
+
+fn ms_put_prot(name: *u8, ok: i64, good: *u8) -> i64 {
+    putc(' ');
+    puts(name);
+    putc('=');
+    if (ok != 0) { puts(good); } else { puts("bad"); }
+    return 0;
+}
+
+// Guardas de las pilas de anillo 0 que siguen sin hoja: las 7 de la RAM baja
+// (kguard_va), la de la vista alta del shell (0x86000) y las 2 * NPROC de las
+// ranuras (kguard_proc_va). Cuántas hay en kg_total.
+let kg_total: i64 = 0;
+
+fn ms_kguards() -> i64 {
+    kg_total = 0;
+    let ok = 0;
+    let root = cr3_root();
+    let i = 0;
+    while (i < kguard_n()) {
+        kg_total = kg_total + 1;
+        if ((nx_leaf(root, kguard_va(i)) & 1) == 0) { ok = ok + 1; }
+        i = i + 1;
+    }
+    kg_total = kg_total + 1;
+    if ((nx_leaf(root, hh_base() + 0x86000) & 1) == 0) { ok = ok + 1; }
+    i = 0;
+    while (i < kguard_proc_n()) {
+        kg_total = kg_total + 1;
+        if ((nx_leaf(root, kguard_proc_va(i)) & 1) == 0) { ok = ok + 1; }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn ms_status() -> i64 {
+    let nxe = nx_efer_on();
+    let wp = nx_wp_on();
+    puts("memsec nxe=");
+    put_int(nxe);
+    puts(" wp=");
+    put_int(wp);
+    puts(" wx=");
+    if (wx_strict != 0 && nxe != 0) { puts("on"); } else { puts("off"); }
+    puts(" cpu_nx=");
+    put_int(nx_cpu_ok());
+    puts("\n");
+    puts("memsec nx_faults=");
+    put_int(ms_nx_faults);
+    puts(" wx_faults=");
+    put_int(ms_wx_faults);
+    puts(" guard_faults=");
+    put_int(ms_guard_faults);
+    puts(" wx_map_denied=");
+    put_int(wx_map_denied);
+    puts(" other_faults=");
+    put_int(ms_other_faults);
+    puts("\n");
+    if (nx_on == 0) {
+        puts("memsec kernel split=off\n");
+    } else {
+        let kg = ms_kguards();
+        nx_audit();
+        puts("memsec kernel");
+        ms_put_prot("text", ms_leaf_rx(nx_text_lo), "rx");
+        ms_put_prot("data", ms_leaf_rwnx(nx_data_lo), "rw+nx");
+        ms_put_prot("bss", ms_leaf_rwnx(nx_bss_lo), "rw+nx");
+        // La pila del shell (0x86000..0x90000 por la vista alta).
+        ms_put_prot("stack", ms_leaf_rwnx(hh_base() + 0x8F000), "rw+nx");
+        puts(" kguard=");
+        put_int(kg);
+        putc('/');
+        put_int(kg_total);
+        puts(" wx_leaves=");
+        put_int(nx_wx);
+        puts("\n");
+    }
+    puts("memsec user text=rx data=rw+nx bss=rw+nx stack=rw+nx heap=rw+nx guard=unmapped");
+    puts(" axe1_guard=");
+    put_hex(0x40E000);
+    puts(" axe2_guard=");
+    put_hex(0x411000);
+    puts(" mmap=");
+    put_hex(MMAP_LO);
+    putc('-');
+    put_hex(MMAP_HI);
+    puts("\n");
+    puts("memsec last kind=");
+    puts(ms_kind_name(ms_last_kind));
+    puts(" pid=");
+    put_int(ms_last_pid);
+    puts(" err=");
+    put_hex(ms_last_err);
+    puts(" cr2=");
+    put_hex64(ms_last_cr2);
+    puts("\n");
+    return 0;
+}
+
+// Saca la hoja de va de las tablas activas y, si created != 0, la tabla que
+// map_page creó para ella (como paint_secret).
+fn ms_scrap(va: i64, created: i64) -> i64 {
+    let got: i64 = 0;
+    unmap_page(va, &got);
+    if (created != 0) {
+        let pml4: *u64 = cr3_root() as *u64;
+        let e = pml4[(va >> 39) & 511];
+        let pdpt: *u64 = pte_pa(e) as *u64;
+        e = pdpt[(va >> 30) & 511];
+        let pd: *u64 = pte_pa(e) as *u64;
+        pd[(va >> 21) & 511] = 0;
+        invlpg(va);
+        free_page(created);
+    }
+    return 0;
+}
+
+fn ms_test_fail(why: *u8) -> i64 {
+    puts("memsec test-wx-map fail ");
+    puts(why);
+    puts("\n");
+    return 0;
+}
+
+// `memsec test-wx-map`: pide al mapeador, en anillo 0 y con las tablas del
+// shell, (1) una hoja nueva W+X y (2) cambiar a W+X una hoja W+NX que existe.
+// Las dos tienen que dar MAP_E_WX, sin hoja nueva ni cambio, y wx_map_denied
+// tiene que subir 2. La va de prueba es 0x300000 (la de paint_secret).
+fn ms_test_wx_map() -> i64 {
+    if (wx_strict == 0) { return ms_test_fail("nxe"); }
+    let va = 0x300000;
+    if ((nx_leaf(cr3_root(), va) & 1) != 0) { return ms_test_fail("busy"); }
+    let before = wx_map_denied;
+    let pa = alloc_high_page();
+    if (pa == 0) { return ms_test_fail("nomem"); }
+    let r1 = map_page(va, pa, 3);
+    let created = last_alloc_pt;
+    if (r1 == MAP_OK) {
+        ms_scrap(va, created);
+        free_page(pa);
+        return ms_test_fail("map");
+    }
+    let l1 = nx_leaf(cr3_root(), va);
+    let r0 = map_page(va, pa, 3 | pte_nx_bit());
+    created = last_alloc_pt;
+    if (r0 != MAP_OK) {
+        free_page(pa);
+        return ms_test_fail("setup");
+    }
+    let r2 = protect_in(cr3_root(), va, 3);
+    let l2 = nx_leaf(cr3_root(), va);
+    ms_scrap(va, created);
+    free_page(pa);
+    let d = wx_map_denied - before;
+    puts("memsec test-wx-map map=");
+    puts(map_err_name(r1));
+    puts(" protect=");
+    puts(map_err_name(r2));
+    puts(" denied=");
+    put_int(d);
+    puts(" wx_map_denied=");
+    put_int(wx_map_denied);
+    puts("\n");
+    if (r1 != MAP_E_WX || (l1 & 1) != 0) { return ms_test_fail("map"); }
+    if (r2 != MAP_E_WX || (l2 & 2) == 0 || (l2 >> 63) == 0) { return ms_test_fail("protect"); }
+    if (d != 2) { return ms_test_fail("count"); }
+    puts("memsec test-wx-map ok\n");
+    return 1;
+}
+
+// `memsec plant`: escribe en la raíz del fs los cuatro AXE2 de prueba
+// (src/user/msnx.lap, mswx.lap, msguard.lap, msmap.lap).
+fn ms_plant_one(name: *u8, n: i64) -> i64 {
+    if (n < 33 || n > 65568) { return 9; }
+    return fs_write(name, exec_buf, n);
+}
+
+fn ms_plant() -> i64 {
+    let r = ms_plant_one("msnx", msnx_fill(exec_buf));
+    if (r == 0) { r = ms_plant_one("mswx", mswx_fill(exec_buf)); }
+    if (r == 0) { r = ms_plant_one("msguard", msguard_fill(exec_buf)); }
+    if (r == 0) { r = ms_plant_one("msmap", msmap_fill(exec_buf)); }
+    if (r != 0) {
+        puts("memsec fail ");
+        put_int(r);
+        puts(" plant\n");
+        return r;
+    }
+    puts("memsec plant ok\n");
+    return 0;
+}
+
+// Una palabra de line desde *pos (saltando espacios). Deja su inicio en
+// ms_w0 y su largo en ms_wn; *pos queda después de ella.
+let ms_w0: i64 = 0;
+let ms_wn: i64 = 0;
+
+fn ms_word(pos: *i64) -> i64 {
+    let i = pos[0];
+    while (i < line_len && line[i] == ' ') { i = i + 1; }
+    ms_w0 = i;
+    while (i < line_len && line[i] != ' ') { i = i + 1; }
+    ms_wn = i - ms_w0;
+    pos[0] = i;
+    return ms_wn;
+}
+
+fn ms_word_is(s: *u8) -> i64 {
+    let k = 0;
+    while (s[k] != 0) {
+        if (k >= ms_wn) { return 0; }
+        if (line[ms_w0 + k] != s[k]) { return 0; }
+        k = k + 1;
+    }
+    return k == ms_wn;
+}
+
+fn ms_fail(code: i64, what: *u8) -> i64 {
+    puts("memsec fail ");
+    put_int(code);
+    putc(' ');
+    puts(what);
+    puts("\n");
+    return code;
+}
+
+fn cmd_memsec() -> i64 {
+    let pos: i64 = 6;
+    if (ms_word(&pos) == 0) { return ms_status(); }
+    let sub = 0;
+    if (ms_word_is("test-wx-map")) { sub = 1; }
+    else if (ms_word_is("plant")) { sub = 2; }
+    else { return ms_fail(MS_E_SUB, "unknown"); }
+    if (ms_word(&pos) != 0) { return ms_fail(MS_E_ARGS, "args"); }
+    if (sub == 1) { ms_test_wx_map(); return 0; }
+    ms_plant();
+    return 0;
+}

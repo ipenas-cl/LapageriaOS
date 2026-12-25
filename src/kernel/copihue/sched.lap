@@ -646,6 +646,7 @@ fn doom_reap() -> i64 {
             puts(" addr=");
             put_hex64(proc_kaddr[i]);
             puts("\n");
+            if (vec == 14) { ms_kill_line(i); }
             user_kills = user_kills + 1;
             let par = parent_slot(i);
             proc_xcode[i] = EXIT_KILLED + vec;
@@ -671,6 +672,8 @@ fn user_kill_now(vec: i64, err: i64, has_err: i64, addr: i64) -> i64 {
     puts(" addr=");
     put_hex64(addr);
     puts("\n");
+    // MEM-SEC-01: la clase del #PF (memsec kill kind=...).
+    if (vec == 14) { ms_kill_line(cur_i); }
     user_kills = user_kills + 1;
     return exit_current(EXIT_KILLED + vec);
 }

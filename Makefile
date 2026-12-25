@@ -187,6 +187,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/nx.lap \
                      $(KERNEL_SRC)/copihue/hh.lap \
                      $(KERNEL_SRC)/copihue/vm.lap \
+                     $(KERNEL_SRC)/copihue/memsec.lap \
                      $(KERNEL_SRC)/copihue/idt.lap \
                      $(KERNEL_SRC)/copihue/apic.lap \
                      $(KERNEL_SRC)/copihue/ata.lap \
@@ -471,6 +472,19 @@ $(FALLA_IMG): src/user/falla.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 	scripts/chksizes.sh $(BUILD_DIR)/falla.sizes entry=0x400000 data=0 bss=0
 	scripts/mkaxe.sh -a $(FALLA_AXE) $@ falla_fill
 
+# MEM-SEC-01: pruebas de W^X y guardas desde anillo 3 (AXE2 del compilador).
+# msnx ejecuta su pila, mswx escribe su .text, msguard desborda la pila hasta
+# la guarda (hijo de fork y padre) y msmap pide W+X y la guarda al mapeador
+# (syscall 36). `memsec plant` los escribe en la raíz; tests/qemu_memsec01_test.sh
+# los corre. Texto de una página, sin datos ni bss.
+MEMSEC_PROGS = msnx mswx msguard msmap
+MEMSEC_IMGS = $(patsubst %,$(BUILD_DIR)/%_img.lap,$(MEMSEC_PROGS))
+
+$(BUILD_DIR)/ms%_img.lap: src/user/ms%.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(BUILD_DIR)/ms$*.axe $< > $(BUILD_DIR)/ms$*.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/ms$*.sizes entry=0x400000 data=0 bss=0 text_bytes=4096 memsize=4096
+	scripts/mkaxe.sh -a $(BUILD_DIR)/ms$*.axe $@ ms$*_fill
+
 # COW-01: cow (copia en escritura tras fork en la zona global: refcount,
 # escrituras de anillo 3 y de anillo 0, fork múltiple y anidado, sin fugas) y
 # cowq (la cuota de la zona al copiar). AXE2 del compilador. `fork plant` los
@@ -751,7 +765,8 @@ USER_IMG_SRCS = \
 	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) $(ZECO_IMG) \
 	$(ZPGET_IMG) $(UDPECO_IMG) $(UDPDOS_IMG) $(UDPWAIT_IMG) $(TCPECO_IMG) $(TCPCLI_IMG) \
 	$(TCPMULTI_IMG) $(TCPHOG_IMG) $(TCPSND_IMG) $(HTTPD_IMG) $(TRAZA_IMG) $(DTZ_IMG) \
-	$(DAG_IMG) $(RSRV_IMG) $(RUDP_IMG) $(RCICLO_IMG) $(RZONA_IMG) $(RSALTA_IMG)
+	$(DAG_IMG) $(RSRV_IMG) $(RUDP_IMG) $(RCICLO_IMG) $(RZONA_IMG) $(RSALTA_IMG) \
+	$(MEMSEC_IMGS)
 
 $(USER_IMGS): $(USER_IMG_SRCS) | $(BUILD_DIR)
 	cat $(USER_IMG_SRCS) > $@.tmp && mv $@.tmp $@
