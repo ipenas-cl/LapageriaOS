@@ -4,7 +4,7 @@
 //   17 listen(puerto | ip << 16)   fd (0..3), o -22 -24 -98 -99 -100 -101
 //   18 accept(fd, plazo)           fd nuevo, o -9 -22 -24 -11 -110
 //   19 connect(dst, plazo)         fd, o -22 -24 -100 -101 -113 -111 -104 -110
-//   20 send(fd, buf, largo, plazo) bytes aceptados (>= 1), o -9 -14 -22 -32 -104 -11 -110
+//   20 send(fd, buf, largo, plazo) bytes aceptados (>= 1), o -9 -14 -22 -32 -99 -104 -11 -110
 //   21 recv(fd, buf, max, plazo)   bytes, 0 = fin del par, o -9 -14 -22 -104 -11 -110
 //   22 close(fd)                   0, o -9
 //
@@ -317,6 +317,29 @@ fn tcp_drop(t: i64) -> i64 {
     tc_rxn[t] = 0;
     tc_err[t] = 0;
     return 0;
+}
+
+// ZONA-NET-01: suelta los TCB sin fd (huérfanos: TIME_WAIT, cierres en curso,
+// hijos sin accept) atados a la IP local lip. zone_ip_set (zone.lap) lo llama
+// cuando una zona deja una IP exclusiva: otra zona que la tome no recibe nada
+// de esas conexiones viejas. Con IF en 0 (la IRQ de red recorre la tabla).
+// Devuelve cuántos soltó.
+let tcp_lipdrop: i64 = 0;
+fn tcp_drop_lip(lip: i64) -> i64 {
+    if (lip == 0 || lip == NET_IP_GLOBAL) { return 0; }
+    let iflags: u64 = irq_save();
+    let n = 0;
+    let i = 0;
+    while (i < 8) {
+        if (tc_st[i] != 0 && tc_own[i] < 0 && tc_lip[i] == lip) {
+            tcp_drop(i);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    tcp_lipdrop = tcp_lipdrop + n;
+    irq_restore(iflags);
+    return n;
 }
 
 fn tcp_win(t: i64) -> i64 {
@@ -1362,12 +1385,16 @@ fn tcp_rx_main(p: *u8, ihl: i64, total: i64) -> i64 {
     }
     let t = tcp_find(dip, sip, sport, dport);
     if (t >= 0) {
+        // ZONA-NET-01: solo si el dueño del TCB es de la zona de esa IP
+        // (net_sock_zone_ok); si no, se descarta en silencio.
+        if (net_sock_zone_ok(tc_own[t], tc_lip[t]) == 0) { return 0; }
         tcp_input(t);
         return 0;
     }
     if ((fl & 18) == 2) {
         let l = tcp_find_listen(dip, dport);
         if (l >= 0) {
+            if (net_sock_zone_ok(tc_own[l], tc_lip[l]) == 0) { return 0; }
             tcp_passive(l, sip, sport, dport, seq, win);
             return 0;
         }
@@ -1739,6 +1766,10 @@ fn tcp_syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
     }
     if (nr == 20) {
         if (a3 < 0 || a3 > 4096) { return 0 - 22; }
+        // ZONA-NET-01: un TCB con una IP que no es la de la zona del proceso no
+        // manda nada (net_sock_zone_ok): -99.
+        let ts = tcp_fd_t(me, a1);
+        if (ts >= 0 && net_sock_zone_ok(me, tc_lip[ts]) == 0) { return NET_E_ADDR; }
         if (a3 > 0 && tcp_uptr_ok(a2, a3, 0) == 0) { return 0 - 14; }
         if (a4 < 0 || a4 > 6000) { return 0 - 22; }
         r = tcp_do_send(me, a1, a2, a3, a4);

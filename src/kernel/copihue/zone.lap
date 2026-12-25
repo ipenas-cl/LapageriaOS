@@ -103,6 +103,15 @@ const ZE_PAUTO = 79;
 // <bloques>` fuera de 0..1024 o sin cifras; `dquota=` de un manifiesto, sea de
 // `zone create` o guardado en /etc/zonas, fuera de 1..1024).
 const ZE_DQBAD = 80;
+// ZONA-NET-01 (`zone ip <nombre> [a.b.c.d|off]`, zm_ip_cmd en zman.lap,
+// docs/zonas.md «IP exclusiva con zone ip»). 84: la zona está en marcha
+// (running, o con procesos vivos o zombis): la IP no se cambia en caliente,
+// con sockets abiertos. 85: la zona es la global, cuya IP (10.0.2.15) es fija.
+// 81 a 83 no se usan: -80 a -83 son de mem_stat (MSTAT_E_*), y ningún código
+// de zona con signo menos tiene que coincidir con otro centinela del kernel.
+// -84 y -85 no los usa nadie más.
+const ZE_IPBUSY = 84;
+const ZE_IPGLOBAL = 85;
 // Tope de una cuota: el FS v2 no pasa de 1024 bloques (fs_limit).
 const ZONE_DQ_MAX = 1024;
 
@@ -255,10 +264,49 @@ fn zone_init() -> i64 {
 // `ip`, o 0 si no tiene: sin IP no hay red (las syscalls que abren un socket
 // dan NET_E_NOIP). Una zona sin manifiesto (`zone create <nombre> <páginas>`
 // y `zone net`) comparte la de la global, como antes de ZONAS-IP.
+// ZONA-NET-01: una IP exclusiva (`zone ip <nombre> <a.b.c.d>`, o la clave ip=
+// del manifiesto) manda siempre, tenga o no manifiesto la zona. Sin ella, la
+// zona sin manifiesto sigue en la de la global y la con manifiesto sin red (0).
 fn zone_local_ip(z: i64) -> i64 {
     if (z <= 0 || z >= 8) { return NET_IP_GLOBAL; }
+    if (zone_ip[z] != 0) { return zone_ip[z]; }
     if (zone_st[z] == 0) { return NET_IP_GLOBAL; }
-    return zone_ip[z];
+    return 0;
+}
+
+// ZONA-NET-01: 1 si la máscara de la zona lleva bind, listen o connect (12, 17
+// o 19: `zone net`, o un manifiesto con red).
+fn zone_has_net(z: i64) -> i64 {
+    if (z < 0 || z >= 8) { return 0; }
+    if ((zone_mask[z] & ((1 << 12) | (1 << 17) | (1 << 19))) != 0) { return 1; }
+    return 0;
+}
+
+// ZONA-NET-01: 1 si la zona z tiene procesos (vivos o zombis) o está running.
+// `zone ip` no le cambia la IP: sus sockets están atados a la de ahora.
+fn zone_busy(z: i64) -> i64 {
+    if (z <= 0 || z >= 8) { return 0; }
+    if (zone_st[z] == ZS_RUNNING) { return 1; }
+    if (zone_nproc[z] > 0) { return 1; }
+    let i = 0;
+    while (i < NPROC) {
+        if (proc_state[i] != 0 && proc_zone[i] == z) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ZONA-NET-01: la IP exclusiva de z pasa a v (0 = ninguna). Las conexiones TCP
+// huérfanas (TIME_WAIT u otras sin fd) que quedaron atadas a la IP vieja se
+// sueltan (tcp_drop_lip): otra zona que la tome no hereda su estado. Los
+// sockets de UDP y los TCP con fd son de procesos, y una zona con procesos no
+// llega aquí (zone_busy).
+fn zone_ip_set(z: i64, v: i64) -> i64 {
+    if (z <= 0 || z >= 8) { return 0; }
+    let old = zone_ip[z];
+    if (old != 0 && old != v) { tcp_drop_lip(old); }
+    zone_ip[z] = v;
+    return 0;
 }
 
 fn zone_for_new(parent: i64) -> i64 {
@@ -975,6 +1023,11 @@ fn zone_show(z: i64) -> i64 {
         puts(" dquota=");
         put_int(zone_dquota[z]);
     }
+    // ZONA-NET-01: solo si la zona tiene IP exclusiva (zone_ip), al final.
+    if (z > 0 && zone_ip[z] != 0) {
+        puts(" ip=");
+        put_ip(zone_ip[z]);
+    }
     putc('\n');
     return 0;
 }
@@ -1035,6 +1088,8 @@ fn zone_create(pos: i64) -> i64 {
     zone_maxproc[slot] = 2;
     zone_niega[slot] = 0;
     zone_dquota[slot] = 0;
+    // ZONA-NET-01: sin IP exclusiva (la de la global) hasta `zone ip`.
+    zone_ip[slot] = 0;
     zcpu_reset(slot);
     zone_fuga[slot] = 0;
     puts("zone created ");
@@ -1491,6 +1546,7 @@ fn cmd_zone() -> i64 {
     if (fs_is("list")) { return zm_list(); }
     if (fs_is("ctl")) { return zm_plant_ctl(); }
     if (fs_is("red")) { return zm_plant_red(); }
+    if (fs_is("eco")) { return zm_plant_eco(); }
     // ZONA-PERSIST-01 (zpersist.lap): manifiestos guardados en /etc/zonas.
     if (fs_is("save")) { return zp_save_cmd(pos); }
     if (fs_is("unsave")) { return zp_unsave_cmd(pos); }
@@ -1501,5 +1557,7 @@ fn cmd_zone() -> i64 {
     if (fs_is("pget")) { return zp_plant_pget(); }
     // ZONA-QUOTA-01: cuota de disco.
     if (fs_is("dquota")) { return zone_dquota_cmd(pos); }
+    // ZONA-NET-01: IP exclusiva de una zona.
+    if (fs_is("ip")) { return zm_ip_cmd(pos); }
     return zone_fail(11);
 }

@@ -545,6 +545,17 @@ $(ZRED_IMG): src/user/zred.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	scripts/mkaxe.sh -a $(ZRED_AXE) $@ zred_fill
 
 # ZONA-PERSIST-01: una zona contra los manifiestos guardados en /etc/zonas (leer
+# ZONA-NET-01: eco UDP de una zona con IP exclusiva (`zone ip`), con la
+# etiqueta de su raíz en cada respuesta. AXE2 del compilador; `zone eco` lo
+# escribe como zeco y tests/qemu_zonanet01_test.sh lo corre en dos zonas a la vez.
+ZECO_AXE = $(BUILD_DIR)/zeco.axe
+ZECO_IMG = $(BUILD_DIR)/zeco_img.lap
+
+$(ZECO_IMG): src/user/zeco.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZECO_AXE) src/user/zeco.lap > $(BUILD_DIR)/zeco.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/zeco.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(ZECO_AXE) $@ zeco_fill
+
 # y escribir fuera de su raíz) y el archivo que dejó el arranque anterior.
 # AXE2 del compilador; `zone pget` lo escribe como zpget y
 # tests/qemu_zpersist_test.sh lo corre como programa de la zona pz.
@@ -680,7 +691,7 @@ USER_IMG_SRCS = \
 	$(EXEC_IMG) $(GRANDE_IMG) $(PAG2_IMG) $(ATK2_IMG) $(CAL_IMG) $(CHK_IMG) \
 	$(FORK_IMG) $(FWAIT_IMG) $(FEXEC_IMG) $(FHIJO_IMG) $(REGS_IMG) $(GASTA_IMG) \
 	$(PTAB_IMG) $(WBLK_IMG) $(FSW_IMG) $(FALLA_IMG) $(COW_IMG) $(COWQ_IMG) \
-	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) \
+	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) $(ZECO_IMG) \
 	$(ZPGET_IMG) $(UDPECO_IMG) $(UDPDOS_IMG) $(UDPWAIT_IMG) $(TCPECO_IMG) $(TCPCLI_IMG) \
 	$(TCPMULTI_IMG) $(TCPHOG_IMG) $(TCPSND_IMG) $(HTTPD_IMG) $(TRAZA_IMG) $(DTZ_IMG) \
 	$(DAG_IMG)

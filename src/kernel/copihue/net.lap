@@ -8,6 +8,9 @@
 //
 // ZONAS-IP: IP locales. La global es 10.0.2.15 (NET_IP_GLOBAL); cada zona
 // con manifiesto y `ip=` agrega la suya mientras está running (net_ip_live).
+// ZONA-NET-01: `zone ip <nombre> <a.b.c.d>` pone esa IP exclusiva en cualquier
+// zona (con manifiesto o sin él), y net_sock_zone_ok exige que el socket que
+// recibe o manda sea de un proceso de la zona dueña de su IP.
 // ARP contesta por todas ellas, net_ip solo deja pasar lo que va a una, y
 // UDP y TCP entregan por (IP destino, puerto). Ver docs/red.md, «IP locales».
 //
@@ -599,14 +602,36 @@ fn net_ip4(b0: i64, b1: i64, b2: i64, b3: i64) -> i64 {
 // una zona con manifiesto que está running. Una zona defined, exited, halted
 // o cpu-stopped no tiene procesos que atiendan: su IP no contesta ARP y lo
 // que llega a ella se descarta como si fuera de otro.
+// ZONA-NET-01: una zona sin manifiesto con IP exclusiva (`zone ip`) no tiene
+// estados: su IP está viva mientras la zona exista y tenga las syscalls de red
+// (`zone net`), como la de la global. Sin ellas no contesta ARP ni recibe.
 fn net_ip_live(v: i64) -> i64 {
     if (v == NET_IP_GLOBAL) { return 1; }
     if (v == 0) { return 0; }
     let z = 1;
     while (z < 8) {
-        if (zone_live[z] != 0 && zone_st[z] == ZS_RUNNING && zone_ip[z] == v) { return 1; }
+        if (zone_live[z] != 0 && zone_ip[z] == v) {
+            if (zone_st[z] == ZS_RUNNING) { return 1; }
+            if (zone_st[z] == 0 && zone_has_net(z) != 0) { return 1; }
+        }
         z = z + 1;
     }
+    return 0;
+}
+
+// ZONA-NET-01: segundo candado de la entrega (udp_rx, tcp_find,
+// tcp_find_listen) y del envío (send de UDP y TCP). Un socket con IP local lip
+// de un proceso (owner, ranura de proceso) solo vale si lip es la IP de la
+// zona del proceso (zone_local_ip). bind y listen ya lo exigen (net_sock_lip);
+// esto cubre a un proceso de la global que abrió un socket y después pasó a una
+// zona con IP propia (syscall 9): no recibe lo de la global ni manda con ella.
+// Los dueños del kernel (las pruebas, owner fuera de 0..NPROC-1) y los TCB sin
+// fd (owner < 0) no se miran. 1 vale, 0 no (y suma net_zdrop).
+let net_zdrop: i64 = 0;
+fn net_sock_zone_ok(owner: i64, lip: i64) -> i64 {
+    if (owner < 0 || owner >= NPROC) { return 1; }
+    if (zone_local_ip(proc_zone[owner]) == lip) { return 1; }
+    net_zdrop = net_zdrop + 1;
     return 0;
 }
 
@@ -1112,6 +1137,31 @@ fn net_stat() -> i64 {
     put_int(net_pings);
     puts(" pingok ");
     put_int(net_ping_ok);
+    putc('\n');
+    // ZONA-NET-01: las IP locales. La global y una línea por zona con IP
+    // exclusiva (zone_ip): `net ip <id> <nombre> <a.b.c.d> viva=<0|1>`, viva =
+    // contesta ARP y recibe (net_ip_live). drop: entregas o envíos negados por
+    // net_sock_zone_ok (socket con una IP que no es la de la zona del dueño).
+    puts("net ip 0 global ");
+    put_ip(NET_IP_GLOBAL);
+    puts(" viva=1\n");
+    let z = 1;
+    while (z < 8) {
+        if (zone_live[z] != 0 && zone_ip[z] != 0) {
+            puts("net ip ");
+            put_int(z);
+            putc(' ');
+            zone_puts_name(z);
+            putc(' ');
+            put_ip(zone_ip[z]);
+            puts(" viva=");
+            put_int(net_ip_live(zone_ip[z]));
+            putc('\n');
+        }
+        z = z + 1;
+    }
+    puts("net ip drop=");
+    put_int(net_zdrop);
     putc('\n');
     return 0;
 }
