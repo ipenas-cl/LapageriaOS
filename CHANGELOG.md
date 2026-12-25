@@ -88,6 +88,51 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+FS-04, `fs cp`, `fs mv` atómico copy-on-write y `fs rm -r` seguro en FS v2,
+desde `9e47e80` (PR 90, ZONA-QUOTA-01). Pin de Copihue sin cambios
+(v0.45.34). Formato del disco sin cambios (`AFS1` v2, `AINO`, snapshots);
+`kernel.lap` sigue con 62 `import` (ningún `*_img.lap` nuevo): todo el código
+va en `fs.lap` y `shell.lap`. docs/fs.md («Copiar y mover (FS-04)», «Borrado
+recursivo»).
+
+- `fs cp <origen> <destino>` (`fs_cp`): copia un archivo regular, con bloques
+  directos o con indirecto (hasta 72 KiB), leyendo cada bloque con su CRC y
+  escribiendo bloques e inodo nuevos en un solo commit. Un destino archivo se
+  reemplaza (el viejo lo libera `fs_gc` si nadie más lo usa); el origen y los
+  snapshots no se tocan y la copia no comparte bloques con el origen.
+- `fs mv <origen> <destino>` (`fs_mv`): mueve o renombra un archivo o un
+  directorio con todo lo de abajo, también entre directorios distintos, sin
+  copiar datos. `fs_publish` se parte en `fs_climb` (sube la cadena de
+  directorios hasta una raíz nueva en memoria) + `fs_gc` + `fs_commit`; `fs
+  mv` sube dos veces (sacar el origen, poner el destino) y publica **un solo
+  superbloque**: o se ve el movimiento entero o nada. Pisa solo un archivo con
+  otro archivo o un directorio vacío con otro directorio.
+- Un código por causa (regla `sshhole`), `fs cp|mv fail <código> <motivo>`:
+  11 argumentos; 21/22/23 origen `/`, `/zonas[/<nombre>]`, componente vacío,
+  `.` o `..`; 31/32/33 lo mismo para el destino; 30/40 nombre que el fs no
+  acepta en origen/destino; 7 origen inexistente; 41 padre del destino
+  inexistente; 42 camino del destino por un archivo; 34/35 `cp` de un
+  directorio / sobre un directorio; 36/37 `mv` archivo sobre directorio /
+  directorio sobre archivo; 14 directorio no vacío; 38 directorio dentro de sí
+  mismo o de su subárbol; 43 directorio con 64 entradas; 44 cuota de zona; 6
+  disco lleno. Todo se valida antes de asignar: un rechazo o un disco lleno no
+  publica (generación y scrub iguales, sin bloques filtrados).
+- Cuota de zona (ZONA-QUOTA-01): `fs cp` y `fs mv` hacia `/zonas/<nombre>/...`
+  de una zona con `dquota` cuentan antes de asignar (44 si no cabe).
+- `fs rm -r`: revisado sin cambios de código; ya cumple (guarda 21/22/23 sin
+  tocar el disco, 7 inexistente, un commit, liberación por alcanzabilidad con
+  la pila fija `fs_stk` de `.bss`). Documentado en docs/fs.md.
+- Shell: `fs cp` y `fs mv` entran en `bg_cmd_ok` (bajo `LK_FS`, como `fs
+  write` y `fs rm`); `help` los nombra.
+- Prueba: `tests/qemu_fs04_test.sh` (`make qemu-fs04-test`, en `make
+  qemu-test`), 12 `ok`: cp chico y de 14 KiB con indirecto (CRC, independencia,
+  snapshots), mv de archivo y de directorio entre subdirectorios (un commit,
+  leído del `data.img`), rechazos, directorio lleno, disco lleno, rm -r con
+  snapshot (libera exactamente 6, snapshot intacto) y cuota de zona.
+  `make qemu-test` completo con UEFI: **393 `ok`**, 0 `FAIL`, 0 `SKIP`.
+  `kernel.bin` 900096 B, `.bss` 1071617 B, fin de imagen `0x5e1601`, `stage2.bin`
+  2521 B.
+
 ZONA-QUOTA-01, cuota de bloques en disco por zona (estilo `zfs set quota`),
 desde `44cfa71` (PR 88, FS-03 con ZONA-PERSIST-01). Pin de Copihue sin cambios
 (v0.45.34). Formato del disco de FS v2 sin cambios; `kernel.lap` sigue con 62

@@ -99,7 +99,7 @@ fn cmd_help() -> i64 {
     puts("  ahci [lba]      controlador AHCI y lectura de un sector SATA\n");
     puts("  ahci w <lba> [p]  escribe un sector SATA (byte i = p+i) y lo verifica\n");
     puts("  nvme            detecta un controlador NVMe (sin driver)\n");
-    puts("  fs              archivos, directorios, snapshots, diff, scrub, migrate\n");
+    puts("  fs              archivos, directorios, cp, mv, snapshots, diff, scrub, migrate\n");
     puts("  exec <nombre>   programa del disco en anillo 3\n");
     puts("  exec2 <a> <b>   dos programas del disco a la vez\n");
     puts("  fork plant|nomem|free  programas de fork/exec/wait, fork sin memoria, pool\n");
@@ -183,6 +183,45 @@ fn fs_rm_why(r: i64) -> i64 {
     if (r == 25) { puts("raiz de la zona"); }
     putc('\n');
     return r;
+}
+
+// FS-04: `fs cp|mv fail <código> <motivo>`, un motivo por código (docs/fs.md).
+fn fs_cm_fail(mv: i64, r: i64) -> i64 {
+    if (mv != 0) { puts("fs mv fail "); }
+    else { puts("fs cp fail "); }
+    put_int(r);
+    putc(' ');
+    fs_cm_why(r);
+    putc('\n');
+    return r;
+}
+
+fn fs_cm_why(r: i64) -> i64 {
+    if (r == 6) { puts("sin-espacio"); return 0; }
+    if (r == 7) { puts("origen-inexistente"); return 0; }
+    if (r == 11) { puts("argumentos"); return 0; }
+    if (r == 14) { puts("directorio-no-vacio"); return 0; }
+    if (r == 21) { puts("origen-raiz"); return 0; }
+    if (r == 22) { puts("origen-zona"); return 0; }
+    if (r == 23) { puts("origen-componente"); return 0; }
+    if (r == 30) { puts("origen-nombre"); return 0; }
+    if (r == 31) { puts("destino-raiz"); return 0; }
+    if (r == 32) { puts("destino-zona"); return 0; }
+    if (r == 33) { puts("destino-componente"); return 0; }
+    if (r == 34) { puts("origen-directorio"); return 0; }
+    if (r == 35) { puts("destino-directorio"); return 0; }
+    if (r == 36) { puts("archivo-sobre-directorio"); return 0; }
+    if (r == 37) { puts("directorio-sobre-archivo"); return 0; }
+    if (r == 38) { puts("dentro-de-si-mismo"); return 0; }
+    if (r == 40) { puts("destino-nombre"); return 0; }
+    if (r == 41) { puts("destino-sin-padre"); return 0; }
+    if (r == 42) { puts("destino-padre-archivo"); return 0; }
+    if (r == 43) { puts("directorio-lleno"); return 0; }
+    if (r == 44) { puts("cuota-de-zona"); return 0; }
+    if (r == 5) { puts("crc"); return 0; }
+    if (r == 8) { puts("fs-roto"); return 0; }
+    puts("disco");
+    return 0;
 }
 
 fn fs_show(prefix: *u8, n: i64) -> i64 {
@@ -381,6 +420,25 @@ fn cmd_fs() -> i64 {
         puts("fs rm ok\n");
         return 0;
     }
+    // FS-04: `fs cp <origen> <destino>` y `fs mv <origen> <destino>`. Falta
+    // una ruta o sobra un argumento: 11. Un código por causa (fs_cm_why).
+    if (fs_is("cp") || fs_is("mv")) {
+        let mv = fs_is("mv");
+        pos = fs_scanp(pos, fs_path);
+        if (pos < 0) { return fs_cm_fail(mv, 11); }
+        pos = fs_scanp(pos, fs_path2);
+        if (pos < 0) { return fs_cm_fail(mv, 11); }
+        while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+        if (pos < line_len || fs_path[0] == 0 || fs_path2[0] == 0) { return fs_cm_fail(mv, 11); }
+        let rc = 0;
+        if (mv != 0) { rc = fs_mv(fs_path, fs_path2); }
+        else { rc = fs_cp(fs_path, fs_path2); }
+        if (rc == 12) { return fs_fail(rc); }
+        if (rc != 0) { return fs_cm_fail(mv, rc); }
+        if (mv != 0) { puts("fs mv ok\n"); }
+        else { puts("fs cp ok\n"); }
+        return 0;
+    }
     if (fs_is("migrate")) {
         let r = fs_migrate();
         if (r == 15) {
@@ -443,7 +501,7 @@ fn bg_cmd_ok() -> i64 {
         return 0;
     }
     // SHELL-PREEMPT: el fs tiene su candado (LK_FS), así que con zonas en
-    // segundo plano también se escribe: write, append, create, mkdir, rm,
+    // segundo plano también se escribe: write, append, create, mkdir, rm, cp, mv,
     // scrub, check, bigw y bigr. Siguen fuera format, rollback y migrate
     // (cambian el fs entero debajo de las zonas) y las pruebas que lo rompen
     // a propósito (corrupt, unmark, leak, blocks, snap). `disk rd` (solo
@@ -453,6 +511,8 @@ fn bg_cmd_ok() -> i64 {
         // FS-03: `fs diff` solo lee (bajo LK_FS, como cat y stat).
         if (fs_is("cat") || fs_is("ls") || fs_is("stat") || fs_is("diff")) { return 1; }
         if (fs_is("write") || fs_is("append") || fs_is("create") || fs_is("mkdir") || fs_is("rm")) { return 1; }
+        // FS-04: `fs cp` y `fs mv` escriben como write y rm, bajo LK_FS.
+        if (fs_is("cp") || fs_is("mv")) { return 1; }
         if (fs_is("scrub") || fs_is("check") || fs_is("bigw") || fs_is("bigr")) { return 1; }
         return 0;
     }

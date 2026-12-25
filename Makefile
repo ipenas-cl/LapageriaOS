@@ -34,6 +34,7 @@
 #   qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh;
 #              necesita cc para scripts/mkv1.c).
 #   qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh).
+#   qemu-fs04-test  Solo fs cp, fs mv atómico y fs rm -r con snapshots (tests/qemu_fs04_test.sh).
 #   qemu-ata-test  Solo la prueba del timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh).
 #   qemu-ahci-test  Solo la lectura de sectores por AHCI (tests/qemu_ahci_test.sh).
 #   qemu-ahci-fs-test  disk y fs sobre el disco SATA, por blk (tests/qemu_ahci_fs_test.sh, HR-03).
@@ -798,6 +799,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs2_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs3_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs03_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs04_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ata_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
@@ -991,6 +993,14 @@ qemu-fs3-test: $(OS_IMAGE)
 qemu-fs03-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs03_test.sh $(OS_IMAGE)
 
+# FS-04 (cp, mv, rm -r): fs cp de archivos chicos y con indirecto, fs mv
+# atómico (un solo commit) entre directorios, fs rm -r con un snapshot
+# encima, cuota de zona y un código por causa. Usa copias nuevas de la
+# imagen y del disco de datos.
+.PHONY: qemu-fs04-test
+qemu-fs04-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs04_test.sh $(OS_IMAGE)
+
 # Solo FS-04/1: 6 corridas de la prueba de aislamiento con -icount shift=4,
 # a la vez, sin timeout ATA ("exec fail 1").
 qemu-ata-test: $(OS_IMAGE)
@@ -1049,6 +1059,7 @@ help:
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
 	@echo "  make qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh)."
+	@echo "  make qemu-fs04-test  Solo fs cp, fs mv atómico y fs rm -r con snapshots (tests/qemu_fs04_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."
 	@echo "  make qemu-cpu-test  Solo la cuota de CPU por zona (tests/qemu_cpu_test.sh)."
 	@echo "  make qemu-bigkernel-test  Solo el kernel grande con relleno, BIOS y UEFI (tests/qemu_bigkernel_test.sh)."
