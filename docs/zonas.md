@@ -499,6 +499,8 @@ clave de hasta 15 bytes.
 | `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona»); se cambia después con `zone ip` (ZONA-NET-01) | sin IP: la zona no tiene red |
 | `procs` | tope de procesos vivos o zombis de la zona, 1..8 (`NPROC`; SCHED) | 2 |
 | `dquota` | cuota de bloques en disco de `/zonas/<nombre>`, 1..1024 (ZONA-QUOTA-01, ver «Cuota de disco»); otro valor: 80 | sin tope |
+| `restart` | política de reinicio automático: `never`, `on-failure` o `always` (SMF-01, ver «Supervisión y reinicio»); otro valor: 86 | `never` |
+| `max_restarts` | reinicios automáticos seguidos antes de `maintenance`, 0..64 (SMF-01); otro valor: 87 | 3 |
 
 `syscalls` admite 1, 3..8, 12..22, 25, 26 y 28..31. No admite las que son de
 la global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 23
@@ -579,9 +581,9 @@ va en la página de E/S + 0x800, como en la 27:
 
 | op | Qué hace | Devuelve |
 |---|---|---|
-| 1 boot | arma el programa del manifiesto en la ranura de proceso libre; la zona pasa a running | 0, -30, -50, -44 (ya running), -54 (sin ranura de proceso), -51/-52/-53 (programa), -55 (no cabe) |
+| 1 boot | arma el programa del manifiesto en la ranura de proceso libre; la zona pasa a running | 0, -30, -50, -44 (ya running), -88 (maintenance, SMF-01), -54 (sin ranura de proceso), -51/-52/-53 (programa), -55 (no cabe) |
 | 2 halt | retira los procesos de la zona; halted | 0, -30, -50, -45 (no corre) |
-| 3 estado | `zone_st`: 0 sin manifiesto, 1 defined, 2 running, 3 exited, 4 halted, 5 cpu-stopped | ≥ 0, o -30 |
+| 3 estado | `zone_st`: 0 sin manifiesto, 1 defined, 2 running, 3 exited, 4 halted, 5 cpu-stopped, 6 maintenance (SMF-01) | ≥ 0, o -30 |
 
 Otra op: -22. Nombre sin NUL: -12. Desde una zona que no es la global (o
 sin planificador): -2. `src/user/zctl.lap` (`zone ctl`, `exec zctl`) la
@@ -596,6 +598,7 @@ usa.
 | `exited` | el último proceso salió solo, o murió por un fallo de CPU | `boot`, `destroy` |
 | `halted` | `halt` | `boot`, `destroy` |
 | `cpu-stopped` | el kernel la detuvo por pasar `cputot` | `boot` (contador en 0), `destroy` |
+| `maintenance` | SMF-01: falló con su política de reinicio agotada (`max_restarts`), o un reinicio automático no pudo armar el programa | `zone clear` (vuelve a `defined`), `destroy`; `boot` da 88 |
 
 `halt` no es `destroy`: la zona sigue con su nombre, su raíz, su manifiesto
 y su ranura; sus procesos se van y sus páginas, tablas y cupo de procesos
@@ -654,7 +657,7 @@ global, como en `zone exec`.
 
 `zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
 signo menos. Son 30..63, más 66 y 67 (SCHED) y 68..79 (ZONA-PERSIST-01, ver
-«Persistencia de manifiestos»), y 80 (ZONA-QUOTA-01, ver «Cuota de disco»), y 84 y 85 (ZONA-NET-01, ver «IP exclusiva con zone ip»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
+«Persistencia de manifiestos»), y 80 (ZONA-QUOTA-01, ver «Cuota de disco»), y 84 y 85 (ZONA-NET-01, ver «IP exclusiva con zone ip»), y 86..89 (SMF-01, ver «Supervisión y reinicio»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
 16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
 compañía. Son el canal del shell y de la 32: no se confunden con los
 códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42, -122), que son otro
@@ -703,6 +706,10 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 81..83 | — | sin usar (ZONA-NET-01): -80 a -83 son de `mem_stat` (`MSTAT_E_*`) |
 | 84 | `zona-en-marcha` | `zone ip <z> <a.b.c.d>` o `zone ip <z> off` con la zona `running` o con procesos (vivos o zombis): la IP no se cambia en caliente (ZONA-NET-01) |
 | 85 | `ip-de-la-global` | `zone ip global ...`: la IP de la global (`10.0.2.15`) es fija (ZONA-NET-01) |
+| 86 | `politica-invalida` | `zone policy <z> <algo>` o `restart=` de un manifiesto con algo que no es `never`, `on-failure` ni `always` (SMF-01) |
+| 87 | `max-restarts-invalido` | `max_restarts` fuera de 0..64, sin cifras, con signo, o algo más después (`zone policy`, `max_restarts=`) (SMF-01) |
+| 88 | `zona-en-mantenimiento` | `zone boot` (con o sin `bg`, o la syscall 32) de una zona en `maintenance`: antes `zone clear` (SMF-01) |
+| 89 | `zona-no-en-mantenimiento` | `zone clear` de una zona que no está en `maintenance` (SMF-01) |
 
 Hasta ZONAS-IP no tenían prueba propia 52, 53, 54 (desde el shell), 57 y
 58; ahora las tiene `tests/qemu_zoneip_test.sh` (ver «Prueba de ZONAS-IP»).
@@ -1272,7 +1279,7 @@ Una zona tampoco ve su propio manifiesto: ni leerlo ni cambiarlo.
 
 ### Formato (versión 1)
 
-Texto, una clave por línea, **todas obligatorias (salvo `dquota`, y desde ZONA-NET-01 `ip`) y en este orden**, sin
+Texto, una clave por línea, **todas obligatorias (salvo `dquota`, y desde ZONA-NET-01 `ip`, `restart` y `max_restarts`) y en este orden**, sin
 comentarios ni líneas vacías, y `\n` al final:
 
 ```
@@ -1302,6 +1309,8 @@ crc=390a49de
 | `ip` | IP local (la exclusiva de la zona, la de `zone ip`), o `-` (sin red). ZONA-NET-01: la línea puede faltar (un manifiesto escrito a mano o de antes): la zona carga sin IP exclusiva. `zone save` la escribe siempre |
 | `autoboot` | `0` o `1` |
 | `dquota` | opcional (ZONA-QUOTA-01): cuota de bloques en disco, 1..1024. Se escribe solo si la zona tiene cuota; un manifiesto sin ella (también los de antes) carga sin cuota. Un valor malo (`abc`, `0`, `-`, `2000`) es 80 |
+| `restart` | opcional (SMF-01), después de `dquota`: `on-failure` o `always`. Se escribe solo si la política no es `never`; sin la línea, `never`. Otro valor: 86 |
+| `max_restarts` | opcional (SMF-01), después de `restart`: 0..64. Se escribe solo si no es 3; sin la línea, 3. Otro valor: 87 |
 | `crc` | CRC-32 de blk.lap (el de gzip y Ethernet), 8 hex en minúsculas, de todos los bytes anteriores a esta línea |
 
 No se guarda `base=`: solo sirve al crear la raíz, y la raíz ya está en
@@ -1378,6 +1387,8 @@ compartidos:
 | 78 | `sin-fs-v2` | sin disco de datos, sin superbloque v2 válido, o disco v1 |
 | 79 | `autoboot-invalido` | `autoboot=` que no es `0` ni `1` |
 | 80 | `dquota-invalida` | `dquota=` que no es un número de 1 a 1024 (ZONA-QUOTA-01). Una clave de más después de `autoboot` (o `dquota` dos veces) sigue siendo 73 |
+| 86 | `politica-invalida` | `restart=` que no es `never`, `on-failure` ni `always` (SMF-01) |
+| 87 | `max-restarts-invalido` | `max_restarts=` fuera de 0..64 (SMF-01). `restart` después de `max_restarts`, o una de las dos repetida, es 73 |
 
 Los valores malos de un campo dan los códigos de siempre: 33 (más de 512
 bytes o línea de más de 80), 37, 40, 42, 43, 47, 49, 60, 61, 62. 30 y 50
@@ -1479,3 +1490,140 @@ qemu-test`), dos arranques sobre el mismo disco. El programa de la zona es
 |---|---|
 | 1 | bordes 30, 50 y 80; cuota 6 con 4 usados: `a` entra justo (6/6), `b` da -122 con `niega=1` y un `zone-deny` `a 6 b 6`, `b` no existe, `a` intacto, `fs scrub ok` y `fs stat` sin cambios; reescribir `a` pasa; `zone save` escribe `dquota=6`; manifiestos guardados sin `dquota` (cargan), con `abc`, `0`, `-`, `2000` (80), clave extra o repetida (73); `zone create` con `dquota=4` y `dquota=x` (80) |
 | 2 | zq vuelve con `dquota=6` (`zone ls`, `zone dquota`, `fs stat`, `zone show`) y `b` sigue negada; cuota 8: `b` pasa y se lee; cuota 0: `c` pasa; `zone save` sin cuota es el formato de antes |
+
+## Supervisión y reinicio (SMF-01)
+
+Una zona con manifiesto puede reiniciarse sola cuando su programa termina, al
+estilo de un servicio de Solaris SMF (`svc.startd`): una **política de
+reinicio**, un tope de reinicios seguidos y un estado **`maintenance`** del
+que solo se sale con `zone clear` (como `svcadm clear`). Las zonas sin
+manifiesto y la global no se supervisan.
+
+### Política
+
+| Política | Se reinicia cuando el último proceso de la zona se va... |
+|---|---|
+| `never` (por defecto) | nunca: la zona queda `exited`, como siempre |
+| `on-failure` | con `exit(n)` de `n` ≠ 0, o muerto por un fallo de anillo 3 (`last_exit` 256 + vector, p. ej. 270 por un #PF). Con `exit(0)` queda `exited` |
+| `always` | siempre, también tras `exit(0)` |
+
+Cada zona lleva, en la tabla de zonas (`zone.lap`):
+
+- `max_restarts` (`zone_rmax`): 0..64, 3 por defecto;
+- `restarts` (`zone_rcnt`): reinicios automáticos seguidos. Vuelve a 0 con
+  un `zone boot` manual, con `zone clear` y al crear o cargar la zona; un
+  reinicio automático no lo pone en 0;
+- `last_exit` (`zone_lastx`): el código del último proceso que se fue: el
+  `exit` (0..255), 256 + vector si murió por un fallo, 300 si lo retiró el
+  tope `cputot`, 301 si lo retiró `zone halt` y 302 si se fue sin exit ni
+  fallo (`proc_kill` desde la global); `-` si nunca corrió. `release_proc`
+  (`sched.lap`) lo deja en `zone_rel_code` antes de `zone_release`;
+- la marca de `zone halt` manual (`zone_hreq`) y la de reinicio pendiente
+  (`zone_rpend`).
+
+Cuando se va el último proceso de una zona `running` (`zm_last_gone`,
+`zman.lap`), y la política pide reinicio: si `restarts < max_restarts`, suma
+1 a `restarts`, la zona pasa a `exited` y queda un reinicio pendiente; si no,
+pasa a **`maintenance`** (estado 6, `ZS_MAINT`) y no se reinicia más. Así una
+zona nunca se reinicia más de `max_restarts` veces seguidas: con on-failure 2
+y un programa que siempre falla corre 3 veces y queda en `maintenance`. Con
+`max_restarts=0` la primera falla ya es `maintenance`.
+
+**`zone halt` nunca reinicia**, sea cual sea la política: marca la detención
+como manual y la zona queda `halted`. Una zona `exited` con un reinicio
+pendiente también acepta `zone halt` (cancela el reinicio). Una zona
+`cpu-stopped` tampoco se reinicia: el tope `cputot` es administrativo y un
+reinicio lo saltaría.
+
+### Dónde se reinicia
+
+`zm_last_gone` corre con IF en 0 (la syscall `exit`, la IRQ del PIT, el
+retiro de un proceso muerto): solo anota. El reinicio se hace después, desde
+un punto seguro, sin IRQ, sin candados tomados, sin recursión y sin tocar el
+planificador desde adentro:
+
+- **`zone boot <nombre>` (primer plano):** al volver `sched_go`, el mismo
+  comando vuelve a armar y correr la zona (`zm_fg_run`) mientras quede un
+  reinicio pendiente, cada vez con su `zone restart` y su `zone boot end`.
+- **Segundo plano (`zone boot <nombre> bg`, `autoboot`, syscall 32):** el
+  shell, cuando espera una tecla (`kbd_getc`, `keyboard.lap`), llama a
+  `zm_restart_poll`, que toma `LK_FS` y `LK_ZONE` como un comando y arranca
+  cada zona pendiente en segundo plano (`zm_boot_bg_r`). El PIT despierta al
+  shell aunque nadie teclee, así que el reinicio no espera al usuario. Si el
+  shell está dentro de un comando, espera a que termine.
+
+Antes de cada reinicio sale
+
+```
+zone restart <nombre> <restarts>/<max> last_exit=<código>
+```
+
+y después las líneas de siempre de `zone boot`. Si el programa ya no se puede
+armar (51, 52, 53, 54, 55, 66), la zona pasa directo a `maintenance`:
+`zone restart <nombre> fail <n> <nombre del código> estado=maintenance`.
+
+Cada cambio de estado deja `zone-state` (sonda 20, `zm_set_st`): una zona con
+on-failure 2 que siempre falla deja `1>2 2>3 3>2 2>3 3>2 2>6`.
+
+### Comandos
+
+Solo desde el shell (la zona global; fuera de ella, `zone denied` como todo
+`zone`). Se permiten con zonas en segundo plano.
+
+| Comando | Salida |
+|---|---|
+| `zone policy <nombre> never\|on-failure\|always [max]` | `zone policy <n> <política> max=<m> ok` (sin `max`, queda el que había) |
+| `zone policy <nombre>` | `zone policy <n> restart=<p> restarts=<r>/<m>` |
+| `zone clear <nombre>` | `zone clear <n> ok estado=defined restarts=0` |
+| `zone stat <nombre>` | `zone stat <n> estado=<e> restart=<p> restarts=<r>/<m> last_exit=<c\|-> halt=<0\|1> pend=<0\|1> proc=<vivos>` |
+
+`zone clear` saca una zona de `maintenance`: `restarts` vuelve a 0 y la zona
+queda `defined`, lista para `zone boot` (no la arranca). Cambiar la política
+no toca ni el contador ni el estado.
+
+Errores, uno por hecho: 30 `zona-inexistente`, 50 `zona-sin-manifiesto` (la
+global o una zona sin manifiesto), 86 `politica-invalida`, 87
+`max-restarts-invalido` (fuera de 0..64, sin cifras, `-1`, o algo más
+después), 88 `zona-en-mantenimiento` (`zone boot` o la syscall 32 sobre una
+zona en `maintenance`) y 89 `zona-no-en-mantenimiento` (`zone clear` de una
+zona que no lo está).
+
+Se ve en:
+
+- `zone ls`: ` restart=<p> restarts=<r>/<m>` después de `tot=` (antes de
+  `dquota=`), en toda zona con manifiesto;
+- `zone list`: `estado=maintenance`, y ` restart=<p> restarts=<r>/<m>` al
+  final solo si la política no es `never`, hubo reinicios o la zona está en
+  `maintenance` (una zona sin supervisión sigue con la línea de antes);
+- `zone stat` y `zone policy`.
+
+### Persistencia
+
+`zone save` escribe `restart=<p>` (si no es `never`) y `max_restarts=<m>` (si
+no es 3) después de `autoboot` y `dquota`, dentro del CRC. Un manifiesto sin
+esas líneas, como todos los de antes de SMF-01, carga con `never` y 3, y una
+zona sin supervisión se guarda byte a byte como antes. Las mismas claves
+sirven en el manifiesto de `zone create`. `restarts`, `last_exit` y el estado
+no se guardan: una zona cargada empieza `defined` con `restarts=0`.
+
+### Prueba
+
+`tests/qemu_smf01_test.sh` (`make qemu-smf01-test`, también en `make
+qemu-test`), dos arranques sobre el mismo disco, sin programas nuevos: falla
+(#PF de anillo 3, `last_exit=270`), hola y zpget (`exit(0)`) y gasta (no
+termina).
+
+| Arranque | Qué mira |
+|---|---|
+| 1 | bordes 30, 50, 86, 87 (65, `x`, `-1`, de más), 89; f (falla) con on-failure 2: `zone boot f` corre 3 veces y queda `maintenance` con `restarts=2/2` y `last_exit=270` (`zone stat`, `zone ls`, `zone list`) y `zone-state` `0>1 1>2 2>3 3>2 2>3 3>2 2>6`; `zone boot f` (y `bg`) da 88; `zone clear f` la deja `defined` con `restarts=0`, otro `zone clear f` da 89; b (falla) con on-failure 1 en segundo plano se reinicia sola sin teclear nada y queda en `maintenance`, sin fuga; p (zpget) y h (hola) con on-failure no se reinician (`last_exit=0`); g (gasta) con always 5 en segundo plano: `zone halt g` la deja `halted` (`halt=1`, `last_exit=301`) sin reinicio (`zone-state` `0>1 1>2 2>4`); `zone save` escribe `restart=on-failure` y `max_restarts=2`; a mano: sin las claves carga, `restart=sometimes` 86, `max_restarts=99` 87, fuera de orden 73 |
+| 2 | p y f vuelven con on-failure y max 2 (`zone policy`, `zone show`), old (sin claves) con never 3; `zone boot f` vuelve a dar 2 reinicios y `maintenance` |
+
+### Lo que queda fuera
+
+- No hay dependencias entre zonas, ni métodos de arranque o parada propios,
+  ni espera entre reinicios: el reinicio es inmediato (en el próximo punto
+  seguro).
+- `restarts` cuenta reinicios seguidos desde el último arranque manual o
+  `zone clear`; no se olvida con el tiempo (una zona que corre horas y falla
+  sigue sumando).
+- Una zona con varios procesos se evalúa con el código del último que se va.

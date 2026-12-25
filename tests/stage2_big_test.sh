@@ -8,7 +8,8 @@
 #    tope, la etapa 2 recompilada pidiendo el tope. El kernel arranca igual (lo
 #    que está después de su .bss no lo toca: sigue en la región reservada). Con
 #    el monitor de QEMU se vuelca la memoria física desde el primer múltiplo de
-#    64 KiB después de kernel.bin + .bss hasta el fin de la región y se compara
+#    64 KiB después del fin real de la imagen (__bss_end, de
+#    scripts/kimage_end.sh) hasta el fin de la región y se compara
 #    con el archivo. Si un trozo no se copió, o cayó en otra dirección, difiere.
 #    Si el kernel crece tanto que no queda un trozo intacto, la parte 2 sigue
 #    comprobando la copia entera.
@@ -101,10 +102,16 @@ vga_text() {
 
 ksize=$(wc -c < "$B/kernel.bin" | tr -d ' ')
 # La .bss sigue al archivo y el kernel la limpia: lo que se compara empieza en
-# el siguiente múltiplo de 64 KiB. El tamaño sale de kernel.asm, igual que en
-# el Makefile.
-bss=$(awk '/^__bss_start:/{s=1; next} /^__bss_end:/{s=0} s && /resb /{b += $NF} s && /resw /{b += $NF * 2} s && /resd /{b += $NF * 4} s && /resq /{b += $NF * 8} END{print b + 0}' "$B/kernel.asm")
-OFF=$(( ((ksize + bss + 65535) / 65536) * 65536 ))
+# el siguiente múltiplo de 64 KiB después de __bss_end. El fin sale de
+# scripts/kimage_end.sh, igual que en el Makefile: la .bss empieza alineada a
+# 4096 después de kernel.bin y tiene `align 4096` dentro (SMF-01: sumar solo
+# los res* daba 0x60FE94 con __bss_end real en 0x610EE8, y el trozo de
+# 0x610000, que el kernel pone a cero, se comparaba como intacto).
+lay=$(sh "$(dirname "$0")/../scripts/kimage_end.sh" "$B/kernel.bin" "$B/kernel.asm") || fail "scripts/kimage_end.sh no pudo medir la .bss de $B/kernel.asm"
+bss_at=${lay% *}
+kend=${lay#* }
+bss=$((kend - bss_at))
+OFF=$(( ((kend + 65535) / 65536) * 65536 ))
 LEN=$((total - OFF))
 dd if=/dev/urandom of="$TMP/pad.bin" bs=512 count="$SECT" status=none
 cat "$B/kernel.bin" "$TMP/pad.bin" | head -c "$total" > "$TMP/big.bin"
@@ -128,7 +135,7 @@ if [ "$LEN" -ge 65536 ]; then
     cmp -s "$TMP/want.bin" "$TMP/dump.bin" || fail "la memoria en 0x$(printf '%x' $((0x400000 + OFF))) no coincide con el archivo: algún trozo de 64 KiB no se copió bien"
     echo "ok   stage2 big: $SECT sectores (tope) cargados a 0x400000, el kernel real arranca y los últimos $LEN bytes ($((LEN / 65536)) trozos de 64 KiB) coinciden"
 else
-    echo "ok   stage2 big: kernel real de $SECT sectores (tope) arranca hasta el prompt (kernel.bin + .bss = $((ksize + bss)) bytes: sin trozo intacto, la copia se compara abajo)"
+    echo "ok   stage2 big: kernel real de $SECT sectores (tope) arranca hasta el prompt (kernel.bin $ksize + .bss $bss: fin de imagen en el offset $kend, sin trozo intacto, la copia se compara abajo)"
 fi
 stop_qemu
 
