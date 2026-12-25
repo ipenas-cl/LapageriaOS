@@ -1,3 +1,121 @@
+# FS-05: `fs send` y `fs recv` de snapshots con integridad estilo ZFS
+
+Rama `fs-05`, desde `676a757` (main, PR 98: PIN47; Copihue v0.45.47, sin
+cambiar el pin). Sin push ni PR. Detalle en `docs/fs.md` («Send y recv
+(FS-05)», «Prueba FS-05»).
+
+## Qué hace
+
+- **`fs send <snap> <ruta>`** (`fs_send`, `src/kernel/copihue/fs_send.lap`,
+  archivo nuevo importado después de `fs.lap`): recorre el snapshot en
+  preorden (pila de 32 niveles, una sola tabla de directorio, cada bloque con
+  su CRC), arma el flujo en `fs_big` y lo escribe con `fs_write`: crea o
+  reemplaza el archivo en un commit. El snapshot no cambia.
+- **`fs recv <ruta> <snap>`** (`fs_recv`): lee el flujo y valida **todo**
+  antes de asignar un bloque (cabecera, versión, largo, CRC32 de punta a
+  punta, estructura entera, bloques necesarios contra libres); después escribe
+  archivos y directorios de abajo hacia arriba en bloques libres y publica el
+  snapshot (flag 1 = recibido) en **un solo** `fs_commit`. Un error a mitad de
+  camino llama a `fs_reload`: nada se publica, nada queda huérfano.
+- **`fs diff`** contra un snapshot recibido compara por contenido (bloque a
+  bloque, con CRC) un archivo con otro inodo y el mismo tamaño, porque el
+  recibido no comparte inodos con su origen; entre snapshots locales sigue
+  por inodo o tamaño (FS-03 no cambia).
+- **`fs snap`** sin argumentos lista la tabla (`fs snap list <n> gen=G root=R
+  origen=local|recv`, `fs snap list n=N`).
+- Herramientas de prueba: `fs poke <ruta> <off> <x>`, `fs trunc <ruta> <n>`,
+  `fs reseal <ruta>` (reescriben el archivo con `fs_write`, así la corrupción
+  la ve el CRC del flujo y no la lectura del fs) y `fs rvfault <n>` (falla la
+  asignación n del próximo recv).
+
+## Formato `LFS5` (versión 1)
+
+Little-endian, sin alinear: cabecera de 40 bytes (magic `LFS5`, versión 1,
+flags 0, registros 1..1024, largo del payload, generación y nombre del
+origen, CRC32 de los bytes 0..35), registros en preorden (`tipo` 1/2, `largo
+del nombre`, nombre, `u32`: tamaño y bytes de un archivo, o cantidad de
+entradas de un directorio y sus hijos; la raíz es un directorio sin nombre) y
+un CRC32 IEEE (`0xEDB88320`) final de todo lo anterior. Hasta 73728 bytes (un
+archivo FS v2) y 32 niveles.
+
+## Códigos (`fs send|recv fail <n> <motivo>`)
+
+50 argumentos, 51 origen-nombre, 52 origen-inexistente, 53 ruta-invalida,
+54 ruta-inexistente, 55 ruta-directorio, 56 ruta-por-archivo, 57
+destino-existe, 58 destino-reservado (`live`, `del`, `rm`), 59 destino-nombre,
+60 stream-magia, 61 stream-version, 62 stream-truncado, 63 stream-malformado,
+64 stream-crc, 65 sin-espacio, 66 demasiado-grande, 67 snaps-llena, 68 sin-fs,
+69 demasiado-profundo, 70 directorio-lleno, 71 cuota-de-zona, 72
+falla-inyectada; 5 crc-bloque, 8 fs-roto, 1..4 disco; el 12 sale como `fs old
+version`. Orden de `recv`: magia; CRC de la cabecera; versión; largo (62 si
+falta, 63 si sobra); CRC de punta a punta; estructura. Así un byte cambiado en
+la cabecera (salvo la magia), el payload o el CRC da 64.
+
+## `tests/qemu_fs05_test.sh`
+
+`make qemu-fs05-test`, también en `make qemu-test`. **16 `ok`, 0 FAIL.**
+
+1. `fs send s1`: 12 nodos, 20692 bytes (40 + 20648 + 4, contados a mano), un
+   commit.
+2. `fs recv s2`: 61 bloques (el scrub sube 61), un commit, raíz distinta,
+   `fs diff s1 s2` y `s2 s1` sin cambios, cada archivo leído de s2.
+3. Control: mismo tamaño y otro texto sale como `M`; reenvío de s2.
+4. Cabecera (nombre, cuenta de registros): 64; deshecho, se recibe.
+5. Payload (registro, datos de 20 KiB) y CRC final: 64.
+6. Magia 60; versión 64 sin rehacer el CRC y 61 con `fs reseal`.
+7. Truncado (1 byte menos, 30 bytes, vacío): 62.
+8. CRC buenos y estructura mala (raíz, `/` en un nombre, cuenta, flags): 63.
+9. Ninguno publicó: s1 y s2 intactos, sin huérfanos.
+10. 50 a 59 sin publicar.
+11. Falla inyectada (72) en la asignación 30 de 61: sin commit ni huérfanos;
+    el recv siguiente entra.
+12. Disco lleno con archivos de 72 y 1 KiB (`libres=5`).
+13. (C) 66 (archivo de 72 KiB en el snapshot), 67 (8 snapshots), 65 en recv y
+    send con el disco lleno: sin publicar, sin huérfanos.
+14. (D) segundo arranque: s2 sigue (misma raíz y generación), diff 0, scrub
+    igual (261); `fs rollback s2` da el árbol exacto (orden, vacíos, 20 KiB
+    con su patrón).
+15. (E) disco sin formato: 68 en send y recv.
+16. Cierre.
+
+## Batería
+
+- `make clean && make` con Copihue v0.45.47 (clonado de nuevo): sin errores.
+- `make qemu-fs05-test`: **16 `ok`, 0 FAIL** (2 min 31 s).
+- `make qemu-test` (BIOS y UEFI con OVMF): **460 `ok`, 0 `FAIL`, 0 `SKIP`**,
+  salida 0; 16 de esos `ok` son de `qemu_fs05_test.sh`. Hay cuatro «FAIL» y
+  están dentro de líneas `ok`: las `uefi: FAIL step=...` esperadas y el «sin
+  FAIL» de la prueba de CPU. Corren `qemu_uefi_test`, `qemu_uefi_blk_test`,
+  `stage2_big_test` y `qemu_bigkernel_test`.
+- Dos corridas anteriores no quedaron limpias por el entorno, no por FS-05. En
+  la primera, `qemu_smf01_test.sh` falló una vez en `zone stat g`: la línea
+  esperada apareció en la salida justo después de la comprobación (carrera de
+  tiempos de la prueba). Corrida sola pasó 3 de 3 veces y pasó en las dos
+  baterías siguientes. En la segunda, `qemu_zoneip_test.sh` dio «falta
+  tcpdump» porque el PATH del shell no tenía `/usr/sbin`; la tercera corrió con
+  `/usr/sbin:/sbin` agregados.
+
+## Tamaños
+
+`make`, Copihue v0.45.47.
+
+| | `676a757` | `fs-05` |
+|---|---|---|
+| `stage2.bin` | 2490 B | 2490 B (tope 4096) |
+| `kernel.bin` | 1132033 B | 1149194 B, 2245 sectores (tope 8192) |
+| `.bss` | 1140584 B | 1177448 B (`sr_e` 32 KiB, pilas y tablas) |
+| fin de imagen | `0x62b768` | `0x638768` (tope `0x800000`) |
+
+## Qué queda fuera
+
+- `fs send` no es incremental ni comprime; el flujo vive en un archivo del
+  mismo fs, así que un snapshot cuyo flujo pasa de 72 KiB da 66. Un clon
+  compartido se recibe duplicado.
+- `fs recv` no recibe sobre un snapshot que existe ni reemplaza el árbol vivo
+  (para eso, `fs rollback`).
+- `fs diff` compara por contenido solo cuando uno de los dos lados es un
+  snapshot recibido.
+
 # ZONA-SVC-01: manifiestos multiprograma por zona
 
 Rama `zona-svc-01`, desde `ac40323` (main, PR 95: SMF-01). Sin push ni PR.
