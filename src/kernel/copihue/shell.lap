@@ -170,6 +170,7 @@ fn cmd_help() -> i64 {
     puts("  apic            Local APIC: estado, base, id, version, SVR y timer\n");
     puts("  acpi            ACPI: RSDP, RSDT/XSDT, MADT (CPUs, I/O APIC, ISO)\n");
     puts("  acpitest        ACPI: el parser contra tablas corruptas y re-parseo\n");
+    puts("  ioapic          I/O APIC: estado, rutas IRQ -> GSI -> vector, 8259 enmascarado\n");
     puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
     puts("  ps              tabla de procesos y cambios de contexto\n");
     puts("  top             ticks, marcos, zonas y procesos en una pantalla\n");
@@ -717,6 +718,8 @@ fn bg_cmd_ok() -> i64 {
     if (cmd_is("apic")) { return 1; }
     // ACPI-01: `acpi` solo imprime lo que se parseó al arrancar.
     if (cmd_is("acpi")) { return 1; }
+    // IOAPIC-01: `ioapic` solo lee registros (con IF = 0).
+    if (cmd_is("ioapic")) { return 1; }
     // SCHED: `spin` (el shell gasta ticks con los procesos corriendo) y `ps`.
     if (cmd_is("spin") || cmd_is("ps")) { return 1; }
     // OBS-02: `history` (solo el shell lo toca), `uptime` y `top` (LK_ZONE).
@@ -1286,6 +1289,10 @@ fn run_command_locked() -> i64 {
         puts("lapic_ticks ");
         put_int(lapic_ticks);
         putc('\n');
+        // IOAPIC-01: IRQ externas atendidas por el I/O APIC (0 en modo pic).
+        puts("ioapic_irqs ");
+        put_int(ioapic_irqs);
+        putc('\n');
         return 0;
     }
     // SCHED (sched.lap): `spin <ticks>` y `ps`.
@@ -1300,6 +1307,8 @@ fn run_command_locked() -> i64 {
     // ACPI-01: RSDP, RSDT/XSDT y MADT (acpi.lap).
     if (cmd_is("acpi")) { cmd_acpi(); return 0; }
     if (cmd_is("acpitest")) { cmd_acpitest(); return 0; }
+    // IOAPIC-01: I/O APIC, ISO y rutas (ioapic.lap).
+    if (cmd_is("ioapic")) { cmd_ioapic(); return 0; }
     // OBS-02: historial, tiempo desde el arranque e instantánea del sistema.
     if (cmd_is("history")) { cmd_history(); return 0; }
     if (cmd_is("uptime")) { cmd_uptime(); return 0; }

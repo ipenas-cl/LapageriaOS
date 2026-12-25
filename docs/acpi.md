@@ -200,7 +200,8 @@ Contra la base `25745ba` falla (salida 1) en el primer paso: no hay línea
 
 ## Lo que falta (hitos siguientes)
 
-- Programar el I/O APIC con lo de la MADT (ISO incluidos) y apagar el 8259.
+- ~~Programar el I/O APIC con lo de la MADT (ISO incluidos) y apagar el 8259.~~
+  Hecho en IOAPIC-01 ([ioapic.md](ioapic.md)).
 - Arrancar los AP de la lista de CPUs (INIT-SIPI-SIPI) y el planificador SMP.
 - x2APIC (subentradas tipo 9) y el override de dirección del LAPIC (tipo 5).
 - FADT, DSDT y AML (apagado, botón de encendido, PCIe por MCFG).

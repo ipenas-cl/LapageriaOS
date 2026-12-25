@@ -1,0 +1,702 @@
+// IOAPIC-01: el I/O APIC de la MADT (acpi.lap) reemplaza al 8259.
+//
+// Qué hace ioapic_init (después de apic_init y acpi_init, con el PIT ya
+// contando `ticks` por el 8259 en modo «virtual wire»):
+//   1. Valida lo que dejó ACPI-01 sin tocar hardware: ACPI ok, LAPIC activo
+//      (hace falta su EOI), al menos un I/O APIC en la MADT, uno cuya
+//      ventana de GSI empiece en 0 (las ISA IRQ), dirección válida y las ISO
+//      bien formadas y completas.
+//   2. Mapea la página del I/O APIC y un alias del LAPIC en la ventana alta
+//      compartida (IOAPIC_HOFF, IOAPIC_LAPIC_HOFF), con 0x1B | NX (presente,
+//      escritura, PWT, PCD, sin usuario), como el LAPIC. Lee IOAPICID (reg
+//      0x00) e IOAPICVER (reg 0x01: versión en los bits 0..7, max_redir en
+//      16..23).
+//   3. Resuelve cada ISA IRQ que el kernel usa (0 PIT, 1 teclado, 4 COM1)
+//      contra las ISO: GSI destino, polaridad y disparo (por defecto ISA:
+//      active-high, edge). Comprueba que cada GSI esté en la ventana y que
+//      dos IRQ no caigan en el mismo GSI.
+//   4. Solo si todo lo anterior pasó: IF = 0, enmascara las 0..max_redir
+//      entradas, programa las rutas al LAPIC ID del BSP (fijo, físico), pasa
+//      el PIT al modo 2, enmascara los dos 8259 con 0xFF, les manda EOI por
+//      si quedó algo en servicio y enmascara LINT0 (ExtINT). Recién ahí
+//      ioapic_on = 1 y se desenmascaran las rutas.
+//
+// Cualquier falla antes del paso 4 deja el sistema exactamente como estaba
+// (modo pic: 8259 + virtual wire) y ioapic_state dice por qué, una causa por
+// valor (regla sshhole). Ninguna entrada de redirección se escribe en ese caso.
+//
+// EOI: los manejadores de IRQ externas (irq_timer, irq_kbd, irq_net, los
+// talones irq_master/irq_slave e irq_com1) llaman a irq_eoi(línea). En modo
+// ioapic es el EOI del LAPIC (0 en 0xB0) por el alias de la ventana alta,
+// que está en todos los PML4: sin conmutar de CR3 (el timer del LAPIC, en
+// apic.lap, sigue con su LAPIC_VA baja y CR3 0x1000); el LAPIC lo
+// difunde al I/O APIC para las rutas por nivel (el e1000). En modo pic, el
+// EOI del 8259 de siempre.
+//
+// Líneas que se arman después (la IRQ PCI del e1000 en `net up`): net.lap
+// llama a irq_line_on / irq_line_off, que en modo ioapic resuelven y
+// programan la ruta (ISO o, sin ISO, el valor por defecto de PCI: nivel,
+// active-low) y en modo pic tocan las máscaras del 8259 como antes.
+
+// Ventana alta (PD alta [511], la PD 0x5000 que comparten CR3 0x1000 y el PML4
+// de cada proceso: attach_half, sched.lap): offsets desde hh_base(). Ahí van
+// el I/O APIC y un alias de la página del LAPIC solo para el EOI, así
+// irq_eoi no conmuta de CR3 en cada IRQ. En QEMU (TCG) cada write_cr3 vacía
+// todo el TLB: con el PIT y el teclado conmutando, el shell con zonas en
+// segundo plano iba ~8% más lento y qemu_smf01_test.sh perdía su carrera.
+const IOAPIC_HOFF = 0x3FFFE000;
+const IOAPIC_LAPIC_HOFF = 0x3FFFF000;
+// ISA IRQ que el kernel enruta al arrancar y su vector (0x20 + IRQ).
+const IOAPIC_VEC_BASE = 0x20;
+
+// ioapic_state: una causa por valor. 0 todavía no se probó.
+const IOAPIC_S_NONE = 0;
+const IOAPIC_S_ON = 1;
+// acpi_state no es ok: no hay MADT de la que leer el I/O APIC.
+const IOAPIC_S_NOACPI = 2;
+// El LAPIC no está activo: sin él no hay a quién entregar ni EOI.
+const IOAPIC_S_NOLAPIC = 3;
+// La MADT no tiene ninguna entrada de tipo 1 (I/O APIC).
+const IOAPIC_S_NOIOAPIC = 4;
+// Dirección del I/O APIC 0, no alineada a 16, con los registros cruzando la
+// página o en la página del LAPIC.
+const IOAPIC_S_ADDR = 5;
+// map_in de la página falló (ioapic_map_err tiene el MAP_E_*).
+const IOAPIC_S_MAP = 6;
+// IOAPICVER en todo unos (no hay dispositivo) o max_redir < 15.
+const IOAPIC_S_BADVER = 7;
+// Ningún I/O APIC con gsi_base 0, o un GSI enrutado fuera de
+// gsi_base..gsi_base + max_redir (ioapic_bad_irq, ioapic_bad_gsi).
+const IOAPIC_S_GSI = 8;
+// ISO mal formada (bus != 0, IRQ > 15, polaridad o disparo reservados) o
+// más ISO que las que guardó acpi.lap (ioapic_bad_iso).
+const IOAPIC_S_ISO = 9;
+// Dos IRQ en el mismo GSI, o una IRQ sin ISO cuyo GSI es el destino de la
+// ISO de otra (ioapic_bad_irq, ioapic_bad_gsi).
+const IOAPIC_S_CONFLICT = 10;
+
+// Resultados de ioapic_route (0 es éxito).
+const IOAPIC_R_OK = 0;
+const IOAPIC_R_IRQ = 1;
+const IOAPIC_R_GSI = 2;
+const IOAPIC_R_ISO = 3;
+const IOAPIC_R_CONFLICT = 4;
+
+// Códigos del comando `ioapic` (ioapic fail <n> <slug>).
+const IOAPIC_E_ARGS = 1;
+
+let ioapic_state: i64 = 0;
+let volatile ioapic_on: i64 = 0;
+let ioapic_va: i64 = 0;
+// Alias alto del LAPIC (EOI sin CR3 0x1000). 0 sin mapear.
+let ioapic_lapic_va: i64 = 0;
+let ioapic_base: i64 = 0;
+let ioapic_idx: i64 = 0;
+let ioapic_madt_id: i64 = 0;
+let ioapic_id: i64 = 0;
+let ioapic_ver: i64 = 0;
+let ioapic_max_redir: i64 = 0;
+let ioapic_gsi_base: i64 = 0;
+let ioapic_dest: i64 = 0;
+let ioapic_map_err: i64 = 0;
+let ioapic_pic_masked: i64 = 0;
+let ioapic_bad_irq: i64 = 0;
+let ioapic_bad_gsi: i64 = 0;
+let ioapic_bad_iso: i64 = 0;
+// Copia de las ISO de la MADT al arrancar (acpitest re-parsea acpi_iso_*).
+let ioapic_niso: i64 = 0;
+let ioapic_iso_irq: [i64; 16];
+let ioapic_iso_gsi: [i64; 16];
+let ioapic_iso_flags: [i64; 16];
+
+// Rutas por ISA IRQ (0..15): usada, GSI, vector, polaridad (0 high, 1 low),
+// disparo (0 edge, 1 level), de una ISO (1) o por defecto (0).
+let ioapic_rt_used: [i64; 16];
+let ioapic_rt_gsi: [i64; 16];
+let ioapic_rt_vec: [i64; 16];
+let ioapic_rt_pol: [i64; 16];
+let ioapic_rt_trig: [i64; 16];
+let ioapic_rt_iso: [i64; 16];
+// IRQ atendidas por el I/O APIC: por línea, en total, y las que entraron por
+// un talón (vector sin ruta: no debería pasar).
+let ioapic_cnt: [i64; 16];
+let volatile ioapic_irqs: i64 = 0;
+let volatile ioapic_stray: i64 = 0;
+
+fn ioapic_state_name(s: i64) -> *u8 {
+    if (s == IOAPIC_S_NONE) { return "unprobed"; }
+    if (s == IOAPIC_S_ON) { return "active"; }
+    if (s == IOAPIC_S_NOACPI) { return "noacpi"; }
+    if (s == IOAPIC_S_NOLAPIC) { return "nolapic"; }
+    if (s == IOAPIC_S_NOIOAPIC) { return "noioapic"; }
+    if (s == IOAPIC_S_ADDR) { return "badaddr"; }
+    if (s == IOAPIC_S_MAP) { return "nomap"; }
+    if (s == IOAPIC_S_BADVER) { return "badver"; }
+    if (s == IOAPIC_S_GSI) { return "badgsi"; }
+    if (s == IOAPIC_S_ISO) { return "badiso"; }
+    if (s == IOAPIC_S_CONFLICT) { return "conflict"; }
+    return "?";
+}
+
+// IOREGSEL en +0x00, IOWIN en +0x10 (accesos de 32 bits). Con CR3 0x1000 e
+// IF = 0: IOREGSEL e IOWIN son un par y una IRQ en el medio lo rompería.
+fn ioapic_rd(reg: i64) -> i64 {
+    let sel: *volatile u32 = ioapic_va as *volatile u32;
+    let win: *volatile u32 = (ioapic_va + 0x10) as *volatile u32;
+    sel[0] = reg as u32;
+    return win[0] & 0xFFFFFFFF;
+}
+
+fn ioapic_wr(reg: i64, v: i64) -> i64 {
+    let sel: *volatile u32 = ioapic_va as *volatile u32;
+    let win: *volatile u32 = (ioapic_va + 0x10) as *volatile u32;
+    sel[0] = reg as u32;
+    win[0] = v as u32;
+    return 0;
+}
+
+// Entrada de redirección del pin: 0x10 + 2 * pin (baja), 0x11 + 2 * pin (alta).
+fn ioapic_rte_lo(pin: i64) -> i64 { return ioapic_rd(0x10 + 2 * pin); }
+fn ioapic_rte_hi(pin: i64) -> i64 { return ioapic_rd(0x11 + 2 * pin); }
+
+// Enmascara el pin sin tocar lo demás de la entrada.
+fn ioapic_pin_mask(pin: i64) -> i64 {
+    ioapic_wr(0x10 + 2 * pin, ioapic_rte_lo(pin) | 0x10000);
+    return 0;
+}
+
+fn ioapic_pin_unmask(pin: i64) -> i64 {
+    ioapic_wr(0x10 + 2 * pin, ioapic_rte_lo(pin) & (~0x10000) & 0xFFFFFFFF);
+    return 0;
+}
+
+// Escribe la ruta enmascarada: alta (destino) primero, después la baja con
+// el bit 16, para que nunca quede una entrada a medias sin máscara.
+fn ioapic_pin_prog(pin: i64, vec: i64, pol: i64, trig: i64, dest: i64) -> i64 {
+    let lo = (vec & 0xFF) | 0x10000;
+    if (pol != 0) { lo = lo | 0x2000; }
+    if (trig != 0) { lo = lo | 0x8000; }
+    ioapic_wr(0x10 + 2 * pin, 0x10000);
+    ioapic_wr(0x11 + 2 * pin, (dest & 0xFF) << 24);
+    ioapic_wr(0x10 + 2 * pin, lo);
+    return 0;
+}
+
+// Flags MPS INTI de una ISO: polaridad bits 0..1 y disparo bits 2..3.
+// 2 es reservado en los dos campos.
+fn ioapic_iso_ok(fl: i64) -> i64 {
+    if ((fl & 3) == 2) { return 0; }
+    if (((fl >> 2) & 3) == 2) { return 0; }
+    return 1;
+}
+
+// Índice de la ISO de la ISA IRQ, o -1.
+fn ioapic_iso_of(irq: i64) -> i64 {
+    let i = 0;
+    while (i < ioapic_niso) {
+        if (ioapic_iso_irq[i] == irq) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Resuelve la ruta de una IRQ (ISA 0..15) y la guarda en ioapic_rt_*, sin
+// tocar hardware. pci = 1: sin ISO, nivel y active-low (PCI); con 0, ISA:
+// active-high y edge. Las ISO con flags «conforme al bus» (00) toman el
+// valor del bus de la ISO (ISA). Devuelve IOAPIC_R_*.
+fn ioapic_resolve(irq: i64, vec: i64, pci: i64) -> i64 {
+    ioapic_bad_irq = irq;
+    if (irq < 0 || irq > 15) { return IOAPIC_R_IRQ; }
+    let gsi = irq;
+    let pol = 0;
+    let trig = 0;
+    if (pci != 0) { pol = 1; trig = 1; }
+    let from_iso = 0;
+    let k = ioapic_iso_of(irq);
+    if (k >= 0) {
+        let fl = ioapic_iso_flags[k];
+        gsi = ioapic_iso_gsi[k];
+        from_iso = 1;
+        pol = 0;
+        trig = 0;
+        if ((fl & 3) == 3) { pol = 1; }
+        if (((fl >> 2) & 3) == 3) { trig = 1; }
+    } else {
+        // Sin ISO la IRQ va a su GSI identidad, salvo que una ISO de otra
+        // IRQ ya lo ocupe (p.ej. IRQ0 -> GSI 2 y nadie más en el 2).
+        let j = 0;
+        while (j < ioapic_niso) {
+            if (ioapic_iso_gsi[j] == irq && ioapic_iso_irq[j] != irq) {
+                ioapic_bad_gsi = irq;
+                return IOAPIC_R_CONFLICT;
+            }
+            j = j + 1;
+        }
+    }
+    ioapic_bad_gsi = gsi;
+    if (gsi < ioapic_gsi_base || gsi > ioapic_gsi_base + ioapic_max_redir) { return IOAPIC_R_GSI; }
+    let o = 0;
+    while (o < 16) {
+        if (o != irq && ioapic_rt_used[o] != 0 && ioapic_rt_gsi[o] == gsi) { return IOAPIC_R_CONFLICT; }
+        o = o + 1;
+    }
+    ioapic_rt_used[irq] = 1;
+    ioapic_rt_gsi[irq] = gsi;
+    ioapic_rt_vec[irq] = vec;
+    ioapic_rt_pol[irq] = pol;
+    ioapic_rt_trig[irq] = trig;
+    ioapic_rt_iso[irq] = from_iso;
+    return IOAPIC_R_OK;
+}
+
+fn ioapic_r_state(r: i64) -> i64 {
+    if (r == IOAPIC_R_GSI || r == IOAPIC_R_IRQ) { return IOAPIC_S_GSI; }
+    if (r == IOAPIC_R_ISO) { return IOAPIC_S_ISO; }
+    return IOAPIC_S_CONFLICT;
+}
+
+// Elige el I/O APIC con gsi_base 0 (el de las ISA IRQ). -1 si no hay.
+fn ioapic_pick() -> i64 {
+    let n = acpi_nioapic;
+    if (n > ACPI_MAX_IOAPICS) { n = ACPI_MAX_IOAPICS; }
+    let i = 0;
+    while (i < n) {
+        if (acpi_io_gsi[i] == 0) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Dirección válida: no 0, alineada a 16 (IOREGSEL), IOREGSEL..IOWIN+4 en la
+// misma página, por debajo de 4 GiB y fuera de la página del LAPIC.
+fn ioapic_addr_ok(a: i64) -> i64 {
+    if (a <= 0 || a > 0xFFFFFFFF) { return 0; }
+    if ((a & 0xF) != 0) { return 0; }
+    if ((a & 0xFFF) > 0xFEC) { return 0; }
+    if (((a >> 12) << 12) == lapic_base) { return 0; }
+    return 1;
+}
+
+// Tabla de 4 KiB de la PD alta [511] (física, 0 si todavía no hay).
+let ioapic_hpt: i64 = 0;
+
+// Mapea pa en la ventana alta (hh_base() + off, off en PD alta [511]) con
+// 0x1B | NX (presente, escritura, PWT, PCD, sin usuario). map_in no sirve:
+// va_ok solo acepta en la mitad alta la ventana de la imagen (hh_window). La
+// tabla se escribe a mano en la PD 0x5000, como nx_init con [0] y [2..]: la
+// PD es la misma en CR3 0x1000 y en todos los procesos (shared_pdpt[510]).
+// La misma hoja ya puesta es MAP_OK; otra, MAP_E_EXISTS.
+fn ioapic_map_hi(off: i64, pa: i64) -> i64 {
+    if (pa <= 0 || (pa & 4095) != 0) { return MAP_E_ARG; }
+    if ((off >> 21) != 511) { return MAP_E_BADVA; }
+    let hpd: *u64 = 0x5000 as *u64;
+    let e = hpd[511];
+    if ((e & 1) != 0 && (e & 128) != 0) { return MAP_E_HUGE; }
+    if ((e & 1) == 0) {
+        let t = alloc_low_page();
+        if (t == 0) { return MAP_E_NOMEM; }
+        zero_va(t);
+        hpd[511] = t | 3;
+        e = hpd[511];
+    }
+    ioapic_hpt = pte_pa(e);
+    let pt: *u64 = ioapic_hpt as *u64;
+    let i = (off >> 12) & 511;
+    if ((pt[i] & 1) != 0) {
+        if (pte_pa(pt[i]) == pa) { return MAP_OK; }
+        return MAP_E_EXISTS;
+    }
+    pt[i] = pa | 0x1B | pte_nx_bit();
+    invlpg(hh_base() + off);
+    return MAP_OK;
+}
+
+fn ioapic_unmap_hi(off: i64) -> i64 {
+    if (ioapic_hpt == 0) { return 0; }
+    let pt: *u64 = ioapic_hpt as *u64;
+    pt[(off >> 12) & 511] = 0;
+    invlpg(hh_base() + off);
+    return 0;
+}
+
+fn ioapic_unmap_page() -> i64 {
+    if (ioapic_va != 0) { ioapic_unmap_hi(IOAPIC_HOFF); }
+    if (ioapic_lapic_va != 0) { ioapic_unmap_hi(IOAPIC_LAPIC_HOFF); }
+    ioapic_va = 0;
+    ioapic_lapic_va = 0;
+    return 0;
+}
+
+// Validación sin hardware, mapeo, versión y rutas. No escribe ninguna
+// entrada. Devuelve IOAPIC_S_*; con S_ON ioapic_va queda mapeado.
+fn ioapic_probe() -> i64 {
+    if (acpi_state != ACPI_S_OK) { return IOAPIC_S_NOACPI; }
+    if (lapic_state != LAPIC_S_ON) { return IOAPIC_S_NOLAPIC; }
+    if (acpi_nioapic <= 0) { return IOAPIC_S_NOIOAPIC; }
+    let k = ioapic_pick();
+    if (k < 0) {
+        ioapic_bad_irq = 0;
+        ioapic_bad_gsi = 0;
+        return IOAPIC_S_GSI;
+    }
+    ioapic_idx = k;
+    ioapic_madt_id = acpi_io_id[k];
+    ioapic_base = acpi_io_addr[k];
+    ioapic_gsi_base = acpi_io_gsi[k];
+    if (ioapic_addr_ok(ioapic_base) == 0) { return IOAPIC_S_ADDR; }
+    // ISO: todas guardadas y bien formadas, o nada.
+    if (acpi_niso > ACPI_MAX_ISOS) {
+        ioapic_bad_iso = ACPI_MAX_ISOS;
+        return IOAPIC_S_ISO;
+    }
+    ioapic_niso = acpi_niso;
+    let i = 0;
+    while (i < ioapic_niso) {
+        ioapic_iso_irq[i] = acpi_iso_irq[i];
+        ioapic_iso_gsi[i] = acpi_iso_gsi[i];
+        ioapic_iso_flags[i] = acpi_iso_flags[i];
+        if (acpi_iso_bus[i] != 0 || acpi_iso_irq[i] > 15 || ioapic_iso_ok(acpi_iso_flags[i]) == 0) {
+            ioapic_bad_iso = i;
+            return IOAPIC_S_ISO;
+        }
+        // Dos ISO para la misma IRQ: ¿cuál vale? Ninguna.
+        let j = 0;
+        while (j < i) {
+            if (ioapic_iso_irq[j] == ioapic_iso_irq[i]) {
+                ioapic_bad_iso = i;
+                return IOAPIC_S_ISO;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let page = (ioapic_base >> 12) << 12;
+    let r = ioapic_map_hi(IOAPIC_HOFF, page);
+    if (r != MAP_OK) {
+        ioapic_map_err = r;
+        return IOAPIC_S_MAP;
+    }
+    ioapic_va = hh_base() + IOAPIC_HOFF + (ioapic_base & 0xFFF);
+    r = ioapic_map_hi(IOAPIC_LAPIC_HOFF, lapic_base);
+    if (r != MAP_OK) {
+        ioapic_map_err = r;
+        ioapic_unmap_page();
+        return IOAPIC_S_MAP;
+    }
+    ioapic_lapic_va = hh_base() + IOAPIC_LAPIC_HOFF;
+    ioapic_id = (ioapic_rd(0x00) >> 24) & 0x0F;
+    let ver = ioapic_rd(0x01);
+    ioapic_ver = ver & 0xFF;
+    ioapic_max_redir = (ver >> 16) & 0xFF;
+    if (ver == 0xFFFFFFFF || ioapic_max_redir < 15) {
+        ioapic_unmap_page();
+        return IOAPIC_S_BADVER;
+    }
+    ioapic_dest = (lapic_rd(0x20) >> 24) & 0xFF;
+    // PIT, teclado y COM1. Si una no se puede, ninguna: modo pic.
+    let rr = ioapic_resolve(0, IOAPIC_VEC_BASE + 0, 0);
+    if (rr == IOAPIC_R_OK) { rr = ioapic_resolve(1, IOAPIC_VEC_BASE + 1, 0); }
+    if (rr == IOAPIC_R_OK) { rr = ioapic_resolve(4, IOAPIC_VEC_BASE + 4, 0); }
+    if (rr != IOAPIC_R_OK) {
+        let z = 0;
+        while (z < 16) { ioapic_rt_used[z] = 0; z = z + 1; }
+        ioapic_unmap_page();
+        return ioapic_r_state(rr);
+    }
+    return IOAPIC_S_ON;
+}
+
+// Programa el hardware (solo tras un probe exitoso), con IF = 0 y CR3 0x1000.
+fn ioapic_activate() -> i64 {
+    let pin = 0;
+    while (pin <= ioapic_max_redir) {
+        ioapic_pin_mask(pin);
+        pin = pin + 1;
+    }
+    let irq = 0;
+    while (irq < 16) {
+        if (ioapic_rt_used[irq] != 0) {
+            ioapic_pin_prog(ioapic_rt_gsi[irq] - ioapic_gsi_base, ioapic_rt_vec[irq],
+                ioapic_rt_pol[irq], ioapic_rt_trig[irq], ioapic_dest);
+        }
+        irq = irq + 1;
+    }
+    // PIT en modo 2 (generador de tasa: un pulso por período) en vez del 3
+    // (onda cuadrada) de pit_init: con el modo 3 el GSI 2 del I/O APIC de QEMU
+    // entregaba el doble (200 Hz medidos contra el reloj y contra el timer del
+    // LAPIC) y los plazos de 5 s de httpd vencían en 2. Mismo divisor; en modo
+    // pic el 8259 sigue con el modo 3 de siempre.
+    let div = 1193182 / 100;
+    outb(0x43, 0x34);
+    outb(0x40, div & 0xFF);
+    outb(0x40, (div >> 8) & 0xFF);
+    // El 8259 deja de entregar. Orden: primero las 16 líneas enmascaradas (su
+    // INTR baja), EOI por si había algo en servicio y recién después LINT0
+    // (ExtINT) enmascarado. Al revés, una IRQ0 pendiente en el 8259 deja INTR
+    // arriba con LINT0 ya cerrado: QEMU (TCG) entrega una interrupción sin
+    // vector al volver IF a 1 y la CPU da #GP err=0xfffffffa (visto en
+    // qemu_burst_test.sh: «exception: vector 13» tras `acpi:`).
+    outb(0x21, 0xFF);
+    outb(0xA1, 0xFF);
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+    lapic_wr(0x350, 0x10700);
+    ioapic_pic_masked = 0;
+    if ((inb(0x21) & 0xFF) == 0xFF && (inb(0xA1) & 0xFF) == 0xFF) { ioapic_pic_masked = 1; }
+    ioapic_on = 1;
+    // El teclado puede haber dejado un byte con la línea arriba: un flanco que
+    // el I/O APIC nunca vería. Se descarta antes de abrir la línea.
+    kbd_flush();
+    irq = 0;
+    while (irq < 16) {
+        if (ioapic_rt_used[irq] != 0) { ioapic_pin_unmask(ioapic_rt_gsi[irq] - ioapic_gsi_base); }
+        irq = irq + 1;
+    }
+    return 0;
+}
+
+// Imprime una línea: `ioapic: active base=0x... id=N ver=0x.. max_redir=N
+// mode=ioapic` o `ioapic: unavailable (<causa>) mode=pic`. Devuelve el estado.
+fn ioapic_init() -> i64 {
+    let iflags: u64 = irq_save();
+    let old = lapic_cr3_in();
+    ioapic_state = ioapic_probe();
+    if (ioapic_state == IOAPIC_S_ON) { ioapic_activate(); }
+    lapic_cr3_out(old);
+    irq_restore(iflags);
+    if (ioapic_state == IOAPIC_S_ON) {
+        puts("ioapic: active base=");
+        put_hex(ioapic_base);
+        puts(" id=");
+        put_int(ioapic_id);
+        puts(" ver=");
+        ioapic_hex2(ioapic_ver);
+        puts(" max_redir=");
+        put_int(ioapic_max_redir);
+        puts(" mode=ioapic\n");
+    } else {
+        puts("ioapic: unavailable (");
+        puts(ioapic_state_name(ioapic_state));
+        puts(") mode=pic\n");
+    }
+    return ioapic_state;
+}
+
+// EOI de una IRQ externa. line 0..15; -1 un talón del maestro (vectores
+// 0x22..0x27 sin manejador), -2 uno del esclavo (0x28..0x2F).
+fn irq_eoi(line: i64) -> i64 {
+    if (ioapic_on != 0) {
+        if (line >= 0 && line < 16 && ioapic_rt_used[line] != 0) {
+            ioapic_cnt[line] = ioapic_cnt[line] + 1;
+            ioapic_irqs = ioapic_irqs + 1;
+        } else {
+            ioapic_stray = ioapic_stray + 1;
+        }
+        // EOI por el alias alto: está en todos los PML4, sin CR3 0x1000.
+        let eoi: *volatile u32 = (ioapic_lapic_va + 0xB0) as *volatile u32;
+        eoi[0] = 0;
+        return 0;
+    }
+    if (line >= 8 || line == 0 - 2) { outb(0xA0, 0x20); }
+    outb(0x20, 0x20);
+    return 0;
+}
+
+// Abre una línea que se arma tarde (IRQ PCI del e1000). 0 si quedó armada.
+// Modo ioapic: resuelve (ISO o PCI por defecto), programa y desenmascara.
+// Modo pic: la máscara del 8259 (y la cascada, IRQ2, si es del esclavo).
+fn irq_line_on(line: i64, vec: i64) -> i64 {
+    if (line < 0 || line > 15) { return 1; }
+    if (ioapic_on != 0) {
+        let iflags: u64 = irq_save();
+        let old = lapic_cr3_in();
+        let r = ioapic_resolve(line, vec, 1);
+        if (r == IOAPIC_R_OK) {
+            let pin = ioapic_rt_gsi[line] - ioapic_gsi_base;
+            ioapic_pin_prog(pin, vec, ioapic_rt_pol[line], ioapic_rt_trig[line], ioapic_dest);
+            ioapic_pin_unmask(pin);
+        }
+        lapic_cr3_out(old);
+        irq_restore(iflags);
+        if (r != IOAPIC_R_OK) { return 1; }
+        return 0;
+    }
+    let m = inb(0x21);
+    if (line < 8) {
+        outb(0x21, m & (~(1 << line)) & 255);
+    } else {
+        outb(0x21, m & (~4) & 255);
+        let s = inb(0xA1);
+        outb(0xA1, s & (~(1 << (line - 8))) & 255);
+    }
+    return 0;
+}
+
+fn irq_line_off(line: i64) -> i64 {
+    if (line < 0 || line > 15) { return 1; }
+    if (ioapic_on != 0) {
+        if (ioapic_rt_used[line] == 0) { return 0; }
+        let iflags: u64 = irq_save();
+        let old = lapic_cr3_in();
+        ioapic_pin_mask(ioapic_rt_gsi[line] - ioapic_gsi_base);
+        ioapic_rt_used[line] = 0;
+        lapic_cr3_out(old);
+        irq_restore(iflags);
+        return 0;
+    }
+    if (line < 8) {
+        outb(0x21, (inb(0x21) | (1 << line)) & 255);
+    } else {
+        outb(0xA1, (inb(0xA1) | (1 << (line - 8))) & 255);
+        outb(0x21, (inb(0x21) | 4) & 255);
+    }
+    return 0;
+}
+
+// Vector 0x24: COM1 (IRQ4). La UART corre por sondeo (IER = 0, console.lap),
+// así que no debería llegar nunca; si llega, se vacía la causa (IIR, LSR,
+// MSR) para que la línea baje, y EOI.
+interrupt fn irq_com1() {
+    inb(0x3FA);
+    inb(0x3FD);
+    inb(0x3FE);
+    irq_eoi(4);
+}
+
+fn ioapic_hex2(v: i64) -> i64 {
+    let digits: *u8 = "0123456789abcdef";
+    putc('0');
+    putc('x');
+    putc(digits[(v >> 4) & 15]);
+    putc(digits[v & 15]);
+    return 0;
+}
+
+// `ioapic`: estado, rutas leídas del hardware y contadores. Con argumentos:
+// `ioapic fail 1 args` y nada más.
+fn cmd_ioapic() -> i64 {
+    let i = 6;
+    while (i < line_len && line[i] == ' ') { i = i + 1; }
+    if (i < line_len) {
+        puts("ioapic fail ");
+        put_int(IOAPIC_E_ARGS);
+        puts(" args\n");
+        return IOAPIC_E_ARGS;
+    }
+    if (ioapic_state != IOAPIC_S_ON) {
+        puts("ioapic unavailable state=");
+        puts(ioapic_state_name(ioapic_state));
+        puts(" mode=pic pic_masked=0\n");
+        if (ioapic_state == IOAPIC_S_MAP) {
+            puts("ioapic map=");
+            puts(map_err_name(ioapic_map_err));
+            puts("\n");
+        }
+        if (ioapic_state == IOAPIC_S_GSI || ioapic_state == IOAPIC_S_CONFLICT) {
+            puts("ioapic bad irq=");
+            put_int(ioapic_bad_irq);
+            puts(" gsi=");
+            put_int(ioapic_bad_gsi);
+            puts("\n");
+        }
+        if (ioapic_state == IOAPIC_S_ISO) {
+            puts("ioapic bad iso=");
+            put_int(ioapic_bad_iso);
+            puts("\n");
+        }
+        if (ioapic_state == IOAPIC_S_ADDR) {
+            puts("ioapic bad base=");
+            put_hex(ioapic_base);
+            puts("\n");
+        }
+        return 0;
+    }
+    // Una foto de los registros con IF = 0 y CR3 0x1000.
+    let lo: [i64; 16];
+    let hi: [i64; 16];
+    let iflags: u64 = irq_save();
+    let old = lapic_cr3_in();
+    let id = (ioapic_rd(0x00) >> 24) & 0x0F;
+    let ver = ioapic_rd(0x01);
+    let lint0 = lapic_rd(0x350);
+    let m1 = inb(0x21) & 0xFF;
+    let m2 = inb(0xA1) & 0xFF;
+    let q = 0;
+    while (q < 16) {
+        lo[q] = 0;
+        hi[q] = 0;
+        if (ioapic_rt_used[q] != 0) {
+            lo[q] = ioapic_rte_lo(ioapic_rt_gsi[q] - ioapic_gsi_base);
+            hi[q] = ioapic_rte_hi(ioapic_rt_gsi[q] - ioapic_gsi_base);
+        }
+        q = q + 1;
+    }
+    lapic_cr3_out(old);
+    irq_restore(iflags);
+    let pm = 0;
+    if (m1 == 0xFF && m2 == 0xFF) { pm = 1; }
+    puts("ioapic active base=");
+    put_hex(ioapic_base);
+    puts(" id=");
+    put_int(id);
+    puts(" ver=");
+    ioapic_hex2(ver & 0xFF);
+    puts(" gsi_base=");
+    put_int(ioapic_gsi_base);
+    puts(" max_redir=");
+    put_int((ver >> 16) & 0xFF);
+    puts(" pic_masked=");
+    put_int(pm);
+    puts(" mode=ioapic\n");
+    puts("ioapic madt_id=");
+    put_int(ioapic_madt_id);
+    puts(" entries=");
+    put_int(((ver >> 16) & 0xFF) + 1);
+    puts(" isos=");
+    put_int(ioapic_niso);
+    puts(" dest=");
+    put_int(ioapic_dest);
+    puts(" lint0=");
+    if ((lint0 & 0x10000) != 0) { puts("masked"); } else { puts("unmasked"); }
+    puts(" pic=");
+    ioapic_hex2(m1);
+    puts("/");
+    ioapic_hex2(m2);
+    puts("\n");
+    q = 0;
+    while (q < 16) {
+        if (ioapic_rt_used[q] != 0) {
+            let l = lo[q];
+            puts("ioapic route irq=");
+            put_int(q);
+            puts(" gsi=");
+            put_int(ioapic_rt_gsi[q]);
+            puts(" vec=");
+            ioapic_hex2(l & 0xFF);
+            puts(" pol=");
+            if ((l & 0x2000) != 0) { puts("low"); } else { puts("high"); }
+            puts(" trig=");
+            if ((l & 0x8000) != 0) { puts("level"); } else { puts("edge"); }
+            puts(" dest=");
+            put_int((hi[q] >> 24) & 0xFF);
+            puts(" masked=");
+            if ((l & 0x10000) != 0) { puts("1"); } else { puts("0"); }
+            puts(" src=");
+            if (ioapic_rt_iso[q] != 0) { puts("iso"); } else { puts("default"); }
+            puts(" count=");
+            put_int(ioapic_cnt[q]);
+            puts("\n");
+        }
+        q = q + 1;
+    }
+    puts("ioapic irqs=");
+    put_int(ioapic_irqs);
+    puts(" stray=");
+    put_int(ioapic_stray);
+    puts(" lapic_ticks=");
+    put_int(lapic_ticks);
+    puts(" pit_ticks=");
+    put_int(ticks);
+    puts("\n");
+    return 0;
+}

@@ -1,3 +1,51 @@
+# IOAPIC-01: I/O APIC con ISO, IRQ externas al LAPIC y 8259 enmascarado
+
+Rama `ioapic-01`, desde `d659d66` (main, PR 105: ACPI-01). Sin push ni PR.
+Pin de Copihue sin cambios (`COPIHUE_COMMIT ?= v0.45.47`). Sin Python: kernel
+en Copihue, prueba en bash. Un archivo fuente nuevo,
+`src/kernel/copihue/ioapic.lap` (33 `.lap` versionados en
+`src/kernel/copihue`), importado después de `acpi.lap`; cambios en `idt.lap`,
+`keyboard.lap`, `net.lap`, `kernel.lap` y `shell.lap`. Detalle en
+`docs/ioapic.md`.
+
+## Qué hay
+
+- **IRQ que usa el kernel** (inspección): PIT IRQ0 (vector `0x20`,
+  planificador y `ticks`), teclado IRQ1 (`0x21`) y la línea PCI del e1000
+  (`0x20 + línea`, IRQ 11 en QEMU pc). COM1 va por sondeo (IER = 0) y el
+  disco también (ATA con nIEN, AHCI y NVMe por sondeo). Antes: 8259 con
+  máscara `0xFC`/`0xFF`, EOI al 8259 en cada manejador y el LAPIC en
+  virtual wire (LINT0 ExtINT).
+- **`ioapic_init`**: valida sin tocar hardware, mapea `0xfec00000` en
+  `0x3FFFE000` (`PCD|PWT|NX|W`), lee `IOAPICID`/`IOAPICVER` (`max_redir=23`),
+  resuelve las ISO y recién entonces enmascara las 24 entradas, programa
+  IRQ0 -> GSI 2 -> `0x20`, IRQ1 -> GSI 1 -> `0x21`, IRQ4 -> GSI 4 -> `0x24`
+  (destino: LAPIC ID del BSP), enmascara LINT0 y el 8259 (`0xFF`/`0xFF`).
+- **PIT en modo 2** al activar el I/O APIC (mismo divisor): con el modo 3
+  el GSI 2 de QEMU daba 200 Hz y httpd cortaba a los 2 s su plazo de 5 s.
+- **EOI**: `irq_eoi(línea)`; al LAPIC (CR3 `0x1000`) en modo ioapic, al 8259
+  en modo pic. El e1000 arma su ruta en `net up` (`irq_line_on`, por nivel
+  según su ISO) y la quita en `net down`.
+- **Fallback** `mode=pic`, una causa por estado: `noacpi`, `nolapic`,
+  `noioapic`, `badaddr`, `nomap`, `badver`, `badgsi`, `badiso`, `conflict`.
+  Ninguna entrada de redirección se escribe si algo falla.
+- **Comando** `ioapic`: `ioapic active base=0xfec00000 id=0 ver=0x20
+  gsi_base=0 max_redir=23 pic_masked=1 mode=ioapic`, una línea por ruta (IRQ,
+  GSI, vector, polaridad, disparo, destino, máscara, origen, cuenta) y los
+  contadores; `ioapic foo` da `ioapic fail 1 args`. `irqs` agrega
+  `ioapic_irqs`.
+
+## `tests/qemu_ioapic01_test.sh`
+
+`make qemu-ioapic01-test`, también en `make qemu-test`. BIOS (10 `ok`), BIOS
+con `-machine pc,acpi=off` (1 `ok`: modo pic, teclado, PIT y `net irq ok` por
+el 8259) y UEFI (9 `ok`); sin OVMF falla salvo `IOAPIC01_NO_UEFI=1`. Contra
+`d659d66` falla (salida 1) en el primer paso: `docs/ioapic01-vs-base-d659d66.log`.
+
+`make qemu-test` completo (BIOS y UEFI con OVMF de Homebrew, `/usr/sbin` en el
+PATH): **@OK@ `ok`**, 0 `FAIL`, 0 `SKIP`, salida 0. `kernel.bin` 1222949 B
+(antes 1209745), fin de imagen `0x64da78` (antes `0x64aa78`).
+
 # ACPI-01: RSDP, RSDT/XSDT y MADT por BIOS y por UEFI
 
 Rama `acpi-01`, desde `25745ba` (main, PR 102: APIC-01). Sin push ni PR.

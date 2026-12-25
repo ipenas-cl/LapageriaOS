@@ -93,7 +93,7 @@ interrupt fn irq_kbd() {
     kbd_irqs = kbd_irqs + 1;
     if (tr_en[11] != 0) { trace_hit(11, proc_pid[cur_i], sc, 0); }
     kbd_on_scancode(sc);
-    outb(0x20, 0x20);
+    irq_eoi(1);
 }
 
 // Drop bytes left by the firmware, before IRQ1 is unmasked.

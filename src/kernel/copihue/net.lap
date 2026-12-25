@@ -499,8 +499,9 @@ interrupt fn irq_net() {
         }
         net_cr3_out(old);
     }
-    if (net_irq >= 8) { outb(0xA0, 0x20); }
-    outb(0x20, 0x20);
+    // IOAPIC-01: 8259 o LAPIC según el modo; con el I/O APIC la ruta es por
+    // nivel y el EOI del LAPIC baja Remote IRR (ICR ya se leyó).
+    irq_eoi(net_irq);
 }
 
 // Línea que el firmware dejó en PCI 0x3C. 0, 2 (cascada) o más de 15 no
@@ -511,13 +512,12 @@ fn net_irq_setup() -> i64 {
     if (line < 1 || line > 15 || line == 2) { return 1; }
     net_irq = line;
     set_gate(32 + line, &irq_net);
-    let m = inb(0x21);
-    if (line < 8) {
-        outb(0x21, m & (~(1 << line)) & 255);
-    } else {
-        outb(0x21, m & (~4) & 255);
-        let s = inb(0xA1);
-        outb(0xA1, s & (~(1 << (line - 8))) & 255);
+    // IOAPIC-01: máscara del 8259 o ruta del I/O APIC (ioapic.lap). Sin
+    // ruta posible (GSI fuera de rango o en conflicto) se queda en sondeo.
+    if (irq_line_on(line, 32 + line) != 0) {
+        if (line < 8) { set_gate(32 + line, &irq_master); } else { set_gate(32 + line, &irq_slave); }
+        net_irq = 0;
+        return 1;
     }
     e_wr(0xC4, 0);
     e_wr(0xD8, 0xFFFFFFFF);
@@ -532,12 +532,10 @@ fn net_irq_off() -> i64 {
     if (net_irq == 0) { return 0; }
     let line = net_irq;
     net_irq_on = 0;
+    irq_line_off(line);
     if (line < 8) {
-        outb(0x21, (inb(0x21) | (1 << line)) & 255);
         set_gate(32 + line, &irq_master);
     } else {
-        outb(0xA1, (inb(0xA1) | (1 << (line - 8))) & 255);
-        outb(0x21, (inb(0x21) | 4) & 255);
         set_gate(32 + line, &irq_slave);
     }
     net_irq = 0;

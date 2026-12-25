@@ -22,6 +22,7 @@ import "vm.lap";
 import "idt.lap";
 import "apic.lap";
 import "acpi.lap";
+import "ioapic.lap";
 import "ata.lap";
 import "blk.lap";
 import "fs.lap";
@@ -92,6 +93,10 @@ fn kmain() -> i64 {
     apic_init();
     // ACPI-01: RSDP, RSDT/XSDT y MADT (acpi.lap). Solo lee y guarda.
     acpi_init();
+    // IOAPIC-01: el I/O APIC de la MADT toma las IRQ externas (PIT por la ISO
+    // al GSI 2, teclado, COM1, red) y el 8259 queda enmascarado (ioapic.lap).
+    // Sin I/O APIC válido, modo pic: todo sigue como estaba.
+    ioapic_init();
     // ZONA-PERSIST-01: zonas guardadas en /etc/zonas (zpersist.lap).
     zp_autoload();
     shell_run();

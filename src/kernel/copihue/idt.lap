@@ -310,7 +310,8 @@ interrupt fn exc31(frame: *InterruptFrame) { user_exc(31, 0, 0, frame.rip, frame
 
 interrupt fn irq_timer(frame: *InterruptFrame) {
     ticks = ticks + 1;
-    outb(0x20, 0x20);
+    // IOAPIC-01: EOI del 8259 o del LAPIC según el modo (ioapic.lap).
+    irq_eoi(0);
     // IRQ0 no trae error code. El epílogo relee `frame`: apuntarlo al
     // otro saved_ksp + 120 reanuda ese proceso. No se nombra rbp.
     // pit: una muestra por tick mientras está prendida.
@@ -340,12 +341,11 @@ interrupt fn irq_timer(frame: *InterruptFrame) {
 
 // Masked lines, and the spurious IRQ7 the PIC can raise on its own.
 interrupt fn irq_master() {
-    outb(0x20, 0x20);
+    irq_eoi(0 - 1);
 }
 
 interrupt fn irq_slave() {
-    outb(0xA0, 0x20);
-    outb(0x20, 0x20);
+    irq_eoi(0 - 2);
 }
 
 fn set_gate(n: i64, handler: i64) -> i64 {
@@ -433,6 +433,9 @@ fn idt_init() -> i64 {
     let i = 34;
     while (i < 40) { set_gate(i, &irq_master); i = i + 1; }
     while (i < 48) { set_gate(i, &irq_slave); i = i + 1; }
+    // IOAPIC-01: COM1 (IRQ4, vector 0x24). Enmascarada en el 8259 y, con el
+    // I/O APIC, enrutada; la UART va por sondeo (IER = 0).
+    set_gate(36, &irq_com1);
     let idtr: DescPtr;
     set_gate(LAPIC_VEC_TIMER, &irq_lapic_timer);
     set_gate(LAPIC_VEC_SPUR, &irq_lapic_spurious);

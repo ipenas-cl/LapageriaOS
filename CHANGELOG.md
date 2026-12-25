@@ -6,6 +6,47 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+IOAPIC-01, el I/O APIC de la MADT toma las IRQ externas y el 8259 queda
+enmascarado, desde `d659d66` (PR 105, ACPI-01). Pin de Copihue sin cambios
+(v0.45.47). Un archivo fuente nuevo, `src/kernel/copihue/ioapic.lap` (33
+`.lap` versionados en `src/kernel/copihue`), importado después de `acpi.lap`
+y en `COPIHUE_KERNEL_SRC`; cambios en `idt.lap`, `keyboard.lap`, `net.lap`,
+`kernel.lap` y `shell.lap`. docs/ioapic.md.
+
+- `ioapic_init` (después de `acpi_init`): valida sin tocar hardware (ACPI ok,
+  LAPIC activo, I/O APIC con GSI base 0, dirección, ISO completas y bien
+  formadas), mapea la página en `0x3FFFE000` (`PCD|PWT|NX|W`, sin usuario),
+  lee `IOAPICID` e `IOAPICVER` (QEMU: id 0, versión `0x20`, `max_redir=23`)
+  y resuelve las rutas. Solo entonces enmascara las 24 entradas, programa
+  IRQ0 -> GSI 2 (ISO) -> `0x20`, IRQ1 -> `0x21` e IRQ4 -> `0x24` al LAPIC ID
+  del BSP, enmascara LINT0 y el 8259 (`0xFF`/`0xFF`) y abre las rutas.
+- PIT en modo 2 (generador de tasa) al activar el I/O APIC: con la onda
+  cuadrada (modo 3) el GSI 2 de QEMU daba 200 Hz y el plazo de 5 s de httpd
+  vencía a los 2 s (`qemu_http_test.sh`); la prueba nueva lo mide contra el
+  timer del LAPIC y contra el reloj. En modo pic el PIT no cambia.
+- Orden del apagado del 8259: máscara `0xFF`/`0xFF`, EOI y después LINT0;
+  al revés, una IRQ0 pendiente con LINT0 ya cerrado hacía que QEMU (TCG)
+  entregara una interrupción sin vector (`#GP err=0xfffffffa` al arrancar).
+- Fallback `mode=pic` con una causa por estado: `noacpi`, `nolapic`,
+  `noioapic`, `badaddr`, `nomap`, `badver`, `badgsi`, `badiso`, `conflict`;
+  ninguna entrada de redirección se escribe y el 8259 sigue como antes.
+- EOI: `irq_eoi(línea)` en `irq_timer`, `irq_kbd`, `irq_net`, `irq_com1` y
+  los talones; LAPIC (con CR3 `0x1000`) en modo ioapic, 8259 en modo pic.
+  El e1000 arma su línea PCI con `irq_line_on`/`irq_line_off` (BIOS: IRQ 11,
+  ISO por nivel).
+- Shell: `ioapic` (estado, rutas leídas del hardware, contadores; permitido
+  con zonas en segundo plano; `ioapic foo` da `ioapic fail 1 args`) e
+  `ioapic_irqs` en `irqs`.
+- Prueba: `tests/qemu_ioapic01_test.sh` (`make qemu-ioapic01-test`, en `make
+  qemu-test`): BIOS (10 `ok`), BIOS sin ACPI (1 `ok`, modo pic) y UEFI
+  (9 `ok`), `PASS qemu_ioapic01_test (BIOS, BIOS sin ACPI y UEFI)`. Contra
+  `d659d66` falla (salida 1) en el primer paso:
+  docs/ioapic01-vs-base-d659d66.log. `make qemu-test` completo: **@
+  `ok`**, 0 `FAIL`, 0 `SKIP`, salida 0.
+  `kernel.bin` 1222949 B (antes 1209745), `.bss` 1190520 B (igual), fin de
+  imagen `0x64da78` (antes `0x64aa78`), `stage2.bin` 2566 B, `boot.bin` 512 B,
+  `loader.bin` 8506 B, `lapageriaos.img` 4198912 B.
+
 ACPI-01, parser ACPI (RSDP, RSDT/XSDT y MADT) por BIOS y por UEFI, desde
 `25745ba` (PR 102, APIC-01). Pin de Copihue sin cambios (v0.45.47). Un archivo
 fuente nuevo, `src/kernel/copihue/acpi.lap` (31 `.lap` versionados en

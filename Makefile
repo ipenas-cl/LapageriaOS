@@ -33,6 +33,7 @@
 #   qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh, ZONA-SVC-01).
 #   qemu-apic01-test  Solo el Local APIC, el timer del LAPIC calibrado y `apic`, BIOS y UEFI (tests/qemu_apic01_test.sh, APIC-01).
 #   qemu-acpi01-test  Solo el parser ACPI (RSDP, RSDT/XSDT, MADT) y `acpi`/`acpitest`, BIOS -smp 1/2 y UEFI -smp 2 (tests/qemu_acpi01_test.sh, ACPI-01).
+#   qemu-ioapic01-test  Solo el I/O APIC (ISO, rutas, 8259 enmascarado, fallback pic) y `ioapic`, BIOS, BIOS sin ACPI y UEFI (tests/qemu_ioapic01_test.sh, IOAPIC-01).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
@@ -192,6 +193,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/idt.lap \
                      $(KERNEL_SRC)/copihue/apic.lap \
                      $(KERNEL_SRC)/copihue/acpi.lap \
+                     $(KERNEL_SRC)/copihue/ioapic.lap \
                      $(KERNEL_SRC)/copihue/ata.lap \
                      $(KERNEL_SRC)/copihue/blk.lap \
                      $(KERNEL_SRC)/copihue/fs.lap \
@@ -212,7 +214,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-test qemu-apic01-test qemu-acpi01-test qemu-shell-test qemu-vm-test mkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-http02-test qemu-http03-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-fs04-test qemu-fs05-test qemu-fs06-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-test qemu-apic01-test qemu-acpi01-test qemu-ioapic01-test qemu-shell-test qemu-vm-test mkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-http02-test qemu-http03-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-fs04-test qemu-fs05-test qemu-fs06-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -896,6 +898,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red05_test.sh $(OS_IMAGE)
 	$(MAKE) qemu-apic01-test
 	$(MAKE) qemu-acpi01-test
+	$(MAKE) qemu-ioapic01-test
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -983,6 +986,13 @@ qemu-apic01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
 .PHONY: qemu-acpi01-test
 qemu-acpi01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
 	$(TESTS_DIR)/qemu_acpi01_test.sh $(OS_IMAGE) $(UEFI_ESP)
+
+# IOAPIC-01: el I/O APIC de la MADT con las ISO, las IRQ externas (PIT, teclado,
+# COM1, e1000) al LAPIC del BSP y el 8259 enmascarado; el comando `ioapic`; y el
+# modo pic sin ACPI (tests/qemu_ioapic01_test.sh). Sin OVMF falla.
+.PHONY: qemu-ioapic01-test
+qemu-ioapic01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
+	$(TESTS_DIR)/qemu_ioapic01_test.sh $(OS_IMAGE) $(UEFI_ESP)
 
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
@@ -1217,6 +1227,7 @@ help:
 	@echo "  make qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh)."
 	@echo "  make qemu-apic01-test  Solo el Local APIC, el timer del LAPIC calibrado y apic, BIOS y UEFI (tests/qemu_apic01_test.sh)."
 	@echo "  make qemu-acpi01-test  Solo el parser ACPI (RSDP, RSDT/XSDT, MADT), acpi y acpitest, BIOS -smp 1/2 y UEFI -smp 2 (tests/qemu_acpi01_test.sh)."
+	@echo "  make qemu-ioapic01-test  Solo el I/O APIC, las ISO, el 8259 enmascarado y ioapic, BIOS, BIOS sin ACPI y UEFI (tests/qemu_ioapic01_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh)."
