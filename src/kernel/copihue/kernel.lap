@@ -19,6 +19,7 @@ import "lock.lap";
 import "nx.lap";
 import "hh.lap";
 import "vm.lap";
+import "memsec.lap";
 import "idt.lap";
 import "apic.lap";
 import "acpi.lap";

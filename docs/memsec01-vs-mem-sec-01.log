@@ -1,0 +1,23 @@
+# tests/qemu_memsec01_test.sh en mem-sec-01 (make qemu-memsec01-test, BIOS y UEFI con OVMF), con el guion reparado. Salida: 0.
+tests/qemu_memsec01_test.sh build/lapageriaos.img build/uefi/esp
+ok   [bios] arranque: nx efer on, nx wp on, hh on (NXE, WP y W^X del kernel en nx_init)
+ok   [bios] memsec: nxe=1 wp=1 wx=on, contadores en 0, kernel text rx / data, bss, pila rw+nx, kguard=24/24, 0 hojas W+X
+ok   [bios] memsec foo -> fail 2 unknown; argumento de más -> fail 1 args; solo espacios no es argumento
+ok   [bios] memsec test-wx-map: map_in W+X y protect_in a W+X -> MAP_E_WX (wx), sin hoja; wx_map_denied=2
+ok   [bios] fs format y memsec plant: msnx, mswx, msguard y msmap en el disco
+ok   [bios] (a) msnx ejecuta su pila: #PF err=0x15 (p user fetch) en 0x412xxx, kind=nx, muere solo él; nx_faults=1
+ok   [bios] (b) mswx escribe su .text: #PF err=0x07 (p write user) en 0x400000, kind=wx; wx_faults=1
+ok   [bios] (c) msguard: hijo de fork y padre desbordan hasta la guarda 0x411xxx (err=0x06), kind=guard, cada uno muere solo (hijo pid 9; wait da 270); guard_faults=2
+ok   [bios] (d) msmap: mem_map W+X -> -90 (MMAP_E_WX, wx_map_denied=3), guarda -91, rango -92, prot -95, RW ok, repetida -93, RX ok
+ok   [bios] tras las violaciones: echo, PIT (769 -> 814), nx (audit wx=0, +2 nx de sus procesos), fs ls; sin kernel halted ni #DF; nx=3 wx=1 guard=2 map=3 other=0
+ok   [uefi] arranque: nx efer on, nx wp on, hh on (NXE, WP y W^X del kernel en nx_init)
+ok   [uefi] memsec: nxe=1 wp=1 wx=on, contadores en 0, kernel text rx / data, bss, pila rw+nx, kguard=24/24, 0 hojas W+X
+ok   [uefi] memsec foo -> fail 2 unknown; argumento de más -> fail 1 args; solo espacios no es argumento
+ok   [uefi] memsec test-wx-map: map_in W+X y protect_in a W+X -> MAP_E_WX (wx), sin hoja; wx_map_denied=2
+ok   [uefi] fs format y memsec plant: msnx, mswx, msguard y msmap en el disco
+ok   [uefi] (a) msnx ejecuta su pila: #PF err=0x15 (p user fetch) en 0x412xxx, kind=nx, muere solo él; nx_faults=1
+ok   [uefi] (b) mswx escribe su .text: #PF err=0x07 (p write user) en 0x400000, kind=wx; wx_faults=1
+ok   [uefi] (c) msguard: hijo de fork y padre desbordan hasta la guarda 0x411xxx (err=0x06), kind=guard, cada uno muere solo (hijo pid 9; wait da 270); guard_faults=2
+ok   [uefi] (d) msmap: mem_map W+X -> -90 (MMAP_E_WX, wx_map_denied=3), guarda -91, rango -92, prot -95, RW ok, repetida -93, RX ok
+ok   [uefi] tras las violaciones: echo, PIT (756 -> 803), nx (audit wx=0, +2 nx de sus procesos), fs ls; sin kernel halted ni #DF; nx=3 wx=1 guard=2 map=3 other=0
+PASS qemu_memsec01_test (BIOS y UEFI)

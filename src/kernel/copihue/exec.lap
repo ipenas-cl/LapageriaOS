@@ -462,9 +462,7 @@ fn exec_build(pi: i64, s: i64) -> i64 {
         forge(pi, ex_ent[s], 0x413000, 0x202);
         return 1;
     }
-    build_guard = 1;
     let ok = build_proc(pi, code, ex_sz[s], 0);
-    build_guard = 0;
     if (ok == 0) { return 0; }
     proc_lbuf[pi] = 1;
     forge(pi, ex_ent[s], 0x410000, 0x202);

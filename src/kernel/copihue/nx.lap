@@ -230,7 +230,13 @@ fn hh_retire() -> i64 {
 fn nx_init() -> i64 {
     let iflags: u64 = irq_save();
     if (nx_cpu_ok() == 0) {
+        // MEM-SEC-01: sin NX en la CPU no hay EFER.NXE ni W^X (memsec dice
+        // nxe=0 wx=off cpu_nx=0), pero CR0.WP igual se prende: el kernel
+        // tampoco escribe páginas de solo lectura (las tablas de usuario).
         puts("nx fail cpuid\n");
+        let wp0 = 1;
+        wp0 = wp0 << 16;
+        write_cr0(read_cr0() | wp0);
         irq_restore(iflags);
         return 0;
     }
@@ -243,6 +249,8 @@ fn nx_init() -> i64 {
         return 0;
     }
     puts("nx efer on\n");
+    // MEM-SEC-01: desde aquí el mapeador niega toda hoja W+X (wx_check).
+    wx_strict = 1;
     if (nx_split() == 0) {
         puts("nx fail split\n");
         irq_restore(iflags);

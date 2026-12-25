@@ -125,7 +125,7 @@ siguen desde `0x402000` (los programas que existen y los 16 ataques de
 `zatk` no cambian: las direcciones que usan son las mismas). Lo que se mueve
 es la pila: `0x40F000`..`0x410000`, con `0x40E000` sin mapa debajo. `build_proc`
 la arma cuando `exec_build` pone `build_guard`; desde EX-05 también las demos del kernel (`hh`, `nx` y
-`sched` con `build_proc_g`, y `user` a mano), que antes seguían con la distribución vieja; `proc_stk[pi]` guarda su base.
+`sched` con `build_proc_g`, y `user` a mano), que antes seguían con la distribución vieja; `proc_stk[pi]` guarda su base. MEM-SEC-01: `build_guard` ya no existe, `legacy_fill` arma la guarda siempre y `proc_guard[pi]` guarda su dirección (`0x40E000` en un AXE1, `0x411000` en un AXE2) para clasificar el `#PF` y negar que se mapee (ver [memsec.md](memsec.md)).
 
 - El primer acceso de la pila a la guarda es un `#PF` en anillo 3 (`err=0x6`
   al escribir): el kernel mata solo a ese proceso y devuelve sus páginas.

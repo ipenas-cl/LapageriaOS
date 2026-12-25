@@ -1,0 +1,151 @@
+// MEM-SEC-01 (c): desbordar la pila hasta la guarda, en el hijo de un fork y en
+// el padre. Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o msguard.axe msguard.lap
+//
+// `memsec plant` lo escribe en la raíz como msguard. La pila de un AXE2 es una
+// página (0x412000..0x413000) y debajo está la guarda 0x411000, sin hoja.
+//
+//   1. `msguard go` y fork (syscall 29). El hijo dice `msguard child` y baja
+//      por la pila con una recursión de marcos de 256 bytes hasta tocar la
+//      guarda: #PF de escritura, no presente, anillo 3 (err 0x06) con CR2 en
+//      0x411000..0x411FFF. Muere él solo (guard_faults + 1): la guarda está
+//      también en el espacio del hijo (fork no copia hojas que no existen).
+//   2. El padre sigue vivo: wait (syscall 31) por el hijo y dice
+//      `msguard parent child=<pid> code=<código>` (270 = muerto por el vector
+//      14, EXIT_KILLED + 14).
+//   3. El padre desborda su propia pila del mismo modo (guard_faults + 1).
+//
+// Si alguna recursión no cae en la guarda (vuelve de 4096 niveles), dice
+// `msguard survived` y sale con 1.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn w_msguard() {
+    emit('m');
+    emit('s');
+    emit('g');
+    emit('u');
+    emit('a');
+    emit('r');
+    emit('d');
+    emit(' ');
+}
+
+// Cada nivel escribe su arreglo (256 bytes) antes de bajar: el primer byte que
+// cae debajo de 0x412000 es una escritura en la guarda.
+fn deep(n: i64) -> i64 {
+    let pad: [u8; 256];
+    let i: i64 = 0;
+    while (i < 256) {
+        pad[i] = (n + i) as u8;
+        i = i + 64;
+    }
+    if (n >= 4096) { return pad[0]; }
+    return deep(n + 1) + pad[64];
+}
+
+fn survived() -> i64 {
+    w_msguard();
+    emit('s');
+    emit('u');
+    emit('r');
+    emit('v');
+    emit('i');
+    emit('v');
+    emit('e');
+    emit('d');
+    emit(10);
+    return 1;
+}
+
+fn msguard_main() -> i64 {
+    w_msguard();
+    emit('g');
+    emit('o');
+    emit(10);
+    let c: i64 = syscall(29);
+    if (c == 0) {
+        w_msguard();
+        emit('c');
+        emit('h');
+        emit('i');
+        emit('l');
+        emit('d');
+        emit(10);
+        deep(0);
+        return survived();
+    }
+    if (c < 0) {
+        w_msguard();
+        emit('f');
+        emit('o');
+        emit('r');
+        emit('k');
+        emit('=');
+        put_num(c);
+        emit(10);
+        return 2;
+    }
+    let (w, code) = syscall2(31, c, 0);
+    w_msguard();
+    emit('p');
+    emit('a');
+    emit('r');
+    emit('e');
+    emit('n');
+    emit('t');
+    emit(' ');
+    emit('c');
+    emit('h');
+    emit('i');
+    emit('l');
+    emit('d');
+    emit('=');
+    put_num(w);
+    emit(' ');
+    emit('c');
+    emit('o');
+    emit('d');
+    emit('e');
+    emit('=');
+    put_num(code);
+    emit(10);
+    deep(0);
+    return survived();
+}
+
+naked fn _start() {
+    msguard_main();
+    rdi = rax;
+    rax = 5;
+    syscall();
+    hlt();
+}

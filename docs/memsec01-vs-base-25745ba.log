@@ -1,0 +1,28 @@
+# tests/qemu_memsec01_test.sh (reparado) contra la base 25745ba (compilada en un worktree temporal con Copihue v0.45.47, borrado después). Salida: 1.
+ok   [bios] arranque: nx efer on, nx wp on, hh on (NXE, WP y W^X del kernel en nx_init)
+FAIL: [bios] falta la línea 'memsec nxe=1 wp=1 wx=on cpu_nx=1' (memsec|unknown command: memsec (try 'help')|lapageria> )
+--- serial (últimas 40 líneas) ---
+LapageriaOS 0.8 (x86-64)
+Kernel in Copihue: VGA/COM1, IDT, PIT 100 Hz, PS/2, sched.
+Type 'help' for commands.
+
+e820 n=7
+e820[0] type=1 base=0x0000000000000000 len=0x000000000009fc00 acpi=1
+e820[1] type=2 base=0x000000000009fc00 len=0x0000000000000400 acpi=1
+e820[2] type=2 base=0x00000000000f0000 len=0x0000000000010000 acpi=1
+e820[3] type=1 base=0x0000000000100000 len=0x0000000007ee0000 acpi=1
+e820[4] type=2 base=0x0000000007fe0000 len=0x0000000000020000 acpi=1
+e820[5] type=2 base=0x00000000fffc0000 len=0x0000000000040000 acpi=1
+e820[6] type=2 base=0x000000fd00000000 len=0x0000000300000000 acpi=1
+pmm free=31456 base=0x0000000000100000 end=0x0000000007fe0000
+gdt load
+gdt ok
+nx efer on
+nx wp on
+hh on text=0xffffffff80400000
+timer: ticks=100
+timer: ticks=200
+apic: lapic active base=0xfee00000 id=0 init_cnt=623275
+lapageria> memsec
+unknown command: memsec (try 'help')
+lapageria> 

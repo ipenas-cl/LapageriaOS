@@ -32,6 +32,7 @@
 #   qemu-smf01-test  Solo la supervisión y el reinicio automático de zonas (SMF-01), con reinicio (tests/qemu_smf01_test.sh).
 #   qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh, ZONA-SVC-01).
 #   qemu-apic01-test  Solo el Local APIC, el timer del LAPIC calibrado y `apic`, BIOS y UEFI (tests/qemu_apic01_test.sh, APIC-01).
+#   qemu-memsec01-test  Solo NXE, WP, W^X estricto, guardas, #PF clasificado y `memsec`, BIOS y UEFI (tests/qemu_memsec01_test.sh, MEM-SEC-01).
 #   qemu-acpi01-test  Solo el parser ACPI (RSDP, RSDT/XSDT, MADT) y `acpi`/`acpitest`, BIOS -smp 1/2 y UEFI -smp 2 (tests/qemu_acpi01_test.sh, ACPI-01).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
@@ -189,6 +190,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/nx.lap \
                      $(KERNEL_SRC)/copihue/hh.lap \
                      $(KERNEL_SRC)/copihue/vm.lap \
+                     $(KERNEL_SRC)/copihue/memsec.lap \
                      $(KERNEL_SRC)/copihue/idt.lap \
                      $(KERNEL_SRC)/copihue/apic.lap \
                      $(KERNEL_SRC)/copihue/acpi.lap \
@@ -475,6 +477,19 @@ $(FALLA_IMG): src/user/falla.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 	scripts/chksizes.sh $(BUILD_DIR)/falla.sizes entry=0x400000 data=0 bss=0
 	scripts/mkaxe.sh -a $(FALLA_AXE) $@ falla_fill
 
+# MEM-SEC-01: pruebas de W^X y guardas desde anillo 3 (AXE2 del compilador).
+# msnx ejecuta su pila, mswx escribe su .text, msguard desborda la pila hasta
+# la guarda (hijo de fork y padre) y msmap pide W+X y la guarda al mapeador
+# (syscall 36). `memsec plant` los escribe en la raíz; tests/qemu_memsec01_test.sh
+# los corre. Texto de una página, sin datos ni bss.
+MEMSEC_PROGS = msnx mswx msguard msmap
+MEMSEC_IMGS = $(patsubst %,$(BUILD_DIR)/%_img.lap,$(MEMSEC_PROGS))
+
+$(BUILD_DIR)/ms%_img.lap: src/user/ms%.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(BUILD_DIR)/ms$*.axe $< > $(BUILD_DIR)/ms$*.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/ms$*.sizes entry=0x400000 data=0 bss=0 text_bytes=4096 memsize=4096
+	scripts/mkaxe.sh -a $(BUILD_DIR)/ms$*.axe $@ ms$*_fill
+
 # COW-01: cow (copia en escritura tras fork en la zona global: refcount,
 # escrituras de anillo 3 y de anillo 0, fork múltiple y anidado, sin fugas) y
 # cowq (la cuota de la zona al copiar). AXE2 del compilador. `fork plant` los
@@ -755,7 +770,8 @@ USER_IMG_SRCS = \
 	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) $(ZECO_IMG) \
 	$(ZPGET_IMG) $(UDPECO_IMG) $(UDPDOS_IMG) $(UDPWAIT_IMG) $(TCPECO_IMG) $(TCPCLI_IMG) \
 	$(TCPMULTI_IMG) $(TCPHOG_IMG) $(TCPSND_IMG) $(HTTPD_IMG) $(TRAZA_IMG) $(DTZ_IMG) \
-	$(DAG_IMG) $(RSRV_IMG) $(RUDP_IMG) $(RCICLO_IMG) $(RZONA_IMG) $(RSALTA_IMG)
+	$(DAG_IMG) $(RSRV_IMG) $(RUDP_IMG) $(RCICLO_IMG) $(RZONA_IMG) $(RSALTA_IMG) \
+	$(MEMSEC_IMGS)
 
 $(USER_IMGS): $(USER_IMG_SRCS) | $(BUILD_DIR)
 	cat $(USER_IMG_SRCS) > $@.tmp && mv $@.tmp $@
@@ -895,6 +911,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_obs02_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red05_test.sh $(OS_IMAGE)
 	$(MAKE) qemu-apic01-test
+	$(MAKE) qemu-memsec01-test
 	$(MAKE) qemu-acpi01-test
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
@@ -976,6 +993,11 @@ qemu-zonasvc01-test: $(OS_IMAGE)
 qemu-apic01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
 	$(TESTS_DIR)/qemu_apic01_test.sh $(OS_IMAGE) $(UEFI_ESP)
 
+# MEM-SEC-01: EFER.NXE, CR0.WP, W^X estricto, guardas de pila, clasificación del
+# #PF y `memsec`, por BIOS y por UEFI (tests/qemu_memsec01_test.sh). Sin OVMF falla.
+.PHONY: qemu-memsec01-test
+qemu-memsec01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
+	$(TESTS_DIR)/qemu_memsec01_test.sh $(OS_IMAGE) $(UEFI_ESP)
 # ACPI-01: RSDP (EBDA/ROM por BIOS, ConfigurationTable por UEFI vía bootinfo),
 # RSDT/XSDT y MADT, el comando `acpi` y los casos de error de `acpitest`, por
 # BIOS con -smp 1 y -smp 2 y por UEFI con -smp 2 (tests/qemu_acpi01_test.sh).
