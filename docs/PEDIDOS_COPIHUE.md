@@ -2,7 +2,9 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.34, commit
+Compilador fijado en el Makefile: v0.45.44, commit
+`676307499c3db5d97347c2c25448efca2934e490` (PIN44). Hasta PIN44 el pin era v0.45.34,
+commit
 `bd1650abd8a710b4a2719677eb194a569e8ba5ff` (PIN34). Hasta PIN29 el pin era v0.45.29
 (`5fefc56b7c84d6d36856468501250d60842c049c`). Hasta PIN28 el pin era v0.45.28
 (`0979d384be46e1f5e8b991bf7bd313d5e5ef4176`). Hasta PIN27 el pin era v0.45.27 (`f79e56796008cd045e4b61e0cc2c5bac208f06e5`). `git -C build/copihue
@@ -36,6 +38,15 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## PIN44 (pin v0.45.44)
+
+Pin de Copihue v0.45.34 → v0.45.44 (`676307499c3db5d97347c2c25448efca2934e490`),
+desde `44cfa71` (salta v0.45.35 a v0.45.43). v0.45.40 a v0.45.42 rechazaban 6
+lecturas del acumulador en `boot.lap` y `stage2.lap` (`lodsb()`, `int(0x15)`,
+`popfd()`); v0.45.44 lo corrige (hallazgos 163 a 166). Queda un rechazo del
+hallazgo 159 (v0.45.43) en `stage2.lap:276`, corregido en el árbol con
+`(cpuid(0x80000000) as u32) < 0x80000001`. No hay pedido nuevo a Copihue.
 
 ## PIN34 (pin v0.45.34)
 
