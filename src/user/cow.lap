@@ -5,7 +5,7 @@
 // `fork plant` lo escribe en la raíz como cow; tests/qemu_cow_test.sh lo corre
 // con `exec cow`. AXE2: texto en 0x400000, `val` en la página de datos
 // (0x401000) y `kbuf` sola en la página de bss (0x402000, align(4096)).
-// Mide con la syscall 33 mem_stat(sel, va), que es de la zona global:
+// Mide con la syscall 35 mem_stat(sel, va), que es de la zona global:
 //   0 marcos libres, 1 marcos compartidos, 2 copias COW, 3 fallos COW sin
 //   copia, 4 referencias del marco de va.
 //
@@ -74,11 +74,11 @@ fn kv(k: *u8, v: i64) {
 }
 
 fn st(sel: i64) -> i64 {
-    return syscall(33, sel, 0);
+    return syscall(35, sel, 0);
 }
 
 fn refs(va: i64) -> i64 {
-    return syscall(33, 4, va);
+    return syscall(35, 4, va);
 }
 
 fn val_va() -> i64 {
@@ -249,7 +249,7 @@ fn phase_e() {
 fn cow_main() {
     val = 33;
     kv("cow start refs=", refs(val_va()));
-    kv(" bad=", syscall(33, 99, 0));
+    kv(" bad=", syscall(35, 99, 0));
     kv(" nomap=", refs(0x40A000));
     emit(10);
     let f0 = st(0);

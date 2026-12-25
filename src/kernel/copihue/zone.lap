@@ -323,7 +323,10 @@ fn zone_gate(nr: i64) -> i64 {
     let z = proc_zone[cur_i];
     if (z <= 0) { return 0; }
     // Sonda 19: a = número de syscall, b = motivo (1 máscara, 2 escape de zona,
-    // 5 trazador, 6 mem_stat).
+    // 5 trazador, 6 mem_stat). HTTP-02: 33 www_read y 34 obs no tienen caso
+    // propio: fuera de la máscara son -1 como cualquier otra. La 33 la puede
+    // pedir un manifiesto (zm_sys_allowed); la 34 no, así que es solo de la
+    // global.
     if (nr == 9) {
         zone_fuga[z] = zone_fuga[z] + 1;
         if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 2); }
@@ -337,9 +340,9 @@ fn zone_gate(nr: i64) -> i64 {
         if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 5); }
         return TRACE_E_DENIED;
     }
-    // COW-01: mem_stat (33) es de la zona global: los marcos libres y compartidos
+    // COW-01: mem_stat (35) es de la zona global: los marcos libres y compartidos
     // son del sistema entero. Código propio (MSTAT_E_DENIED); zone-deny b = 6.
-    if (nr == 33) {
+    if (nr == 35) {
         zone_niega[z] = zone_niega[z] + 1;
         if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], nr, 6); }
         return MSTAT_E_DENIED;
@@ -572,6 +575,249 @@ fn zone_sys_read(max: i64) -> i64 {
     if (n < 0) { return n; }
     zone_write_data(n);
     return n;
+}
+
+// ---- HTTP-02: 33 www_read y 34 obs ----
+//
+// 33 www_read(buf, max, off) -> (n, tamaño). La ruta relativa a /www va en la
+// página de E/S + 0x800 (hasta 63 bytes y un 0). El kernel la vuelve a validar
+// (www_rel_ok: componentes de 1 a 15 bytes entre 33 y 126, sin '\', sin "." ni
+// "..", sin '/' al principio, al final ni doble) y arma /www/<ruta> en la
+// global o /zonas/<nombre>/www/<ruta> en una zona: no hay forma de salir de
+// /www. Copia hasta max (1..4096) bytes del archivo desde off al búfer del
+// usuario y devuelve en rax los bytes copiados y en rdx el tamaño del archivo.
+// Cada hecho con su código (en rax; rdx en 0):
+//   -1  zona sin la 33 en su máscara (zone_gate; zone create no la da, un
+//       manifiesto la pide con syscalls=...,33)
+//   -5  WWW_E_IO      error de disco o FS roto (no es «no existe»)
+//   -7  WWW_E_NOENT   no existe
+//   -13 ruta inválida (ZONE_E_ESCAPE; en una zona suma `niega`)
+//   -14 WWW_E_FAULT   el búfer no es del proceso (o no se puede escribir)
+//   -19 WWW_E_NOFS    no hay FS v2 en el disco (ni disco)
+//   -20 WWW_E_NOTDIR  un componente intermedio es un archivo
+//   -21 WWW_E_ISDIR   la ruta es un directorio
+//   -22 WWW_E_ARG     max fuera de 1..4096 u off < 0
+const WWW_E_IO = -5;
+const WWW_E_NOENT = -7;
+const WWW_E_FAULT = -14;
+const WWW_E_NOFS = -19;
+const WWW_E_NOTDIR = -20;
+const WWW_E_ISDIR = -21;
+const WWW_E_ARG = -22;
+// 34 obs(tipo, buf, max): registros de OBS_ZREC bytes por zona viva (tipo 1)
+// o el resumen del FS (tipo 2, OBS_FSREC bytes). Ver obs_sys.
+const OBS_ZREC = 144;
+const OBS_FSREC = 304;
+
+let www_rel: [u8; 64];
+let www_path: [u8; 128];
+
+// Copia la ruta de la página de E/S a www_rel y la valida. Su largo, o -1.
+fn www_rel_ok() -> i64 {
+    let u: *u8 = (uio_base() + 0x800) as *u8;
+    let i = 0;
+    let n = 0;
+    while (i < 64) {
+        let c = u[i] & 255;
+        www_rel[i] = c as u8;
+        if (c == 0 || c == 47) {
+            if (n == 0) { return 0 - 1; }
+            if (n == 1 && (www_rel[i - 1] & 255) == 46) { return 0 - 1; }
+            if (n == 2 && (www_rel[i - 1] & 255) == 46 && (www_rel[i - 2] & 255) == 46) { return 0 - 1; }
+            if (c == 0) { return i; }
+            n = 0;
+        } else {
+            if (c < 33 || c > 126 || c == 92) { return 0 - 1; }
+            n = n + 1;
+            if (n > 15) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// www_path = <raíz de la zona z>/www/<www_rel>. www_rel ya pasó www_rel_ok.
+fn www_build(z: i64) -> i64 {
+    let n = 0;
+    if (z > 0) {
+        let m = zone_root_path(z);
+        while (n < m) {
+            www_path[n] = zone_path[n];
+            n = n + 1;
+        }
+    }
+    let pre: *u8 = "/www/";
+    let i = 0;
+    while (i < 5) {
+        www_path[n] = pre[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while ((www_rel[i] & 255) != 0 && n < 127) {
+        www_path[n] = www_rel[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    www_path[n] = 0;
+    return n;
+}
+
+// Monta el FS v2 para 33 y 34: 0, WWW_E_NOFS o WWW_E_IO.
+fn www_mount() -> i64 {
+    let r = fs_reload();
+    if (r == 0) { return 0; }
+    if (blk_sectors == 0 || r == 8 || r == 12) { return WWW_E_NOFS; }
+    return WWW_E_IO;
+}
+
+fn www_sys_read(buf: i64, max: i64, off: i64) -> SysRes {
+    if (sched_on == 0) { return SysRes { r: 0 - 1, r2: 0 }; }
+    if (max < 1 || max > 4096 || off < 0) { return SysRes { r: WWW_E_ARG, r2: 0 }; }
+    if (uptr_range_ok(buf, max, 1) == 0) { return SysRes { r: WWW_E_FAULT, r2: 0 }; }
+    let z = proc_zone[cur_i];
+    if (www_rel_ok() < 0) { return SysRes { r: zone_path_denied(z), r2: 0 }; }
+    www_build(z);
+    let r = www_mount();
+    if (r != 0) { return SysRes { r: r, r2: 0 }; }
+    r = fs_walk(www_path);
+    if (r == 7) { return SysRes { r: WWW_E_NOENT, r2: 0 }; }
+    if (r == 13) { return SysRes { r: WWW_E_NOTDIR, r2: 0 }; }
+    if (r == 11) { return SysRes { r: zone_path_denied(z), r2: 0 }; }
+    if (r != 0 || fs_haveleaf == 0) { return SysRes { r: WWW_E_IO, r2: 0 }; }
+    let idx = fs_dt_find(fs_leaf);
+    if (idx < 0) { return SysRes { r: WWW_E_NOENT, r2: 0 }; }
+    let e: *FsDe = fs_de(fs_dt, idx);
+    if (e.kind == 2) { return SysRes { r: WWW_E_ISDIR, r2: 0 }; }
+    if (e.kind != 1) { return SysRes { r: WWW_E_IO, r2: 0 }; }
+    if (fs_ino_load(e.ino) != 0) { return SysRes { r: WWW_E_IO, r2: 0 }; }
+    let h: *FsIno = fs_ip(fs_ib);
+    if (h.kind != 1) { return SysRes { r: WWW_E_IO, r2: 0 }; }
+    let size = h.size;
+    let nb = h.nblocks;
+    if (fs_ino_blocks() != 0) { return SysRes { r: WWW_E_IO, r2: 0 }; }
+    if (off >= size) { return SysRes { r: 0, r2: size }; }
+    let want = size - off;
+    if (want > max) { want = max; }
+    let dst: *u8 = buf as *u8;
+    let filled = 0;
+    let k = off / 512;
+    let j = off % 512;
+    while (k < nb && filled < want) {
+        let b = fs_bl[k];
+        if (fs_range(b) == 0) { return SysRes { r: WWW_E_IO, r2: 0 }; }
+        if (blk_read(b) != 0) { return SysRes { r: WWW_E_IO, r2: 0 }; }
+        while (j < 512 && filled < want) {
+            dst[filled] = blk_data[j];
+            filled = filled + 1;
+            j = j + 1;
+        }
+        j = 0;
+        k = k + 1;
+    }
+    return SysRes { r: filled, r2: size };
+}
+
+// 34 obs(tipo, buf, max), solo la zona global: ningún manifiesto la puede
+// pedir, así que zone_gate da -1 en cualquier otra (y aquí se vuelve a
+// mirar). Todo en i64.
+//  tipo 1, zonas: un registro de OBS_ZREC (144) bytes por zona viva, en orden
+//   de ranura: [0] ranura, [1] zone_st (0 global o sin manifiesto, 1 defined,
+//   2 running, 3 exited, 4 halted, 5 cpu-stopped), [2] tope de páginas, [3]
+//   páginas tomadas, [4] máximo de páginas, [5] procesos, [6] tope de
+//   procesos, [7] niega, [8] fuga, [9] cuota de CPU de la ventana (de 20),
+//   [10] ticks cobrados, [11] tope total de CPU del manifiesto (0 sin tope),
+//   [12] IP (0 sin IP propia), [13] 1 si arrancó con bg; el nombre (16 bytes)
+//   en +128. Escribe los que caben en max; rax = los escritos, rdx = las vivas.
+//  tipo 2, FS v2: OBS_FSREC (304) bytes: [0] bloques totales, [1] usados, [2]
+//   libres, [3] snapshots, [4] generación del superbloque, [5] bloque de la
+//   raíz viva; desde +48, 8 de 32 bytes: nombre (12 bytes y ceros hasta 16),
+//   generación en +16, raíz en +24. rax = snapshots.
+// Errores: -22 (tipo desconocido, max fuera de 1..4096 o menor que OBS_FSREC
+// en el tipo 2), -14 (búfer), -19 (sin FS v2), -5 (error de disco).
+fn obs_sys(kind: i64, buf: i64, max: i64) -> SysRes {
+    if (sched_on == 0) { return SysRes { r: 0 - 1, r2: 0 }; }
+    if (proc_zone[cur_i] != 0) { return SysRes { r: 0 - 1, r2: 0 }; }
+    if (max < 1 || max > 4096) { return SysRes { r: WWW_E_ARG, r2: 0 }; }
+    if (kind != 1 && kind != 2) { return SysRes { r: WWW_E_ARG, r2: 0 }; }
+    if (kind == 2 && max < OBS_FSREC) { return SysRes { r: WWW_E_ARG, r2: 0 }; }
+    if (uptr_range_ok(buf, max, 1) == 0) { return SysRes { r: WWW_E_FAULT, r2: 0 }; }
+    let p: *i64 = buf as *i64;
+    let b: *u8 = buf as *u8;
+    if (kind == 1) {
+        let w = 0;
+        let live = 0;
+        let z = 0;
+        while (z < 8) {
+            if (zone_live[z] != 0) {
+                live = live + 1;
+                if ((w + 1) * OBS_ZREC <= max) {
+                    let q = w * 18;
+                    p[q] = z;
+                    p[q + 1] = zone_st[z];
+                    p[q + 2] = zone_cap[z];
+                    p[q + 3] = zone_pages[z];
+                    p[q + 4] = zone_hi[z];
+                    p[q + 5] = zone_nproc[z];
+                    p[q + 6] = zone_maxproc[z];
+                    p[q + 7] = zone_niega[z];
+                    p[q + 8] = zone_fuga[z];
+                    p[q + 9] = zcpu_q[z];
+                    p[q + 10] = zcpu_tot[z];
+                    p[q + 11] = zone_cputot[z];
+                    p[q + 12] = zone_ip[z];
+                    p[q + 13] = zone_bg[z];
+                    p[q + 14] = 0;
+                    p[q + 15] = 0;
+                    let i = 0;
+                    while (i < 16) {
+                        b[w * OBS_ZREC + 128 + i] = zone_name[z].b[i];
+                        i = i + 1;
+                    }
+                    w = w + 1;
+                }
+            }
+            z = z + 1;
+        }
+        return SysRes { r: w, r2: live };
+    }
+    let r = www_mount();
+    if (r != 0) { return SysRes { r: r, r2: 0 }; }
+    let s: *FsSuper = fs_sb(fs_super);
+    let lim = fs_limit();
+    let used = 0;
+    let n = 0;
+    while (n < lim) {
+        if (fs_taken(n) != 0) { used = used + 1; }
+        n = n + 1;
+    }
+    let ns = s.nsnaps;
+    if (ns > 8) { ns = 8; }
+    let i = 0;
+    while (i < OBS_FSREC) {
+        b[i] = 0;
+        i = i + 1;
+    }
+    p[0] = lim;
+    p[1] = used;
+    p[2] = lim - used;
+    p[3] = ns;
+    p[4] = s.gen;
+    p[5] = s.root;
+    i = 0;
+    while (i < ns) {
+        let sn: *FsSnap = fs_snap(fs_super, i);
+        let sb: *u8 = sn as *u8;
+        let j = 0;
+        while (j < 12) {
+            b[48 + i * 32 + j] = sb[j];
+            j = j + 1;
+        }
+        p[6 + i * 4 + 2] = sn.gen;
+        p[6 + i * 4 + 3] = sn.root;
+        i = i + 1;
+    }
+    return SysRes { r: ns, r2: 0 };
 }
 
 fn zone_sys_alloc() -> i64 {

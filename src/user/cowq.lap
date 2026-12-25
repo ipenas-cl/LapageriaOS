@@ -5,7 +5,7 @@
 // `fork plant` lo escribe en la raíz como cowq. tests/qemu_cow_test.sh lo
 // corre en una zona con `zone fork` (zone exec <zona> cowq):
 //
-//   cowq start stat=S       mem_stat (33) desde la zona: MSTAT_E_DENIED (-80)
+//   cowq start stat=S       mem_stat (35) desde la zona: MSTAT_E_DENIED (-80)
 //   fork                    el hijo comparte val (0x401000) con el padre
 //   cowq child alloc=N err=E
 //                           el hijo pide páginas (syscall 8) hasta que la zona
@@ -84,7 +84,7 @@ fn child_part() {
 
 fn cowq_main() {
     val = 33;
-    kv("cowq start stat=", syscall(33, 0, 0));
+    kv("cowq start stat=", syscall(35, 0, 0));
     emit(10);
     let pid = syscall(29);
     if (pid == 0) {

@@ -30,7 +30,7 @@ y docs/zonas.md «Cuota».
   y muere solo el que escribe (`256 + 14`).
 - `release_proc` y la imagen vieja de `exec` sueltan referencias
   (`pmm_unref`). `exit ... freed=` cuenta las páginas soltadas.
-- Syscall 33 `mem_stat(sel, va)` (marcos libres, compartidos, contadores COW,
+- Syscall 35 `mem_stat(sel, va)` (marcos libres, compartidos, contadores COW,
   referencias del marco de `va`), solo para la zona global: `MSTAT_E_DENIED`
   (-80) antes de la máscara, con `zone-deny` b 6; `MSTAT_E_SEL` (-81),
   `MSTAT_E_NOTMAPPED` (-82), `MSTAT_E_NOFRAME` (-83). `fork cow` en el shell.
@@ -166,6 +166,43 @@ docs/fs.md («Cuota de disco por zona»).
   `make qemu-test` completo con UEFI: **373 `ok`**, 0 `FAIL`, 0 `SKIP`.
   `kernel.bin` 891172 B, `.bss` 1071297 B, fin de imagen `0x5df1e5`,
   `stage2.bin` 2521 B.
+
+HTTP-02, archivos estáticos de `/www` y observabilidad en vivo (`/zonas`,
+`/fs`) en httpd, desde `a33aacb` (PR 89, RED-04). Pin de Copihue sin cambios
+(v0.45.34). Ningún `import` ni `*_img.lap` nuevo (`kernel.lap` sigue con 62
+`import`). docs/red.md, «HTTP-02».
+
+- httpd: `GET`/`HEAD /` sirve `/www/index.html` si existe (si no, la página
+  de siempre); `/<ruta>` sirve `/www/<ruta>` (`text/html` para `.html` y
+  `.htm`, `text/css`, el resto `text/plain`), de a 4096 bytes. `/estado`,
+  `/zonas` y `/fs` se enrutan antes que `/www`: un archivo con ese nombre no
+  los tapa.
+- Validación estricta antes de tocar el FS (`ruta_ok`): solo letras ASCII,
+  cifras, `-`, `_`, `.` y `/`; sin nombres vacíos, sin nombres que empiecen
+  con `.`, hasta 15 bytes por nombre y 63 en total, sin consulta. El kernel la
+  vuelve a validar (`www_rel_ok`).
+- Códigos distintos (`sshhole`): 400 ruta mala, 403 directorio o fuera de
+  permiso, 404 no existe, 500 error de disco (CRC) o código inesperado, 503
+  `/fs` sin FS v2. Nunca 200 fuera de `/www`.
+- Syscall 33 `www_read(buf, max, off) -> (bytes, tamaño)`: `/www/<ruta>` en
+  la global, `/zonas/<nombre>/www/<ruta>` en una zona; códigos -5, -7, -13,
+  -14, -19, -20, -21, -22. En una zona es un bit más de la máscara: `zone
+  create` no lo da; un manifiesto lo pide con `syscalls=...,33`.
+- Syscall 34 `obs(tipo, buf, max)`: registros de las zonas vivas (tipo 1) y
+  resumen del superbloque vivo del FS v2 (tipo 2: bloques total/usados/
+  libres, snapshots). Solo la zona global (ningún manifiesto la puede pedir).
+- Las dos toman `LK_FS | LK_ZONE` al entrar (`lk_sys_mask`), como la 6 y la 7.
+- httpd crece de 4 a 7 páginas (cuerpo de 2048, trozo de archivo de 4096).
+  `qemu_http_test.sh` pasa sin cambios (`freed=13`).
+- `tests/qemu_http02_test.sh` (`make qemu-http02-test`, en `make qemu-test`
+  después de `qemu_http_test.sh`): index y archivos exactos, `/zonas` y `/fs`
+  contra `zone ls` y `fs stat`, 404/403/500, 26 rutas malas con 400 y sin
+  fuga, zona sin la 33 y zona con manifiesto que la pide. Falla contra
+  `a33aacb` en (a).
+- `make qemu-test` completo con UEFI (OVMF_CODE): **378 `ok`**, 0 `FAIL`,
+  0 `SKIP`. `kernel.bin` 936310 B, `.bss` 1071449 B, fin de imagen
+  `0x5ea2cf`, `stage2.bin` 2521 B (en `a33aacb`: 883056 B, 1071257 B,
+  `0x5dd209`, 2521 B).
 
 RED-04, candado fino durmiente `LK_NET` para la red concurrente, desde
 `1e23eeb` (PR 87, ZONA-PERSIST-01). Pin de Copihue sin cambios (v0.45.34).

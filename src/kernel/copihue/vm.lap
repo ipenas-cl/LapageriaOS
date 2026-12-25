@@ -555,7 +555,7 @@ const COW_WHY_UNTRACKED = 4;
 
 let cow_buf: [u8; 4096];
 let cow_why: i64 = 0;
-// Contadores desde el arranque (`fork cow`, syscall 33).
+// Contadores desde el arranque (`fork cow`, syscall 35).
 // Páginas que fork compartió en vez de copiar.
 let cow_shared_n: i64 = 0;
 // Fallos COW resueltos con un marco nuevo (copia de 4 KiB).
@@ -660,7 +660,7 @@ fn cow_fault(va: i64, err: i64) -> i64 {
     return COW_DONE;
 }
 
-// Syscall 33 mem_stat(sel, va): métricas de memoria para las pruebas, solo
+// Syscall 35 mem_stat(sel, va): métricas de memoria para las pruebas, solo
 // para la zona global (zone_gate niega a las demás con MSTAT_E_DENIED).
 //   0  marcos libres en el PMM
 //   1  marcos con 2 referencias o más

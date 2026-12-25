@@ -2,7 +2,7 @@
 # COW-01: copia en escritura en fork.
 #
 # `fork plant` escribe cow y cowq (AXE2 de src/user/) en el disco. Todo corre
-# en anillo 3; las métricas salen del kernel: la syscall 33 mem_stat (solo la
+# en anillo 3; las métricas salen del kernel: la syscall 35 mem_stat (solo la
 # zona global) y `fork cow` / `fork free` en el shell.
 #
 #   exec cow     (a) tras fork el marco de val tiene 2 referencias y fork solo

@@ -1,4 +1,4 @@
-// Servidor HTTP/1.0 mínimo de anillo 3 (WEB). Se compila con
+// Servidor HTTP/1.0 mínimo de anillo 3 (WEB, HTTP-02). Se compila con
 //
 //   copihue --flat 0x400000 --axe2 --checked --sizes -o httpd.axe httpd.lap
 //
@@ -11,22 +11,31 @@
 // petición hasta la línea en blanco (2048 bytes como máximo, 5 s de plazo),
 // contesta y cierra él (HTTP/1.0: una petición por conexión, sin keep-alive).
 //
-//   GET o HEAD /         200, una página HTML con el lema
+//   GET o HEAD /         200: /www/index.html si existe (text/html); si no
+//                        (o no hay FS v2, o la zona no tiene la 33), la página con el lema
 //                        «LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.»
 //                        y, si la raíz tiene el archivo `sitio`, su texto
 //                        (ZONAS-IP: qué zona contestó; ver sitio())
 //   GET o HEAD /estado   200, texto: ticks del PIT y memoria libre en vivo
 //                        (ver estado() y docs/red.md, «Servidor HTTP»)
-//   otra ruta            404
+//   GET o HEAD /zonas    HTTP-02: 200, texto: las zonas vivas (syscall 34)
+//   GET o HEAD /fs       HTTP-02: 200, texto: bloques y snapshots del FS v2
+//                        /zonas y /fs: solo la zona global; en otra, 403
+//   GET o HEAD /<ruta>   HTTP-02: el archivo /www/<ruta> (syscall 33; en una
+//                        zona, /zonas/<nombre>/www/<ruta>). Ruta mala (ver
+//                        ruta_ok) 400, no existe 404, directorio o zona sin
+//                        la 33 en su máscara 403, error de disco 500
 //   otro método          501
 //   petición mal formada o más larga que el búfer   400
 //
-// La consulta (`?...`) no cuenta para la ruta. Si el par cierra o el plazo
-// vence antes de la línea en blanco, cierra sin contestar. Por cada respuesta
-// imprime `httpd <código> <método> <ruta>` (la ruta, a lo más 48 caracteres
-// imprimibles). Si pasan 60 s sin conexiones (el plazo máximo de accept),
-// cierra el escuchador, imprime `httpd fin peticiones=N` y sale: mientras
-// corre, `exec` no devuelve el shell.
+// Los endpoints /estado, /zonas y /fs se enrutan antes que /www: un archivo
+// /www/estado, /www/zonas o /www/fs no los tapa. La consulta (`?...`) no
+// cuenta para / ni para esos tres; en un archivo de /www es un 400. Si el par
+// cierra o el plazo vence antes de la línea en blanco, cierra sin contestar.
+// Por cada respuesta imprime `httpd <código> <método> <ruta>` (la ruta, a lo
+// más 48 caracteres imprimibles). Si pasan 60 s sin conexiones (el plazo
+// máximo de accept), cierra el escuchador, imprime `httpd fin peticiones=N` y
+// sale: mientras corre, `exec` no devuelve el shell.
 
 const PORT = 80;
 // Plazos en ticks del PIT (100 Hz).
@@ -34,25 +43,39 @@ const IDLE = 6000;
 const RTMO = 500;
 const RMAX = 2048;
 const HMAX = 512;
-const BMAX = 1024;
+// HTTP-02: /zonas con 8 zonas no cabe en 1024.
+const BMAX = 2048;
 const NMAX = 24;
+// HTTP-02: trozo de un archivo de /www (syscall 33, de a FMAX bytes) y búfer
+// de la syscall 34. Ruta relativa a /www: hasta WMAX - 1 bytes; cada nombre,
+// hasta 15 (los del FS v2).
+const FMAX = 4096;
+const WMAX = 64;
 // Página de E/S de un AXE2: nombre de la syscall 7 en +0x800, datos en +0xC00.
+// La 33 lee ahí mismo la ruta (hasta 64 bytes con el 0).
 const IO_NAME = 0x410800;
 const IO_DATA = 0x410C00;
 
 let req: [u8; RMAX];
 let hdr: [u8; HMAX];
 let body: [u8; BMAX];
+let fbuf: [u8; FMAX];
 let nb: [u8; NMAX];
 let hlen: i64;
 let blen: i64;
 // Respuestas enviadas desde que arrancó.
 let served: i64;
-// Petición: método (1 GET, 2 HEAD, 0 otro), ruta [p0, p1), fin de la primera línea.
+// Petición: método (1 GET, 2 HEAD, 0 otro), ruta [p0, p1), fin de la primera
+// línea; pq = 1 si la ruta traía consulta (`?`).
 let meth: i64;
 let p0: i64;
 let p1: i64;
 let m1: i64;
+let pq: i64;
+// HTTP-02: respuesta con un archivo de /www: fsize su tamaño (-1: el cuerpo
+// es body), fhave los bytes del primer trozo ya en fbuf.
+let fsize: i64;
+let fhave: i64;
 
 naked fn emit(c: i64) {
     rax = 1;
@@ -220,6 +243,7 @@ fn parse(n: i64) -> i64 {
     // La consulta no es parte de la ruta.
     let q: i64 = p0;
     while (q < p1 && (req[q] & 255) != 63) { q = q + 1; }
+    if (q < p1) { pq = 1; }
     p1 = q;
     return 0;
 }
@@ -269,6 +293,7 @@ fn page_index() {
     sitio();
     b_s("<p>Servidor HTTP/1.0 de anillo 3 (httpd) sobre la pila TCP del kernel.</p>\n");
     b_s("<p><a href=\"/estado\">/estado</a>: ticks del PIT y memoria libre.</p>\n");
+    b_s("<p><a href=\"/zonas\">/zonas</a> y <a href=\"/fs\">/fs</a>: zonas y FS v2 en vivo (zona global).</p>\n");
     b_s("</body></html>\n");
 }
 
@@ -314,12 +339,287 @@ fn estado() -> i64 {
     return 200;
 }
 
+// ---- HTTP-02: /www, /zonas y /fs ----
+
+// Códigos de las syscalls 33 y 34 (zone.lap, docs/red.md «HTTP-02»).
+const E_MASK = -1;
+const E_IO = -5;
+const E_NOENT = -7;
+const E_PATH = -13;
+const E_NOFS = -19;
+const E_NOTDIR = -20;
+const E_ISDIR = -21;
+
+// Tipo del cuerpo: 0 text/plain, 1 text/html, 2 text/css.
+let ctyp: i64;
+
+// 1 si req[a..b) (la ruta sin la '/' inicial) es una ruta de /www aceptable:
+// de 1 a WMAX - 1 bytes, solo letras ASCII, cifras, '-', '_', '.' y '/' como
+// separador; sin nombres vacíos (nada de "//" ni '/' al final), ningún nombre
+// que empiece con '.' (así no hay "." ni ".."), y cada nombre de 1 a 15 bytes.
+// Todo lo demás (control, >= 0x7f, '\', '%', '#', ':', ...) es 400. La valida
+// antes de preguntarle nada al FS; el kernel la vuelve a validar (www_rel_ok).
+fn ruta_ok(a: i64, b: i64) -> i64 {
+    let n: i64 = b - a;
+    if (n < 1 || n > WMAX - 1) { return 0; }
+    let seg: i64 = 0;
+    let i: i64 = a;
+    while (i < b) {
+        let c: i64 = req[i] & 255;
+        if (c == 47) {
+            if (seg == 0) { return 0; }
+            seg = 0;
+        } else {
+            let ok: i64 = 0;
+            if (c >= 48 && c <= 57) { ok = 1; }
+            if (c >= 65 && c <= 90) { ok = 1; }
+            if (c >= 97 && c <= 122) { ok = 1; }
+            if (c == 45 || c == 95 || c == 46) { ok = 1; }
+            if (ok == 0) { return 0; }
+            if (seg == 0 && c == 46) { return 0; }
+            seg = seg + 1;
+            if (seg > 15) { return 0; }
+        }
+        i = i + 1;
+    }
+    if (seg == 0) { return 0; }
+    return 1;
+}
+
+// Tipo por la extensión del último nombre de req[a..b).
+fn ext_type(a: i64, b: i64) -> i64 {
+    let d: i64 = b;
+    let i: i64 = b;
+    while (i > a && (req[i - 1] & 255) != 47) {
+        i = i - 1;
+        if ((req[i] & 255) == 46 && d == b) { d = i; }
+    }
+    if (d == b) { return 0; }
+    if (req_is(d, b, ".html") == 1 || req_is(d, b, ".htm") == 1) { return 1; }
+    if (req_is(d, b, ".css") == 1) { return 2; }
+    return 0;
+}
+
+fn io_name_clear() {
+    let nm: *u8 = IO_NAME as *u8;
+    let i: i64 = 0;
+    while (i < WMAX) {
+        nm[i] = 0;
+        i = i + 1;
+    }
+}
+
+// Lee el primer trozo del archivo cuya ruta (relativa a /www) ya está en la
+// página de E/S. Deja fsize y fhave; devuelve los bytes o el código de la 33.
+fn www_call() -> i64 {
+    let (n, sz) = syscall2(33, fbuf as i64, FMAX, 0);
+    if (n < 0) { return n; }
+    fsize = sz;
+    fhave = n;
+    return n;
+}
+
+fn www_req(a: i64, b: i64) -> i64 {
+    io_name_clear();
+    let nm: *u8 = IO_NAME as *u8;
+    let i: i64 = 0;
+    while (a + i < b && i < WMAX - 1) {
+        nm[i] = req[a + i];
+        i = i + 1;
+    }
+    return www_call();
+}
+
+fn www_index() -> i64 {
+    io_name_clear();
+    let nm: *u8 = IO_NAME as *u8;
+    let w: *u8 = "index.html";
+    let i: i64 = 0;
+    while ((w[i] & 255) != 0) {
+        nm[i] = w[i];
+        i = i + 1;
+    }
+    return www_call();
+}
+
+// Código HTTP de un error de la 33. Cada código del kernel tiene uno solo:
+// no existe (-7, -20: un nombre del medio es un archivo; -19: sin FS v2 no hay
+// /www) es 404; ruta inválida para el kernel 400; directorio 403; zona sin
+// la 33 en su máscara (-1) 403; error de disco 500; cualquier otro, 500 con el
+// número. Deja el detalle en el cuerpo.
+fn www_code(r: i64) -> i64 {
+    fsize = 0 - 1;
+    if (r == E_NOENT || r == E_NOTDIR) { return 404; }
+    if (r == E_NOFS) {
+        b_s("sin FS v2\n");
+        return 404;
+    }
+    if (r == E_PATH) {
+        b_s("ruta inválida\n");
+        return 400;
+    }
+    if (r == E_ISDIR) {
+        b_s("directorio sin listado\n");
+        return 403;
+    }
+    if (r == E_MASK) {
+        b_s("la zona no tiene la syscall 33 (sin /www)\n");
+        return 403;
+    }
+    if (r == E_IO) {
+        b_s("error de disco o FS v2 roto\n");
+        return 500;
+    }
+    b_s("error interno: syscall 33 = ");
+    b_num(r);
+    b_s("\n");
+    return 500;
+}
+
+fn b_name(off: i64, n: i64) {
+    let i: i64 = 0;
+    while (i < n) {
+        let c: i64 = fbuf[off + i] & 255;
+        if (c == 0) { return; }
+        if (c < 33 || c > 126) { c = 63; }
+        if (blen < BMAX) {
+            body[blen] = c as u8;
+            blen = blen + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn b_kv2(k: *u8, v: i64) {
+    b_s(" ");
+    b_s(k);
+    b_s("=");
+    b_num(v);
+}
+
+fn st_name(z: i64, s: i64) -> *u8 {
+    if (z == 0) { return "global"; }
+    if (s == 0) { return "sin-manifiesto"; }
+    if (s == 1) { return "defined"; }
+    if (s == 2) { return "running"; }
+    if (s == 3) { return "exited"; }
+    if (s == 4) { return "halted"; }
+    if (s == 5) { return "cpu-stopped"; }
+    return "desconocido";
+}
+
+// /zonas (syscall 34, tipo 1): una línea por zona viva, leída en el momento.
+//   zonas_vivas N
+//   zona <ranura> <nombre> estado=<e> pag=<tomadas>/<tope|-> max=<n>
+//     proc=<n>/<tope> niega=<n> fuga=<n> cpu=<q>/20 ticks=<n> tope=<n|->
+//     ip=<a.b.c.d|-> bg=<0|1>
+fn zonas() -> i64 {
+    let (r, live) = syscall2(34, 1, fbuf as i64, FMAX);
+    if (r == E_MASK) {
+        b_s("solo la zona global\n");
+        return 403;
+    }
+    if (r < 0) {
+        b_s("zonas no disponible: syscall 34 = ");
+        b_num(r);
+        b_s("\n");
+        return 500;
+    }
+    b_kv("zonas_vivas", live);
+    let i: i64 = 0;
+    while (i < r) {
+        let d: *i64 = ((fbuf as i64) + i * 144) as *i64;
+        let z: i64 = d[0];
+        b_s("zona ");
+        b_num(z);
+        b_s(" ");
+        b_name(i * 144 + 128, 16);
+        b_s(" estado=");
+        b_s(st_name(z, d[1]));
+        b_s(" pag=");
+        b_num(d[3]);
+        b_s("/");
+        if (z == 0) { b_s("-"); } else { b_num(d[2]); }
+        b_kv2("max", d[4]);
+        b_s(" proc=");
+        b_num(d[5]);
+        b_s("/");
+        b_num(d[6]);
+        b_kv2("niega", d[7]);
+        b_kv2("fuga", d[8]);
+        b_s(" cpu=");
+        b_num(d[9]);
+        b_s("/20");
+        b_kv2("ticks", d[10]);
+        b_s(" tope=");
+        if (d[11] == 0) { b_s("-"); } else { b_num(d[11]); }
+        b_s(" ip=");
+        let ip: i64 = d[12];
+        if (ip == 0) { b_s("-"); }
+        else {
+            b_num((ip >> 24) & 255);
+            b_s(".");
+            b_num((ip >> 16) & 255);
+            b_s(".");
+            b_num((ip >> 8) & 255);
+            b_s(".");
+            b_num(ip & 255);
+        }
+        b_kv2("bg", d[13]);
+        b_s("\n");
+        i = i + 1;
+    }
+    return 200;
+}
+
+// /fs (syscall 34, tipo 2): el superbloque vivo del FS v2.
+//   bloques_total T / bloques_usados U / bloques_libres L / snaps S /
+//   generacion G / raiz R, y una línea `snap <nombre> gen=<g> raiz=<r>` por
+//   snapshot. Sin FS v2, 503.
+fn fsinfo() -> i64 {
+    let r: i64 = syscall(34, 2, fbuf as i64, FMAX);
+    if (r == E_MASK) {
+        b_s("solo la zona global\n");
+        return 403;
+    }
+    if (r == E_NOFS) {
+        b_s("fs no disponible: sin FS v2\n");
+        return 503;
+    }
+    if (r < 0) {
+        b_s("fs no disponible: syscall 34 = ");
+        b_num(r);
+        b_s("\n");
+        return 500;
+    }
+    let d: *i64 = fbuf as *i64;
+    b_kv("bloques_total", d[0]);
+    b_kv("bloques_usados", d[1]);
+    b_kv("bloques_libres", d[2]);
+    b_kv("snaps", d[3]);
+    b_kv("generacion", d[4]);
+    b_kv("raiz", d[5]);
+    let i: i64 = 0;
+    while (i < r && i < 8) {
+        b_s("snap ");
+        b_name(48 + i * 32, 12);
+        b_kv2("gen", d[6 + i * 4 + 2]);
+        b_kv2("raiz", d[6 + i * 4 + 3]);
+        b_s("\n");
+        i = i + 1;
+    }
+    return 200;
+}
+
 fn reason(code: i64) -> *u8 {
     if (code == 200) { return "OK"; }
     if (code == 400) { return "Bad Request"; }
+    if (code == 403) { return "Forbidden"; }
     if (code == 404) { return "Not Found"; }
+    if (code == 500) { return "Internal Server Error"; }
     if (code == 501) { return "Not Implemented"; }
-    return "Service Unavailable";
+    if (code == 503) { return "Service Unavailable"; }
+    return "Internal Server Error";
 }
 
 fn say_req(code: i64) {
@@ -348,32 +648,91 @@ fn say_req(code: i64) {
     say("\n");
 }
 
+// GET o HEAD de una ruta que no es ninguno de los endpoints: un archivo de
+// /www. Devuelve el código; con 200 deja fsize, fhave y ctyp.
+fn route_www() -> i64 {
+    if (pq == 1) {
+        b_s("consulta en un archivo de /www\n");
+        return 400;
+    }
+    if (ruta_ok(p0 + 1, p1) == 0) {
+        b_s("ruta inválida\n");
+        return 400;
+    }
+    let r: i64 = www_req(p0 + 1, p1);
+    if (r < 0) { return www_code(r); }
+    ctyp = ext_type(p0 + 1, p1);
+    return 200;
+}
+
+// GET o HEAD /: /www/index.html si existe; si no existe, no hay FS v2 o la
+// zona no tiene la 33 (no tiene /www: zone create no la da), la
+// página de siempre. Cualquier otro error de la 33 es su código.
+fn route_index() -> i64 {
+    ctyp = 1;
+    let r: i64 = www_index();
+    if (r >= 0) { return 200; }
+    if (r == E_NOENT || r == E_NOTDIR || r == E_NOFS || r == E_MASK) {
+        fsize = 0 - 1;
+        page_index();
+        return 200;
+    }
+    return www_code(r);
+}
+
+// El resto del archivo después del primer trozo (fbuf[0..fhave), ya enviado).
+// Si el archivo cambia de tamaño o la lectura falla a mitad, corta: el par ve
+// menos bytes que el Content-Length (nunca bytes de otro archivo).
+fn send_rest(c: i64) -> i64 {
+    let off: i64 = fhave;
+    while (off < fsize) {
+        let (n, sz) = syscall2(33, fbuf as i64, FMAX, off);
+        if (n <= 0 || sz != fsize) {
+            say("httpd archivo cortado en ");
+            say_num(off);
+            say("\n");
+            return 0 - 1;
+        }
+        let e: i64 = send_all(c, fbuf as i64, n);
+        if (e != 0) { return e; }
+        off = off + n;
+    }
+    return 0;
+}
+
 fn serve(c: i64) {
     meth = 0;
     m1 = 0;
     p0 = 0;
     p1 = 0;
+    pq = 0;
+    fsize = 0 - 1;
+    fhave = 0;
+    ctyp = 0;
     let n: i64 = read_req(c);
     if (n < 0 && n != 0 - 1000) { return; }
     blen = 0;
     hlen = 0;
     let code: i64 = 400;
-    let html: i64 = 0;
     if (n >= 0) { code = parse(n); }
     if (code == 0) {
         if (meth == 0) {
             code = 501;
         } else if (req_is(p0, p1, "/") == 1) {
-            page_index();
-            html = 1;
-            code = 200;
+            code = route_index();
         } else if (req_is(p0, p1, "/estado") == 1) {
             code = estado();
+        } else if (req_is(p0, p1, "/zonas") == 1) {
+            code = zonas();
+        } else if (req_is(p0, p1, "/fs") == 1) {
+            code = fsinfo();
         } else {
-            code = 404;
+            code = route_www();
         }
     }
     if (code != 200) {
+        fsize = 0 - 1;
+        ctyp = 0;
         b_num(code);
         b_s(" ");
         b_s(reason(code));
@@ -384,13 +743,22 @@ fn serve(c: i64) {
     h_s(" ");
     h_s(reason(code));
     h_s("\r\nServer: LapageriaOS httpd\r\nContent-Type: ");
-    if (html == 1) { h_s("text/html; charset=utf-8"); } else { h_s("text/plain; charset=utf-8"); }
+    if (ctyp == 1) { h_s("text/html; charset=utf-8"); }
+    else if (ctyp == 2) { h_s("text/css; charset=utf-8"); }
+    else { h_s("text/plain; charset=utf-8"); }
     h_s("\r\nContent-Length: ");
-    h_num(blen);
+    if (fsize >= 0) { h_num(fsize); } else { h_num(blen); }
     if (code == 501) { h_s("\r\nAllow: GET, HEAD"); }
     h_s("\r\nConnection: close\r\n\r\n");
     let e: i64 = send_all(c, hdr as i64, hlen);
-    if (e == 0 && meth != 2) { e = send_all(c, body as i64, blen); }
+    if (e == 0 && meth != 2) {
+        if (fsize >= 0) {
+            e = send_all(c, fbuf as i64, fhave);
+            if (e == 0) { e = send_rest(c); }
+        } else {
+            e = send_all(c, body as i64, blen);
+        }
+    }
     served = served + 1;
     say_req(code);
 }

@@ -335,7 +335,7 @@ Syscalls nuevas; las viejas no cambian de número:
 | 29 `fork()` | hijo que **comparte** cada página de usuario del padre con copia en escritura (COW-01) | hijo: 0; padre: pid del hijo; o `FORK_E_*` |
 | 30 `exec(nombre)` | reemplaza la imagen por un AXE1/AXE2 del disco | no vuelve; o `EXEC_E_*` |
 | 31 `wait(pid, flags)` | recoge un hijo zombi; `pid` -1 es cualquiera; `flags & 1` no bloquea | dos valores: `rax` = pid del hijo y `rdx` = su código; o `rax` = `WAIT_E_*` y `rdx` = `WAIT_NOCODE` (-1) |
-| 33 `mem_stat(sel, va)` | métricas de memoria para las pruebas (COW-01): marcos libres, compartidos, contadores COW y referencias del marco de `va`; solo la zona global | el valor (>= 0); o `MSTAT_E_*` (-80..-83) |
+| 35 `mem_stat(sel, va)` | métricas de memoria para las pruebas (COW-01): marcos libres, compartidos, contadores COW y referencias del marco de `va`; solo la zona global | el valor (>= 0); o `MSTAT_E_*` (-80..-83) |
 
 **Dos valores (PIN24, Copihue v0.45.24).** `sys_user` (`usermode.lap`) es
 `syscall fn ... -> (i64, i64)`: el resultado va en `rax` y un segundo valor en
@@ -518,7 +518,7 @@ vuelve al pool: un `pmm_unref` que deja referencias no es `pg-free`.
 **Métricas.** `fork cow` en el shell: `fork cow free=<marcos libres>
 shared=<marcos con 2+ referencias> forked=<páginas compartidas por fork>
 copies=<copias> reuse=<sin copia> denied=<negados>`. Las mismas por la
-syscall 33 `mem_stat(sel, va)` (solo la zona global): 0 libres, 1 compartidos,
+syscall 35 `mem_stat(sel, va)` (solo la zona global): 0 libres, 1 compartidos,
 2 copias, 3 sin copia, 4 referencias del marco de `va`, 5 negados, 6
 compartidas por fork.
 

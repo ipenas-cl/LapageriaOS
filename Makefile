@@ -17,6 +17,7 @@
 #              con -icount shift=7 y sin icount.
 #   qemu-tcp-test  Solo la prueba de TCP (tests/qemu_tcp_test.sh).
 #   qemu-http-test  Solo el servidor HTTP/1.0 de anillo 3 (tests/qemu_http_test.sh).
+#   qemu-http02-test  Solo /www, /zonas y /fs de httpd (tests/qemu_http02_test.sh, HTTP-02).
 #   qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh).
 #   qemu-dtrace-test  Solo el trazador con filtros, maestro y negación por zona (tests/qemu_dtrace_test.sh).
 #   qemu-cow-test  Solo la copia en escritura de fork: refcount, cuota de zona y sin fugas (tests/qemu_cow_test.sh).
@@ -194,7 +195,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-http02-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -789,6 +790,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_atk1_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_tcp_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_http_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_http02_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fast_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_burst_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_trace_test.sh $(OS_IMAGE)
@@ -943,6 +945,10 @@ qemu-tcp-test: $(OS_IMAGE)
 qemu-http-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_http_test.sh $(OS_IMAGE)
 
+# HTTP-02: /www, /zonas y /fs en httpd (tests/qemu_http02_test.sh). Disco propio.
+qemu-http02-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_http02_test.sh $(OS_IMAGE)
+
 # EX-04: retransmisión rápida con pérdida real. Usa copias nuevas de imagen y
 # disco; QEMU_EXTRA="-icount shift=7" suma opciones a QEMU.
 qemu-fast-test: $(OS_IMAGE)
@@ -1044,6 +1050,7 @@ help:
 	@echo "  make qemu-stab-test  6 corridas de las baterías AXE2 y AXE1, de la retransmisión rápida y de la pérdida en ráfaga, con y sin -icount shift=7."
 	@echo "  make qemu-tcp-test  Solo la prueba de TCP (tests/qemu_tcp_test.sh)."
 	@echo "  make qemu-http-test  Solo el servidor HTTP/1.0 de anillo 3 (tests/qemu_http_test.sh)."
+	@echo "  make qemu-http02-test  Solo /www, /zonas y /fs de httpd (tests/qemu_http02_test.sh, HTTP-02)."
 	@echo "  make qemu-trace-test  Solo la prueba de trazas (tests/qemu_trace_test.sh)."
 	@echo "  make qemu-dtrace-test  Solo el trazador con filtros, maestro y negación por zona (tests/qemu_dtrace_test.sh)."
 	@echo "  make qemu-cow-test  Solo la copia en escritura de fork: refcount, cuota de zona y sin fugas (tests/qemu_cow_test.sh)."
