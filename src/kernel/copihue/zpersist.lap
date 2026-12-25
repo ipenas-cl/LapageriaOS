@@ -9,7 +9,8 @@
 // base-protegida). Solo la zona global (el shell) guarda, borra y carga.
 //
 // Formato, versión 1. Texto, una clave por línea, todas obligatorias (salvo
-// dquota) y en este orden, sin comentarios ni líneas vacías; termina en '\n':
+// dquota e ip, ZONA-NET-01) y en este orden, sin comentarios ni líneas vacías;
+// termina en '\n':
 //
 //   lzm=1                  cabecera y versión
 //   name=<nombre>          1 a 8 letras o dígitos; igual al nombre del archivo
@@ -21,7 +22,9 @@
 //   syscalls=<n,n,...>     máscara; las mismas reglas que un manifiesto de
 //                          `zone create` (zm_sys_allowed): ni 0, 2, 9, 10, 11,
 //                          23, 24, 27, 32 ni desde 33
-//   ip=<A.B.C.D|->         IP local ('-' sin red)
+//   ip=<A.B.C.D|->         IP local ('-' sin red). ZONA-NET-01: si falta la línea,
+//                          la zona carga sin IP exclusiva (zone_ip = 0); `zone
+//                          save` la escribe siempre
 //   autoboot=<0|1>         arrancar la zona al cargar el kernel
 //   dquota=<1..1024>       ZONA-QUOTA-01, opcional: cuota de bloques en disco.
 //                          Se escribe solo si la zona tiene cuota (0 = sin
@@ -346,8 +349,14 @@ fn zp_parse(path: *u8) -> i64 {
     if (r != 0) { return r; }
     r = zm_value(32);
     if (r != 0) { return r; }
-    r = zp_limfield("ip", 64);
-    if (r != 0) { return r; }
+    // ZONA-NET-01: la línea ip= puede faltar (un manifiesto escrito a mano o
+    // de un formato anterior): la zona carga sin IP exclusiva (zone_ip = 0).
+    // Si está, va aquí y pasa por zm_ip como siempre.
+    if (zp_pos + 3 <= zp_end && (zp_buf[zp_pos] & 255) == 105 && (zp_buf[zp_pos + 1] & 255) == 112
+        && (zp_buf[zp_pos + 2] & 255) == 61) {
+        r = zp_limfield("ip", 64);
+        if (r != 0) { return r; }
+    }
     r = zp_field("autoboot");
     if (r != 0) { return r; }
     if (zm_vlen != 1) { return ZE_PAUTO; }

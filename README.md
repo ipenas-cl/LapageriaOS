@@ -109,6 +109,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - HTTP-02 (`tests/qemu_http02_test.sh`, `make qemu-http02-test`, en `make qemu-test`): `/www/index.html` y `/hola.txt` exactos; `/zonas` y `/fs` con los datos de `zone ls` y `fs stat`, sin que `/www/zonas` o `/www/fs` los tapen; 404, 403 (directorio) y 500 (CRC malo) distintos; 26 rutas malas (`..`, `//`, `\`, `%2e`, NUL, control...) dan 400 sin fuga de `/etc/zonas`; una zona sin la 33 da 403 en archivos y una con `syscalls=...,33` ve solo su `/zonas/<nombre>/www`; `/zonas` y `/fs` 403 fuera de la global. Ver [docs/red.md](docs/red.md);
 - SCHED (`tests/qemu_sched_test.sh`, en `make qemu-test`): httpd en una zona en segundo plano contesta 200 durante `spin 600`; dos procesos CPU-bound avanzan los dos; `cputot` detiene una zona durante `spin`; tabla de procesos llena (-41, 66, -66, 67) y `procs=`; wait bloqueante sin otro proceso listo (y sus bordes). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-IP (`tests/qemu_zoneip_test.sh`, en `make qemu-test`): una IP por zona, dos zonas con httpd en el 80 a la vez (curl a cada IP por `hostfwd`), -99/-101/-1/-100 distintos, bordes de `ip=` (60, 61, 62), códigos 52, 53, 54, 57 y 58, `zone boot <nombre> bg` y `zone halt` desde el shell con la zona en marcha, ARP y origen de cada zona en el pcap. Ver [docs/zonas.md](docs/zonas.md);
+- ZONA-NET-01 (`tests/qemu_zonanet01_test.sh`, `make qemu-zonanet01-test`, en `make qemu-test`): IP exclusiva por zona con `zone ip <nombre> [a.b.c.d|off]`, en zonas con manifiesto y sin él. Cada falla con su código: 30 zona inexistente, 85 la global, 60 mal formada, 62 reservada, 61 duplicada, 63 argumento de más, 84 zona en marcha (no se cambia en caliente). Dos zonas con `zeco` en el mismo puerto UDP y la global con un socket del kernel (`udp kbind`): lo que va a `10.0.2.21` lo contesta solo esa zona y sale de esa IP en el pcap, y así para `10.0.2.22` y `10.0.2.15`; ARP solo por IP vivas; `zone save` y un reinicio real restauran la IP; un manifiesto guardado sin `ip=` carga sin IP. Ver [docs/zonas.md](docs/zonas.md) y [docs/red.md](docs/red.md);
 - `net`: con `-nic none -netdev user,id=n0 -device e1000,netdev=n0`, el kernel pide ARP a `10.0.2.2` (`net arp ok`), manda ICMP echo a esa puerta (`net ping ok`) y descarta una trama cuyo largo IP no cabe en el buffer (`net drop ok`). Si QEMU no tiene esa red, el script falla al tiro y no espera el ping. Ver [docs/red.md](docs/red.md);
 - `trace`: los contadores de `#PF` y de `switch` coinciden con lo que imprimió `sched` (`trace counters ok`); `exec hola` con `sys-enter` y `sys-exit` deja las syscalls de «desde disco» en orden y con pid 1 (`trace syscall ok`); apagadas, otro `exec hola` no graba (`trace off ok`); `pit` llena el anillo, cuenta perdidos y el shell sigue (`trace overflow ok`). Ver [docs/trace.md](docs/trace.md).
 
@@ -226,6 +227,7 @@ tests/qemu_http02_test.sh     httpd: /www, /zonas, /fs y rutas malas 400 (make q
 tests/qemu_fs03_test.sh       fs diff (+ - M T), fs snap del y fs stat de uso por vivo, snapshots y zonas (make qemu-fs03-test, FS-03)
 tests/qemu_fs04_test.sh       fs cp (chico y con indirecto), fs mv atómico entre directorios, fs rm -r con snapshot, cuota y un código por causa (make qemu-fs04-test, FS-04)
 tests/qemu_zquota_test.sh     cuota de disco por zona (zone dquota), -122, persistencia y reinicio (make qemu-zquota-test, ZONA-QUOTA-01)
+tests/qemu_zonanet01_test.sh  IP exclusiva por zona (zone ip), códigos, aislamiento UDP y ARP en pcap, persistencia y reinicio (make qemu-zonanet01-test, ZONA-NET-01)
 tests/qemu_ahci_fs_test.sh    disk y fs sobre el disco SATA por blk, elección de backend y fallo limpio (make qemu-ahci-fs-test, HR-03)
 tests/qemu_uefi_blk_test.sh   bajo UEFI (q35, sin IDE) disk y fs por AHCI; exige OVMF (make qemu-uefi-blk-test, HR-03)
 tests/uefi_pe_test.sh         comprobación estática del PE32+ del cargador UEFI (make uefi-pe-test)
@@ -368,6 +370,19 @@ dquota <nombre>` y `fs stat`, y viaja en el manifiesto (`dquota=`, opcional:
 los de antes cargan sin cuota; un valor malo es 80). Prueba:
 `tests/qemu_zquota_test.sh` (dos arranques sobre el mismo disco). Detalle en
 `docs/zonas.md` («Cuota de disco»).
+
+ZONA-NET-01: IP exclusiva por zona. `zone ip <nombre> [a.b.c.d|off]` (solo la
+zona global) muestra, pone o quita la IP propia de una zona que ya existe,
+con manifiesto o sin él (antes una zona sin manifiesto usaba siempre la de la
+global). Las mismas pruebas que la clave `ip=` (60, 61, 62) y códigos propios
+para la global (85) y para una zona en marcha (84: la IP no se cambia con
+sockets vivos). ARP e ICMP contestan por la IP solo si está viva; un segundo
+candado (`net_sock_zone_ok`) exige que el socket que recibe o manda sea de la
+zona dueña de su IP; `net stat` lista las IP (`net ip`). `zone save` la guarda
+(`ip=`) y un manifiesto guardado sin `ip=` carga sin IP. Prueba:
+`tests/qemu_zonanet01_test.sh` (dos arranques sobre el mismo disco, pcap).
+Detalle en `docs/zonas.md` («IP exclusiva con zone ip») y `docs/red.md`
+(«IP exclusiva por zona»).
 
 RED-04: la red tiene su propio candado durmiente, `LK_NET`, y los comandos de
 red ya no son exclusivos con zonas en segundo plano: `net ping`, `net arp`

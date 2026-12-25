@@ -1,106 +1,108 @@
-# COW-01: copia en escritura en fork
+# ZONA-NET-01: IP exclusiva por zona y aislamiento de la red
 
-Rama `cow-01`, desde `41128de` (main, PR 84: DTRACE-01). Sin push ni PR. Pin
-de Copihue sin cambios (v0.45.34). Detalle en `docs/exec.md`, «Copia en
-escritura (COW-01)», y `docs/zonas.md`, «Cuota».
+Rama `zona-net-01`, desde `6a709f4` (main, PR 86: COW-01). Sin push ni PR. Pin
+de Copihue sin cambios (v0.45.44). Detalle en `docs/zonas.md`, «IP exclusiva
+con zone ip», y `docs/red.md`, «IP exclusiva por zona (ZONA-NET-01)».
 
-## Paso 0: inventario (cómo estaba en `41128de`)
+## Paso 0: inventario (cómo estaba en `6a709f4`)
 
-- **PMM** (`pmm.lap`): bitmap de 32768 marcos (128 MiB) más `pmm_given`
-  (marcos entregados). `free_page` ya distinguía align, range, double y
-  notowned; sin contador de referencias. La cuota se descontaba de la
-  `charge_zone` del momento de liberar.
-- **fork** (`fork.lap`): `fork_page` tomaba un marco nuevo por cada hoja de
-  usuario del padre y la copiaba por `fork_buf` cambiando CR3. Cada marco y
-  cada tabla quedaban en `proc_pages` del hijo (32 por proceso).
-- **#PF** (`idt.lap`, `exc14`): sondas de `nx`, `vm` y `hh`; de anillo 3,
-  `user_kill`; de anillo 0, `demand_map` en la zona de demanda o kernel
-  detenido. CR0.WP prendido (`nx.lap`): una escritura del kernel a una hoja de
-  solo lectura también es #PF.
-- **Salida** (`sched.lap`, `release_proc`) y exec (`fork.lap`): `free_page`
-  de cada página de la lista.
-- **Zonas** (`zone.lap`, `zman.lap`): `zone_room`, `zone_account_alloc` y
-  `zone_account_free` sobre `zone_pages`; `zone_sys_set` puede mover un
-  proceso de la global a otra zona.
-- **Sondas** (`trace.lap`): 3 `pf` en la entrada de `exc14`, 5 `pg-alloc` en
-  `alloc_from`, 6 `pg-free` en `free_page`.
-- **Prueba** `tests/qemu_fork_test.sh`: copia, wait, exec, `fork nomem`,
-  cuota de fork en una zona de 9 páginas.
+- **Zonas** (`zone.lap`, `zman.lap`): `zone_ip[8]` y la clave `ip=` del
+  manifiesto (`zm_ip`: 60 mal formada, 62 reservada, 61 duplicada, con
+  `zm_ipskip` para no contar la propia). `zone_local_ip` daba la IP de la
+  global a toda zona sin manifiesto (`zone_st == 0`) aunque tuviera
+  `zone_ip`, y `zone_ip` a las con manifiesto. No había comando para cambiar la
+  IP de una zona ya creada.
+- **Red** (`net.lap`): `net_ip_live` = la global, o `zone_ip` de una zona con
+  manifiesto `running` (ARP y entrada); `net_sock_lip` ata `bind`/`listen` a la
+  IP de la zona del proceso (-99 otra, -101 sin IP). El eco ICMP y el
+  port-unreachable salen de la IP a la que iba el paquete.
+- **UDP/TCP** (`udp.lap`, `tcp.lap`): entrega por (IP destino, puerto) y por
+  (IP destino, puerto, par); lo que sale lleva la IP del socket (`udp_lip`,
+  `tc_lip`). El único hueco: un socket abierto por un proceso de la global que
+  después pasa a una zona con IP propia (syscall 9) seguía recibiendo y
+  mandando con `10.0.2.15`. Y los TCB huérfanos (TIME_WAIT) de una IP que una
+  zona deja quedaban vivos para la siguiente dueña.
+- **Persistencia** (`zpersist.lap`): `ip=<A.B.C.D|->` obligatoria en
+  `/etc/zonas/<nombre>`.
+- **Shell** (`shell.lap`, `lock.lap`): `cmd_locks` y `bg_cmd_ok` por
+  subcomando; `LKB_ZONE | LKB_NET` para lo que toca zonas y sockets.
 
 ## Qué se hizo
 
-1. **Refcount** (`pmm.lap`): `pmm_ref` `[u8; 32768]` y `pmm_zone`
-   `[u8; 32768]` en la `.bss`. `alloc_from` deja 1; `pmm_ref_inc`,
-   `pmm_unref(pa, &left)`, `pmm_refs`. Tope 255 con `PMM_E_REFMAX`, nunca da
-   la vuelta; `free_page` de un compartido es `PMM_E_SHARED`; un `pmm_unref`
-   de más es `PMM_E_DOUBLE` con `left = -1`. El marco vuelve a la zona que lo
-   pagó. `release_proc` y exec usan `pmm_unref`.
-2. **fork comparte** (`fork_page`): referencia, `track`, hoja del hijo y,
-   si era escribible o COW, RW = 0 y `PTE_COW` (bit 9) también en el padre
-   (`protect_in` hace `invlpg`; fork recarga CR3 al final).
-3. **`cow_fault`** (`vm.lap`), primero en `exc14`: P = 1 y W = 1 en una hoja
-   COW del proceso en curso (U/S = 1, o 0 cuando una syscall escribe en el
-   búfer del proceso). 1 referencia: escribible sin copiar. Más: marco nuevo
-   cobrado a la zona, copia de 4 KiB por `cow_buf`, `proc_pages` actualizada,
-   `pmm_unref` del viejo. Sin cuota o sin marcos: `cow deny ... why=quota|nomem`
-   y `user_kill` (código 270) solo del que escribe.
-4. **Métricas**: syscall 33 `mem_stat(sel, va)` solo para la zona global
-   (-80 `MSTAT_E_DENIED`, -81 selector, -82 sin mapa, -83 marco que no es del
-   PMM) y `fork cow` en el shell.
-5. **Prueba** `tests/qemu_cow_test.sh` (`make qemu-cow-test`, en `make
-   qemu-test`) con `src/user/cow.lap` y `src/user/cowq.lap`.
+1. **`zone ip <nombre> [a.b.c.d|off]`** (`zm_ip_cmd`): mostrar (`ip=` y
+   `local=`), poner o quitar la IP exclusiva de una zona existente, con o sin
+   manifiesto. `zm_ip` para el valor. Códigos: 30 zona inexistente, 85 la
+   global (nuevo), 63 argumento de más, 84 zona en marcha (nuevo: running o
+   con procesos), 60, 62, 61. Bajo `LK_ZONE | LK_NET`, con IF en 0 al escribir
+   `zone_ip`, y permitido con zonas en segundo plano.
+2. **`zone_local_ip`**: la IP exclusiva manda siempre; sin ella, todo igual que
+   antes. **`net_ip_live`**: una zona sin manifiesto con IP está viva si existe
+   y tiene las syscalls de red; una con manifiesto, solo `running` (la regla de
+   `qemu_zoneip_test.sh` sigue: `halted` no contesta ARP).
+3. **`net_sock_zone_ok`**: segundo candado en `udp_rx`, `tcp_rx_main`
+   (conexión y escuchador) y `send` de UDP y TCP (-99): el socket tiene que ser
+   de la zona dueña de su IP. Cierra el hueco de la syscall 9. Contador `net ip
+   drop=`.
+4. **`zone_ip_set` / `tcp_drop_lip`**: al dejar una IP se sueltan los TCB
+   huérfanos atados a ella (también en `zone destroy`).
+5. **Visibilidad**: `zone ip`, `zone list`, `zone ls` (` ip=` al final, solo
+   con IP exclusiva: las líneas de siempre no cambian), `zone show` y `net stat`
+   (`net ip ... viva=`).
+6. **Persistencia**: `zone save` escribe `ip=`; `zp_parse` acepta un manifiesto
+   guardado sin línea `ip=` (carga sin IP).
+7. **Prueba**: `src/user/zeco.lap` (eco UDP etiquetado, `zone eco`, en
+   `user_imgs.lap`), `udp kbind|kq|kclose` (socket del kernel en la global) y
+   `tests/qemu_zonanet01_test.sh` (`make qemu-zonanet01-test`, en `make
+   qemu-test`).
 
-## Contabilidad de cuota
+## Decisiones
 
-`zone_pages` cuenta marcos físicos. fork cobra solo las tablas del hijo (4
-para un AXE2); las páginas compartidas siguen cobradas a quien las pagó
-(`pmm_zone`). Una copia COW es un marco nuevo cobrado a la zona del que
-escribe: ahí se hace cumplir el tope. Un marco vuelve a su zona una sola vez,
-cuando lo suelta la última referencia: sin fugas y sin `zone_pages` negativo.
-En la prueba (c) la zona queda en `pag=0` y el pool igual.
-
-## Decisiones y cosas que se notaron
-
-- `free_page` niega un marco compartido en vez de restar: liberar a mano un
-  marco que otro usa dejaría un alias. Solo `pmm_unref` suelta referencias.
-- La zona por marco (`pmm_zone`) corrige además un caso viejo: un proceso que
-  pasaba de la global a otra zona (syscall 9) descontaba de esa zona páginas
-  que nunca le cobró.
-- Si fork falla a mitad, una hoja COW del padre con 1 referencia se vuelve
-  escribible en la siguiente escritura, sin copia.
-- `zona.lap` (ztest) barre las syscalls desde una zona: ahora espera -80 para
-  la 33 (antes de esto `make qemu-test` fallaba en «zone syscall flood»).
-- `exit ... freed=` cuenta las páginas que el proceso soltó, compartidas o no;
-  las pruebas con números exactos (`freed=7`, `9`, `10`) no hacen fork y no
-  cambian.
+- 84 y 85 en vez de 81..83: -80..-83 ya son de `mem_stat` y los códigos de zona
+  viajan con signo menos por la syscall 32; ningún centinela vale dos cosas.
+- La zona en marcha se rechaza (84) en vez de cambiar la IP en caliente: sus
+  sockets están atados a la IP vieja y no hay forma limpia de moverlos.
+- Las zonas sin manifiesto con IP no tienen estados: viven mientras existan con
+  `zone net`, como la global. Su IP no se guarda (`zone save` es solo de zonas
+  con manifiesto, 50).
+- La global escucha con un socket del kernel porque con zonas en segundo plano
+  el shell no arma procesos (`shell busy`).
+- `socat` manda un datagrama vacío al cerrar la entrada; la prueba usa
+  `shut-none` para que cada pregunta sea un solo datagrama.
 
 ## Tamaños
 
-Copihue v0.45.34, `make all`.
+Copihue v0.45.44, `make all`.
 
-| | `41128de` | COW-01 |
+| | `6a709f4` | ZONA-NET-01 |
 |---|---|---|
 | `stage2.bin` | 2521 B | 2521 B (tope 4096) |
-| `kernel.bin` | 811573 B | 857158 B, 1675 sectores (tope 8192) |
-| `.bss` | 1050673 B | 1116209 B (+65536) |
-| fin de imagen | `0x5c6a66` | `0x5e1c77` (tope `0x800000`) |
-| `cow` (AXE2) | — | texto 3993 B, 3 páginas (texto, datos, bss) |
+| `kernel.bin` | 998935 B, 1952 sectores | 1015723 B, 1984 sectores (tope 8192) |
+| `.bss` | 1137345 B | 1137345 B (sin cambio) |
+| fin de imagen | `0x6098d8` | `0x60da6c` (tope `0x800000`) |
+| `zeco` (AXE2) | — | 4163 B, texto 4096, 2 páginas |
 
 ## Verificación contra la base
 
-`tests/qemu_cow_test.sh` copiado a un worktree en `41128de`
-(`/tmp/cow01-base-check`, borrado después): **falla** con `FAIL: fork plant no
-escribió cow en la raíz: falta [fs file cow]` (la base no tiene `cow` ni
-`cowq`, ni la syscall 33, ni `fork cow`, y su fork copia cada página). En
-`cow-01`: **pasa**, 7 `ok`.
+`tests/qemu_zonanet01_test.sh` contra la imagen de `6a709f4` compilada en un
+worktree temporal (`build/wt-base`, borrado después): **falla**, salida 1,
+`FAIL: qemu_zonanet01_test (99 comprobaciones)`, 0 `ok` (la base no tiene `zone
+ip`, `zone eco` ni `udp kbind`: `zone fail 11`, `udp fail arg`). Log completo en
+`docs/zonanet01-vs-base-6a709f4.log`. En `zona-net-01`: **pasa**, 10 `ok`,
+`PASS: qemu_zonanet01_test`.
 
 ## Batería
 
-`make qemu-test` completo (UEFI incluido): **332 `ok`, 0 `FAIL`, 0 `SKIP`**,
+`make qemu-test` completo (UEFI incluido): **418 `ok`, 0 `FAIL`, 0 `SKIP`**,
 salida 0. Las apariciones de «FAIL» dentro de líneas `ok` son las que la prueba
-de UEFI espera a propósito.
+de UEFI espera a propósito. `qemu_zoneip_test`, `qemu_zpersist_test`,
+`qemu_zquota_test`, `qemu_red04_test` y las demás pasan sin cambios; la nueva,
+`PASS: qemu_zonanet01_test` (`docs/zonanet01-vs-zona-net-01.log`).
+
+El eco ICMP desde la IP de la zona se verificó leyendo el código
+(`net_send_echo_reply` intercambia origen y destino): slirp no reenvía ICMP del
+anfitrión al invitado, así que no hay prueba de ping a una IP de zona.
 
 ## Pedidos a Copihue
 
-Ninguno: v0.45.34 compiló todo sin cambios; `docs/PEDIDOS_COPIHUE.md` sin
+Ninguno: v0.45.44 compiló todo sin cambios; `docs/PEDIDOS_COPIHUE.md` sin
 cambios.

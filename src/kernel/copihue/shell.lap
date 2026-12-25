@@ -106,8 +106,9 @@ fn cmd_help() -> i64 {
     puts("  zone            zonas: create, ls, exec\n");
     puts("  zone save|unsave|load|autoboot|disk|show  manifiestos en /etc/zonas\n");
     puts("  zone dquota <nombre> [bloques]  cuota de disco de la zona (0 = sin tope)\n");
+    puts("  zone ip <nombre> [a.b.c.d|off]  IP exclusiva de la zona\n");
     puts("  net             ARP, ping, IRQ y descarte; up, down, stat, ping, arp, hold\n");
-    puts("  udp             sockets UDP: test, plant, stat\n");
+    puts("  udp             sockets UDP: test, plant, stat, kbind, kq, kclose\n");
     puts("  tcp             sockets TCP: test, plant, stat\n");
     puts("  trace           sondas: ls on off dump count clear stat filter plant agg\n");
     puts("  traza           trazas desde anillo 3: ls on off dump count\n");
@@ -498,6 +499,8 @@ fn bg_cmd_ok() -> i64 {
         if (fs_is("disk") || fs_is("show")) { return 1; }
         // ZONA-QUOTA-01: `zone dquota` (lee el fs con LK_FS).
         if (fs_is("dquota")) { return 1; }
+        // ZONA-NET-01: `zone ip` (LK_ZONE y LK_NET; con una zona en marcha da 84).
+        if (fs_is("ip")) { return 1; }
         return 0;
     }
     // SHELL-PREEMPT: el fs tiene su candado (LK_FS), así que con zonas en
@@ -537,6 +540,8 @@ fn bg_cmd_ok() -> i64 {
     if (cmd_is("udp") || cmd_is("tcp")) {
         if (fs_scan(3, fs_sub) < 0) { return 0; }
         if (fs_is("stat") || fs_is("plant")) { return 1; }
+        // ZONA-NET-01: el socket UDP del kernel en la global (bajo LK_NET).
+        if (cmd_is("udp") && (fs_is("kbind") || fs_is("kq") || fs_is("kclose"))) { return 1; }
         return 0;
     }
     return 0;
@@ -573,6 +578,9 @@ fn cmd_locks() -> i64 {
         if (fs_is("disk") || fs_is("pget")) { return LKB_FS | LKB_ZONE; }
         // ZONA-QUOTA-01: `zone dquota <nombre>` cuenta la raíz en el disco.
         if (fs_is("dquota")) { return LKB_FS | LKB_ZONE; }
+        // ZONA-NET-01: `zone ip` cambia zone_ip, que leen ARP y la entrega
+        // (net_ip_live), y suelta TCB huérfanos (tcp_drop_lip).
+        if (fs_is("ip")) { return LKB_ZONE | LKB_NET; }
         return LKB_ZONE;
     }
     return 0;

@@ -153,7 +153,7 @@ La ABI cambió en RD-01b: `syscall fn sys_user` recibe ahora 5 argumentos
 | Nº | Llamada | Resultado |
 |---|---|---|
 | 12 | `bind(puerto)` | el fd (0..3); `-22` puerto fuera de 1..65535; `-98` en uso; `-24` sin fd o sin socket libre; `-100` red apagada |
-| 13 | `send(fd, buf, largo, dst)` | 0; `-9` fd malo; `-14` puntero; `-22` largo o puerto; `-100`, `-113`, `-5` |
+| 13 | `send(fd, buf, largo, dst)` | 0; `-9` fd malo; `-14` puntero; `-22` largo o puerto; `-99` la IP del socket no es la de la zona del proceso (ZONA-NET-01); `-100`, `-113`, `-5` |
 | 14 | `recv(fd, buf, max, src, plazo)` | largo (recortado a `max`); `-11` nada y plazo 0; `-110` venció el plazo; `-9`; `-14`; `-22` |
 | 15 | `close(fd)` | 0; `-9` |
 | 16 | `ticks()` | ticks del PIT, para plazos |
@@ -290,7 +290,7 @@ rango que UDP (`uptr_range_ok`, ahora compartido), pero hasta 4096 bytes.
 | 17 | `listen(puerto)` | el fd; `-22` puerto fuera de 1..65535; `-98` en uso; `-24` sin fd o TCB; `-100` red apagada |
 | 18 | `accept(fd, plazo)` | fd nuevo; `-9`; `-22` no es escuchador; `-11` nada y plazo 0; `-110`; `-24` |
 | 19 | `connect(dst, plazo)` | el fd; plazo 1..6000 (`-22` si no); `-113` sin ARP de la puerta; `-111` rechazada; `-104`; `-110` venció (el intento se aborta); `-24` |
-| 20 | `send(fd, buf, largo, plazo)` | bytes copiados al buffer de envío (>= 1; puede ser menos que `largo`); 0 si `largo` es 0; `-14` puntero; `-22` largo; `-32` el socket ya no envía; `-104`/`-111` error del socket; `-11` buffer lleno y plazo 0; `-110` |
+| 20 | `send(fd, buf, largo, plazo)` | bytes copiados al buffer de envío (>= 1; puede ser menos que `largo`); 0 si `largo` es 0; `-14` puntero; `-22` largo; `-99` la IP del socket no es la de la zona del proceso (ZONA-NET-01); `-32` el socket ya no envía; `-104`/`-111` error del socket; `-11` buffer lleno y plazo 0; `-110` |
 | 21 | `recv(fd, buf, max, plazo)` | bytes (1..max); **0 = el par cerró y no queda nada**; `-14`; `-22`; error del socket; `-11`; `-110` |
 | 22 | `close(fd)` | 0; `-9` |
 
@@ -711,6 +711,72 @@ red», -100 «la red está apagada», -99 «esa IP no es tuya».
 
 Dos zonas pueden escuchar el 80 a la vez si tienen IP distinta. La prueba
 es `tests/qemu_zoneip_test.sh` (ver `docs/zonas.md`, «Prueba de ZONAS-IP»).
+
+## IP exclusiva por zona (ZONA-NET-01)
+
+`zone ip <nombre> [a.b.c.d|off]` (desde el shell, solo la zona global) le pone
+o le quita a una zona que ya existe su IP exclusiva: el mismo `zone_ip[z]` que
+la clave `ip=` de un manifiesto, con las mismas pruebas (`zm_ip`), en una zona
+con manifiesto o sin él. El comando, los códigos y la persistencia están en
+`docs/zonas.md`, «IP exclusiva con zone ip». Lo que cambia en la red:
+
+| Zona | IP local (`zone_local_ip`) | viva (`net_ip_live`: contesta ARP y recibe) |
+|---|---|---|
+| global (0) | `10.0.2.15`, fija (`zone ip global` da 85) | siempre |
+| con manifiesto e IP (`ip=` o `zone ip`) | esa IP | solo `running` (`defined`, `exited`, `halted` y `cpu-stopped` no) |
+| con manifiesto sin IP | ninguna: sin red (`-101`) | — |
+| sin manifiesto con IP (`zone ip`) | esa IP (antes de ZONA-NET-01 era siempre la de la global) | mientras la zona exista y tenga las syscalls de red (`zone net`) |
+| sin manifiesto sin IP | la de la global, como antes | (la de la global) |
+
+**ARP e ICMP.** `net_arp` contesta un who-has por una IP de zona solo si está
+viva, con esa IP de origen. El eco ICMP (`net_send_echo_reply`) y el
+port-unreachable de UDP (`udp_icmp_build`) salen de la IP a la que iba el
+paquete, que `net_ip` ya vio viva: un ping a `10.0.2.21` lo contesta
+`10.0.2.21`, y a una zona `halted` no lo contesta nadie.
+
+**Entrada.** Nada cambia en la clave: UDP por (IP destino, puerto), TCP por
+(IP destino, puerto, par) y el escuchador por (IP destino, puerto). Como
+`bind` y `listen` solo aceptan la IP de la zona del proceso (`net_sock_lip`,
+-99 para otra) y dos zonas vivas no comparten IP (61), lo que va a la IP de la
+zona A solo puede encontrar sockets de procesos de A. Encima de eso,
+ZONA-NET-01 agrega un segundo candado (`net_sock_zone_ok`, `net.lap`): al
+entregar (`udp_rx`; `tcp_rx_main` para la conexión y para el escuchador de un
+SYN) el socket tiene que ser de un proceso cuya zona tiene esa IP local. Si no
+(un proceso de la global que abrió un socket en `10.0.2.15` y después pasó a
+una zona con IP propia con la syscall 9), se descarta en silencio y suma
+`net ip drop=` en `net stat`. Los sockets del kernel (`udp test`, `tcp test`,
+`udp kbind`) y los TCB sin fd no se miran.
+
+**Salida.** `send` de UDP (13) y de TCP (20) mira lo mismo antes de mandar: si
+la IP del socket no es la de la zona del proceso, -99 (`NET_E_ADDR`) y no sale
+nada. Así un socket de una zona con IP exclusiva siempre sale con esa IP, en la
+cabecera IPv4 y en la pseudo-cabecera, nunca con `10.0.2.15` ni con la de otra
+zona.
+
+**Cambiar la IP.** Con la zona en marcha (`running`, o con procesos vivos o
+zombis: `zone_busy`) `zone ip` da 84 y no toca nada: sus sockets siguen atados
+a la IP de antes. Sin procesos no hay sockets de UDP ni TCP con fd; los TCB
+huérfanos (TIME_WAIT, cierres en curso) que quedaron en la IP vieja se sueltan
+(`tcp_drop_lip`), para que otra zona que la tome no herede esas conexiones. El
+cambio se hace con IF en 0 (la IRQ de red lee `zone_ip`) y bajo `LK_ZONE` y
+`LK_NET` (`cmd_locks`).
+
+**`net stat`.** Después de `net live`, una línea por IP local:
+
+    net ip 0 global 10.0.2.15 viva=1
+    net ip <id> <nombre> <a.b.c.d> viva=<0|1>    (zonas con IP exclusiva)
+    net ip drop=<entregas o envíos negados por net_sock_zone_ok>
+
+**Socket del kernel en la global.** Con zonas en segundo plano el shell no arma
+procesos, así que para que la global escuche un puerto a la vez que las zonas
+hay un socket UDP del kernel (dueño `UDP_K1`) en `10.0.2.15`: `udp kbind
+<puerto>` (`udp kbind <puerto> ok`, o `udp kbind fail -22|-98|-24`), `udp kq`
+(`udp kq <puerto> n=<datagramas> dato=<el primero o ->`, vacía la cola; `udp kq
+fail -9` sin socket) y `udp kclose`. No contesta: solo cuenta lo que le llega.
+`udp test` lo cierra (`udp_reset`).
+
+La prueba es `tests/qemu_zonanet01_test.sh` (`docs/zonas.md`, «Prueba de
+ZONA-NET-01»).
 
 ## Candado LK_NET (RED-04)
 

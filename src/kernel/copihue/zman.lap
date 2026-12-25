@@ -103,6 +103,8 @@ fn zm_slug(c: i64) -> *u8 {
     if (c == ZE_NOFS) { return "sin-fs-v2"; }
     if (c == ZE_PAUTO) { return "autoboot-invalido"; }
     if (c == ZE_DQBAD) { return "dquota-invalida"; }
+    if (c == ZE_IPBUSY) { return "zona-en-marcha"; }
+    if (c == ZE_IPGLOBAL) { return "ip-de-la-global"; }
     return "?";
 }
 
@@ -144,7 +146,7 @@ fn zm_clear(z: i64) -> i64 {
     zone_mcpu[z] = 0;
     zone_cputot[z] = 0;
     zone_kpend[z] = 0;
-    zone_ip[z] = 0;
+    zone_ip_set(z, 0);
     zone_auto[z] = 0;
     zone_bg[z] = 0;
     zone_dquota[z] = 0;
@@ -803,13 +805,84 @@ fn zm_list() -> i64 {
             if (zone_st[z] != 0) { zm_puts_prog(z); } else { putc('-'); }
             puts(" ip=");
             let ip = zone_local_ip(z);
-            // Una zona sin manifiesto y sin `zone net` no tiene red.
-            if (z > 0 && zone_st[z] == 0 && (zone_mask[z] & ((1 << 12) | (1 << 17) | (1 << 19))) == 0) { ip = 0; }
+            // Una zona sin manifiesto y sin `zone net` no tiene red (salvo que
+            // tenga IP exclusiva de `zone ip`, ZONA-NET-01: esa se muestra).
+            if (z > 0 && zone_st[z] == 0 && zone_ip[z] == 0 && zone_has_net(z) == 0) { ip = 0; }
             if (ip != 0) { put_ip(ip); } else { putc('-'); }
             putc('\n');
         }
         z = z + 1;
     }
+    return 0;
+}
+
+// ---- ZONA-NET-01: zone ip <nombre> [a.b.c.d|off] ----
+// Solo desde el shell (la zona global: cmd_zone niega a las demás con `zone
+// denied`). La IP exclusiva es zone_ip[z], la misma de la clave ip= de un
+// manifiesto: sirve para zonas con manifiesto y sin él. `zone save` la guarda
+// en /etc/zonas/<nombre> (ip=) en las que tienen manifiesto.
+//   zone ip <nombre>               zone ip <nombre> ip=<a.b.c.d|-> local=<a.b.c.d|->
+//                                  (local: la IP con la que la zona abre sockets,
+//                                  zone_local_ip; '-' = sin red)
+//   zone ip <nombre> <a.b.c.d>     zone ip <nombre> <a.b.c.d> ok
+//   zone ip <nombre> off           zone ip <nombre> off ok
+// Códigos, en este orden: 30 sin nombre o zona inexistente, 85 la global, 63
+// algo más después del valor, 84 zona en marcha (running o con procesos), y
+// del valor (zm_ip, los mismos de la clave ip=) 60 mal formada, 62 reservada,
+// 61 duplicada (la global o la de otra zona viva; la propia no cuenta).
+fn zm_ip_cmd(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_name);
+    if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
+    let z = zone_by_name(fs_name);
+    if (z < 0) { return zm_fail(ZE_NOZONE); }
+    if (z == 0) { return zm_fail(ZE_IPGLOBAL); }
+    while (p < line_len && (line[p] & 255) == 32) { p = p + 1; }
+    if (p >= line_len) {
+        puts("zone ip ");
+        zone_puts_name(z);
+        puts(" ip=");
+        if (zone_ip[z] != 0) { put_ip(zone_ip[z]); } else { putc(45); }
+        puts(" local=");
+        let lip = zone_local_ip(z);
+        if (zone_st[z] == 0 && zone_ip[z] == 0 && zone_has_net(z) == 0) { lip = 0; }
+        if (lip != 0) { put_ip(lip); } else { putc(45); }
+        putc(10);
+        return 0;
+    }
+    // El valor, tal cual, a zm_val / zm_vlen (como una línea de manifiesto).
+    fs_zero(zm_val, 96);
+    zm_vlen = 0;
+    let toolong = 0;
+    while (p < line_len && (line[p] & 255) != 32) {
+        if (zm_vlen < 95) {
+            zm_val[zm_vlen] = line[p];
+            zm_vlen = zm_vlen + 1;
+        } else { toolong = 1; }
+        p = p + 1;
+    }
+    while (p < line_len && (line[p] & 255) == 32) { p = p + 1; }
+    if (p < line_len) { return zm_fail(ZE_MODE); }
+    let off = 0;
+    if (zm_vlen == 3 && (zm_val[0] & 255) == 111 && (zm_val[1] & 255) == 102 && (zm_val[2] & 255) == 102) { off = 1; }
+    if (zone_busy(z) != 0) { return zm_fail(ZE_IPBUSY); }
+    let v = 0;
+    if (off == 0) {
+        if (toolong != 0) { return zm_fail(ZE_IPFMT); }
+        zm_ipskip = z + 1;
+        let r = zm_ip();
+        zm_ipskip = 0;
+        if (r != 0) { return zm_fail(r); }
+        v = zm_ipv;
+    }
+    // La IRQ de red lee zone_ip (net_ip_live) y la tabla de TCP.
+    let iflags: u64 = irq_save();
+    zone_ip_set(z, v);
+    irq_restore(iflags);
+    puts("zone ip ");
+    zone_puts_name(z);
+    putc(32);
+    if (v != 0) { put_ip(v); } else { puts("off"); }
+    puts(" ok\n");
     return 0;
 }
 
@@ -964,5 +1037,16 @@ fn zm_plant_red() -> i64 {
     let r = fs_write("zred", exec_buf, n);
     if (r != 0) { return exec_fail(r); }
     puts("zone red plant ok\n");
+    return 0;
+}
+
+// `zone eco` (ZONA-NET-01): escribe en el disco el programa de prueba zeco
+// (src/user/zeco.lap), el eco UDP de tests/qemu_zonanet01_test.sh.
+fn zm_plant_eco() -> i64 {
+    let n = zeco_fill(exec_buf);
+    if (n < 32 || n > 65568) { return exec_fail(9); }
+    let r = fs_write("zeco", exec_buf, n);
+    if (r != 0) { return exec_fail(r); }
+    puts("zone eco plant ok\n");
     return 0;
 }

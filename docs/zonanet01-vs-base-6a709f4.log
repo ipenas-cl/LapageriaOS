@@ -1,0 +1,112 @@
+# tests/qemu_zonanet01_test.sh contra la base 6a709f4 (imagen compilada en un worktree temporal, Copihue v0.45.44)
+# resultado: exit=1
+FAIL: 'zone eco' debía dar 'zone eco plant ok': zone fail 11|
+FAIL: 'zone ip za' debía dar 'zone ip za ip=- local=-': zone fail 11|
+FAIL: sección con 2 fallas: (a) za y zb de manifiestos sin ip=: zone ip za da ip=- local=- y zone list ip=-
+FAIL: 'zone ip' debía dar 'zone fail 30 zona-inexistente': zone fail 11|
+FAIL: 'zone ip nada 10.0.2.21' debía dar 'zone fail 30 zona-inexistente': zone fail 11|
+FAIL: 'zone ip nada' debía dar 'zone fail 30 zona-inexistente': zone fail 11|
+FAIL: 'zone ip global 10.0.2.21' debía dar 'zone fail 85 ip-de-la-global': zone fail 11|
+FAIL: 'zone ip global' debía dar 'zone fail 85 ip-de-la-global': zone fail 11|
+FAIL: 'zone ip za 10.0.2.15' debía dar 'zone fail 61 ip-duplicada': zone fail 11|
+FAIL: 'zone ip za 10.0.2.2' debía dar 'zone fail 62 ip-reservada': zone fail 11|
+FAIL: 'zone ip za 0.0.0.0' debía dar 'zone fail 62 ip-reservada': zone fail 11|
+FAIL: 'zone ip za 255.255.255.255' debía dar 'zone fail 62 ip-reservada': zone fail 11|
+FAIL: 'zone ip za 127.0.0.1' debía dar 'zone fail 62 ip-reservada': zone fail 11|
+FAIL: 'zone ip za 224.0.0.1' debía dar 'zone fail 62 ip-reservada': zone fail 11|
+FAIL: 'zone ip za 10.0.2.256' debía dar 'zone fail 60 ip-mal-formada': zone fail 11|
+FAIL: 'zone ip za 10.0.2' debía dar 'zone fail 60 ip-mal-formada': zone fail 11|
+FAIL: 'zone ip za abc' debía dar 'zone fail 60 ip-mal-formada': zone fail 11|
+FAIL: 'zone ip za 010.0.2.21' debía dar 'zone fail 60 ip-mal-formada': zone fail 11|
+FAIL: 'zone ip za 10.0.2.21.1' debía dar 'zone fail 60 ip-mal-formada': zone fail 11|
+FAIL: 'zone ip za 10.0.2.1600000000000' debía dar 'zone fail 60 ip-mal-formada': zone fail 11|
+FAIL: 'zone ip za 10..2.21' debía dar 'zone fail 60 ip-mal-formada': zone fail 11|
+FAIL: 'zone ip za 10.0.2.21 extra' debía dar 'zone fail 63 modo-desconocido': zone fail 11|
+FAIL: 'zone ip za' debía dar 'zone ip za ip=- local=-': zone fail 11|
+FAIL: sección con 20 fallas: (b) códigos: 30 sin nombre o zona inexistente, 85 la global, 61 la IP de la global, 62 reservadas (puerta, 0.0.0.0, difusión, loopback, multicast), 60 mal formadas, 63 argumento de más; ninguno cambió la IP
+FAIL: 'zone ip za 10.0.2.21' debía dar 'zone ip za 10.0.2.21 ok': zone fail 11|
+FAIL: 'zone ip zb 10.0.2.21' debía dar 'zone fail 61 ip-duplicada': zone fail 11|
+FAIL: 'zone ip zb 10.0.2.22' debía dar 'zone ip zb 10.0.2.22 ok': zone fail 11|
+FAIL: 'zone ip za 10.0.2.21' debía dar 'zone ip za 10.0.2.21 ok': zone fail 11|
+FAIL: 'zone ip za' debía dar 'zone ip za ip=10.0.2.21 local=10.0.2.21': zone fail 11|
+FAIL: 'zone ip zb' debía dar 'zone ip zb ip=10.0.2.22 local=10.0.2.22': zone fail 11|
+FAIL: 'zone create /m/zd' debía dar 'zone fail 61 ip-duplicada': zone created 3 zd defined|
+FAIL: zone list za: zone list 1 za estado=defined mem=0/32 max=0 cpu=0/20 ticks=0/- prog=zeco ip=-
+FAIL: zone list zb: zone list 2 zb estado=defined mem=0/32 max=0 cpu=0/20 ticks=0/- prog=zeco ip=-
+FAIL: zone ls za: zone 0 global root=/ cap=32768 proc=0/8 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|zone 1 za root=/zonas/za cap=32 proc=0/2 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|zone 2 zb root=/zonas/zb cap=32 proc=0/2 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|zone 3 zd root=/zonas/zd cap=16 proc=0/2 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|
+FAIL: zone ls zb: zone 0 global root=/ cap=32768 proc=0/8 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|zone 1 za root=/zonas/za cap=32 proc=0/2 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|zone 2 zb root=/zonas/zb cap=32 proc=0/2 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|zone 3 zd root=/zonas/zd cap=16 proc=0/2 pag=0 niega=0 fuga=0 max=0 cpu=0/20 tot=0|
+FAIL: 'net stat' sin 'net ip 0 global 10.0.2.15 viva=1': net on 0 irq 0 irqs 0 isr 0 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: 'net stat' sin 'net ip 1 za 10.0.2.21 viva=0': net on 0 irq 0 irqs 0 isr 0 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: 'net stat' sin 'net ip 2 zb 10.0.2.22 viva=0': net on 0 irq 0 irqs 0 isr 0 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: sección con 14 fallas: (b) zone ip za 10.0.2.21 y zb 10.0.2.22: la de za en zb 61, repetir la propia sirve, un manifiesto con 10.0.2.22 61; zone ip, zone list, zone ls y net stat (viva=0, defined)
+FAIL: 'zone create zc 8' debía dar 'zone created 3': zone created 4|
+FAIL: 'zone ip zc' debía dar 'zone ip zc ip=- local=-': zone fail 11|
+FAIL: 'zone ip zc' debía dar 'zone ip zc ip=- local=10.0.2.15': zone fail 11|
+FAIL: 'zone ip zc 10.0.2.23' debía dar 'zone ip zc 10.0.2.23 ok': zone fail 11|
+FAIL: 'zone ip zc' debía dar 'zone ip zc ip=10.0.2.23 local=10.0.2.23': zone fail 11|
+FAIL: zone list zc: zone list 4 zc estado=sin-manifiesto mem=0/8 max=0 cpu=0/20 ticks=0/- prog=- ip=10.0.2.15
+FAIL: 'net stat' sin 'net ip 3 zc 10.0.2.23 viva=1': net on 1 irq 11 irqs 1 isr 1 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: udpeco en zc (10.0.2.23): socat recibió []
+FAIL: 'zone ip zc off' debía dar 'zone ip zc off ok': zone fail 11|
+FAIL: 'zone ip zc' debía dar 'zone ip zc ip=- local=10.0.2.15': zone fail 11|
+FAIL: sección con 10 fallas: (c) zc sin manifiesto: sin zone net ip=- local=-; con zone net local=10.0.2.15; zone ip zc 10.0.2.23: udpeco contesta por 10.0.2.23 (viva=1); zone ip zc off: vuelve a la global y 10.0.2.23 calla
+FAIL: 'udp kbind 7777' debía dar 'udp kbind 7777 ok': udp fail arg|
+FAIL: 'zone boot za bg' sin 'zone boot bg za pid=[0-9]*': zone fail 51 programa-inexistente|
+FAIL: zeco en za: no hay 'zeco za bind=0'
+FAIL: 'zone boot zb bg' sin 'zone boot bg zb pid=[0-9]*': zone fail 51 programa-inexistente|
+FAIL: zeco en zb: no hay 'zeco zb bind=0'
+FAIL: 'zone ip za 10.0.2.25' debía dar 'zone fail 84 zona-en-marcha': zone fail 11|
+FAIL: 'zone ip za off' debía dar 'zone fail 84 zona-en-marcha': zone fail 11|
+FAIL: 'zone ip zb 10.0.2.21' debía dar 'zone fail 84 zona-en-marcha': zone fail 11|
+FAIL: 'zone ip za' debía dar 'zone ip za ip=10.0.2.21 local=10.0.2.21': zone fail 11|
+FAIL: 'net stat' sin 'net ip 1 za 10.0.2.21 viva=1': net on 1 irq 11 irqs 3 isr 3 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: 'net stat' sin 'net ip 2 zb 10.0.2.22 viva=1': net on 1 irq 11 irqs 3 isr 3 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: sección con 11 fallas: (d) za y zb running con zeco en 7777: cambiar o quitar la IP de una zona en marcha da 84 (la IP no cambia); net stat viva=1
+FAIL: 10.0.2.21: socat recibió [], esperaba za:para21
+FAIL: 10.0.2.22: socat recibió [], esperaba zb:para22
+FAIL: 'udp kq' debía dar 'udp kq 7777 n=0 dato=-': udp fail arg|
+FAIL: 'udp kq' debía dar 'udp kq 7777 n=1 dato=para15': udp fail arg|
+FAIL: 10.0.2.21 otra vez: []
+FAIL: za no anotó para21
+FAIL: zb no anotó para22
+FAIL: za no anotó otra21
+FAIL: 'udp kq' debía dar 'udp kq 7777 n=0 dato=-': udp fail arg|
+FAIL: 'net stat' sin 'net ip drop=0': net on 1 irq 11 irqs 8 isr 8 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: sección con 10 fallas: (d) el 7777 en 10.0.2.21, 10.0.2.22 y 10.0.2.15 a la vez: 10.0.2.21 lo contesta solo za (za:...), 10.0.2.22 solo zb, 10.0.2.15 llega solo al socket de la global (udp kq n=1) y a ninguna zona; 10.0.2.24 no contesta; net ip drop=0
+FAIL: 'zone halt za' debía dar 'zone halted za pag=0': zone fail 45 zona-no-corre|
+FAIL: 'net stat' sin 'net ip 1 za 10.0.2.21 viva=0': net on 1 irq 11 irqs 8 isr 8 poll 0|net ring 32 rxo 0 mpc 0|net live arp 0 arpok 0 ping 0 pingok 0|
+FAIL: zb tras el halt de za: []
+FAIL: 'zone halt zb' debía dar 'zone halted zb pag=0': zone fail 45 zona-no-corre|
+FAIL: 'udp kclose' debía dar 'udp kclose ok': udp fail arg|
+FAIL: sección con 5 fallas: (d) zone halt za: viva=0 y 10.0.2.21 calla (nadie más recibe lo suyo); zb sigue contestando; halt de zb; sin zone leak
+FAIL: /etc/zonas/za sin ip=10.0.2.21: fs live lzm=1|name=za|program=zeco|mem=32|procs=2|cpu=-|cputot=-|syscalls=1,5,7,12,13,14,15,16|ip=-|autoboot=0|crc=af7272f4||
+FAIL: 'zone ip zb off' debía dar 'zone ip zb off ok': zone fail 11|
+FAIL: 'zone ip zb' debía dar 'zone ip zb ip=- local=-': zone fail 11|
+FAIL: 'zone disk' debía dar 'zone disk zv ok autoboot=0 sin-cargar': zone disk za ok autoboot=0 definida|zone disk zb ok autoboot=0 definida|zone disk zv fail 73 manifiesto-corrupto|zone disk total=3|
+FAIL: sección con 4 fallas: (e) zone save za con ip=10.0.2.21; zone ip zb off y save con ip=-; un manifiesto guardado sin línea ip= (zv) pasa zone disk
+FAIL: autoload: zv no cargó: zone autoload za loaded 1 autoboot=0|zone autoload zb loaded 2 autoboot=0|zone autoload zv fail 73 manifiesto-corrupto|zone autoload ok cargadas=2 ya=0 rechazadas=1|
+FAIL: autoload: zone autoload za loaded 1 autoboot=0|zone autoload zb loaded 2 autoboot=0|zone autoload zv fail 73 manifiesto-corrupto|zone autoload ok cargadas=2 ya=0 rechazadas=1|
+FAIL: 'zone ip za' debía dar 'zone ip za ip=10.0.2.21 local=10.0.2.21': zone fail 11|
+FAIL: 'zone ip zb' debía dar 'zone ip zb ip=- local=-': zone fail 11|
+FAIL: 'zone ip zv' debía dar 'zone ip zv ip=- local=-': zone fail 11|
+FAIL: zone list zv: 
+FAIL: zone show za: zone show za name=za program=zeco mem=32 procs=2 cpu=- cputot=- syscalls=1,5,7,12,13,14,15,16 ip=- autoboot=0|
+FAIL: zone show zv: zone fail 30 zona-inexistente|
+FAIL: 'zone ip zb 10.0.2.21' debía dar 'zone fail 61 ip-duplicada': zone fail 11|
+FAIL: 'zone boot za bg' sin 'zone boot bg za pid=[0-9]*': zone fail 51 programa-inexistente|
+FAIL: zeco en za tras el reinicio no abrió el 7777
+FAIL: za tras el reinicio por 10.0.2.21: []
+FAIL: 'zone halt za' debía dar 'zone halted za pag=0': zone fail 45 zona-no-corre|
+FAIL: 'zone ip za off' debía dar 'zone ip za off ok': zone fail 11|
+FAIL: 'zone ip za' debía dar 'zone ip za ip=- local=-': zone fail 11|
+FAIL: sección con 15 fallas: (e) reinicio real sobre el mismo disco: za vuelve con 10.0.2.21 (zone ip, zone show; zb no la puede tomar: 61) y zeco contesta por ella; zb (ip=-) y zv (sin línea ip=) cargan sin IP; zone ip za off la limpia
+FAIL: pcap: no hay ARP reply por 10.0.2.21: 04:44:36.203551 ARP, Request who-has 10.0.2.2 tell 10.0.2.15, length 46|04:44:36.203577 ARP, Reply 10.0.2.2 is-at 52:55:0a:00:02:02, length 50|04:44:36.993074 ARP, Request who-has 10.0.2.23 tell 10.0.2.2, length 46|04:44:42.979184 ARP, Request who-has 10.0.2.23 tell 10.0.2.2, length 46|04:45:12.252397 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:14.264907 ARP, Request who-has 10.0.2.22 tell 10.0.2.2, length 46|04:45:19.127636 ARP, Request who-has 10.0.2.24 tell 10.0.2.2, length 46|04:45:21.136105 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:24.626512 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:26.640221 ARP, Request who-has 10.0.2.22 tell 10.0.2.2, length 46|
+FAIL: pcap: no hay ARP reply por 10.0.2.22: 04:44:36.203551 ARP, Request who-has 10.0.2.2 tell 10.0.2.15, length 46|04:44:36.203577 ARP, Reply 10.0.2.2 is-at 52:55:0a:00:02:02, length 50|04:44:36.993074 ARP, Request who-has 10.0.2.23 tell 10.0.2.2, length 46|04:44:42.979184 ARP, Request who-has 10.0.2.23 tell 10.0.2.2, length 46|04:45:12.252397 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:14.264907 ARP, Request who-has 10.0.2.22 tell 10.0.2.2, length 46|04:45:19.127636 ARP, Request who-has 10.0.2.24 tell 10.0.2.2, length 46|04:45:21.136105 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:24.626512 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:26.640221 ARP, Request who-has 10.0.2.22 tell 10.0.2.2, length 46|
+FAIL: pcap: no hay ARP reply por 10.0.2.23: 04:44:36.203551 ARP, Request who-has 10.0.2.2 tell 10.0.2.15, length 46|04:44:36.203577 ARP, Reply 10.0.2.2 is-at 52:55:0a:00:02:02, length 50|04:44:36.993074 ARP, Request who-has 10.0.2.23 tell 10.0.2.2, length 46|04:44:42.979184 ARP, Request who-has 10.0.2.23 tell 10.0.2.2, length 46|04:45:12.252397 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:14.264907 ARP, Request who-has 10.0.2.22 tell 10.0.2.2, length 46|04:45:19.127636 ARP, Request who-has 10.0.2.24 tell 10.0.2.2, length 46|04:45:21.136105 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:24.626512 ARP, Request who-has 10.0.2.21 tell 10.0.2.2, length 46|04:45:26.640221 ARP, Request who-has 10.0.2.22 tell 10.0.2.2, length 46|
+FAIL: pcap: no hay UDP de 10.0.2.21:7777
+FAIL: pcap: la respuesta za:para21 no salió de 10.0.2.21
+FAIL: pcap: no hay UDP de 10.0.2.22:7777
+FAIL: pcap: la respuesta zb:para22 no salió de 10.0.2.22
+FAIL: pcap: no hay UDP de 10.0.2.23:7777 (udpeco en zc)
+FAIL: sección con 8 fallas: (f) pcap: ARP reply por 10.0.2.21, 10.0.2.22 y 10.0.2.23, no por 10.0.2.24; za:... sale de 10.0.2.21, zb:... de 10.0.2.22, udpeco de zc de 10.0.2.23; nada de 10.0.2.15:7777 ni de 10.0.2.24
+FAIL: qemu_zonanet01_test (99 comprobaciones)

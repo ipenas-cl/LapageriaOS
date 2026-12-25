@@ -496,7 +496,7 @@ clave de hasta 15 bytes.
 | `cputot` | tope total de ticks desde el arranque, 1..100000 | sin tope |
 | `syscalls` | lista `n,n,...` de syscalls permitidas | `1,5,6,7,8` |
 | `base` | directorio del que la raíz nace como clon | raíz vacía |
-| `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona») | sin IP: la zona no tiene red |
+| `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona»); se cambia después con `zone ip` (ZONA-NET-01) | sin IP: la zona no tiene red |
 | `procs` | tope de procesos vivos o zombis de la zona, 1..8 (`NPROC`; SCHED) | 2 |
 | `dquota` | cuota de bloques en disco de `/zonas/<nombre>`, 1..1024 (ZONA-QUOTA-01, ver «Cuota de disco»); otro valor: 80 | sin tope |
 
@@ -654,7 +654,7 @@ global, como en `zone exec`.
 
 `zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
 signo menos. Son 30..63, más 66 y 67 (SCHED) y 68..79 (ZONA-PERSIST-01, ver
-«Persistencia de manifiestos»), y 80 (ZONA-QUOTA-01, ver «Cuota de disco»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
+«Persistencia de manifiestos»), y 80 (ZONA-QUOTA-01, ver «Cuota de disco»), y 84 y 85 (ZONA-NET-01, ver «IP exclusiva con zone ip»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
 16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
 compañía. Son el canal del shell y de la 32: no se confunden con los
 códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42, -122), que son otro
@@ -700,6 +700,9 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 66 | `tabla-llena` | la tabla de procesos del kernel está llena (las 8 ranuras, vivos o zombis): `zone boot <z> bg`, y -66 en la syscall 32 (SCHED) |
 | 67 | `zonas-en-segundo-plano` | `zone boot <z>` sin `bg` con zonas en segundo plano vivas (SCHED) |
 | 80 | `dquota-invalida` | cuota de disco mal formada: `zone dquota <z> <algo>` fuera de 0..1024, sin cifras o con algo más; `dquota=` de un manifiesto fuera de 1..1024 (ZONA-QUOTA-01) |
+| 81..83 | — | sin usar (ZONA-NET-01): -80 a -83 son de `mem_stat` (`MSTAT_E_*`) |
+| 84 | `zona-en-marcha` | `zone ip <z> <a.b.c.d>` o `zone ip <z> off` con la zona `running` o con procesos (vivos o zombis): la IP no se cambia en caliente (ZONA-NET-01) |
+| 85 | `ip-de-la-global` | `zone ip global ...`: la IP de la global (`10.0.2.15`) es fija (ZONA-NET-01) |
 
 Hasta ZONAS-IP no tenían prueba propia 52, 53, 54 (desde el shell), 57 y
 58; ahora las tiene `tests/qemu_zoneip_test.sh` (ver «Prueba de ZONAS-IP»).
@@ -762,6 +765,87 @@ procesos que atiendan: no contesta ARP y lo que llega a su IP se descarta.
 La respuesta ARP y todo lo que sale de un socket de la zona llevan su IP.
 
 **`zone list`** muestra la IP (`ip=10.0.2.16`, `ip=-` sin IP).
+
+### IP exclusiva con zone ip (ZONA-NET-01)
+
+`zone ip <nombre> [a.b.c.d|off]` pone, muestra o quita la IP exclusiva de una
+zona que ya existe, tenga o no manifiesto (`zm_ip_cmd`, `zman.lap`). Es el
+mismo `zone_ip[z]` que la clave `ip=` del manifiesto: lo que diga `zone ip`
+vale igual que si viniera del manifiesto (ARP, entrada, salida, `zone list`,
+`zone save`). Solo desde el shell: el comando `zone` entero es de la zona
+global (`cmd_zone`: `zone denied` en cualquier otro contexto), y una zona no
+tiene syscall para pedirlo (la 32 no tiene op de IP). Toma `LK_ZONE` y `LK_NET`
+(`cmd_locks`) y se puede usar con zonas en segundo plano (`bg_cmd_ok`).
+
+    zone ip <nombre>            zone ip <nombre> ip=<a.b.c.d|-> local=<a.b.c.d|->
+    zone ip <nombre> <a.b.c.d>  zone ip <nombre> <a.b.c.d> ok
+    zone ip <nombre> off        zone ip <nombre> off ok
+
+`ip=` es la IP exclusiva (`-` si no tiene); `local=` es la IP con la que la
+zona abre sockets (`zone_local_ip`): la exclusiva si hay; si no, la de la
+global (`10.0.2.15`) en una zona sin manifiesto con `zone net`, y `-` (sin red)
+en una con manifiesto o en una sin manifiesto que no tiene las syscalls de red.
+
+**Códigos**, cada hecho con el suyo, en este orden:
+
+| Código | Cuándo |
+|---|---|
+| 30 `zona-inexistente` | sin nombre, o ninguna zona se llama así |
+| 85 `ip-de-la-global` | la zona es `global`: su IP (`10.0.2.15`) es fija (también al solo mirar) |
+| 63 `modo-desconocido` | algo más después del valor |
+| 84 `zona-en-marcha` | la zona está `running` o tiene procesos (vivos o zombis): la IP no se cambia en caliente, con sockets atados a la de ahora. También con `off` |
+| 60 `ip-mal-formada` | el valor no es `A.B.C.D` (las reglas de la clave `ip`, «IP por zona») ni `off` |
+| 62 `ip-reservada` | 0/8 (con `0.0.0.0`), 127/8, 224/4, 240/4 (con `255.255.255.255`), la puerta `10.0.2.2` |
+| 61 `ip-duplicada` | la de la global (`10.0.2.15`) o la de otra zona viva. La propia no cuenta: repetirla sirve |
+
+Ninguna falla cambia nada. `off` deja la zona sin IP exclusiva (`zone_ip` en
+0): una con manifiesto queda sin red (-101 al abrir un socket) y una sin
+manifiesto vuelve a la de la global. Como la IP es la misma de la clave `ip=`,
+un manifiesto nuevo (`zone create <manifiesto>`) con una IP que ya puso `zone
+ip` da 61, y al revés.
+
+**Zonas sin manifiesto.** Hasta ZONA-NET-01 una zona de `zone create <nombre>
+<páginas>` usaba siempre la IP de la global. Con `zone ip` tiene la suya:
+`zone_local_ip` la devuelve, y `net_ip_live` la da por viva (contesta ARP y
+recibe) mientras la zona exista y tenga las syscalls de red (`zone net`); sin
+ellas no contesta. Sin `zone ip` todo sigue como antes (100 % compatible).
+Una zona con manifiesto sigue la regla de ZONAS-IP: su IP solo está viva en
+`running`; `defined`, `exited`, `halted` y `cpu-stopped` no contestan ARP.
+
+**Cambio en frío.** Con la zona sin procesos no hay sockets suyos; las
+conexiones TCP huérfanas (TIME_WAIT y compañía) que quedaron en la IP vieja se
+sueltan (`tcp_drop_lip`), para que otra zona que la tome no las herede. La red
+está en `docs/red.md`, «IP exclusiva por zona (ZONA-NET-01)», con el segundo
+candado de entrega y envío (`net_sock_zone_ok`) y las líneas `net ip` de `net
+stat`.
+
+**Dónde se ve.** `zone ip <nombre>`; `zone list` (`ip=`, como siempre);
+`zone ls` agrega ` ip=<a.b.c.d>` al final de la línea de una zona con IP
+exclusiva (sin IP, la línea es la de antes); `net stat` (`net ip <id> <nombre>
+<a.b.c.d> viva=<0|1>`); `zone show` (`ip=`).
+
+**Persistencia.** `zone save <nombre>` escribe la IP en `/etc/zonas/<nombre>`
+(`ip=a.b.c.d`, o `ip=-` sin IP) y `zone load` (o el autoload al arrancar) la
+restaura. Solo las zonas con manifiesto se guardan (`zone save` de una sin
+manifiesto da 50): la IP de una zona sin manifiesto vive hasta el reinicio. Un
+manifiesto guardado sin línea `ip=` (escrito a mano, o de un formato anterior)
+carga sin IP exclusiva (ver «Formato (versión 1)»).
+
+### Prueba de ZONA-NET-01
+
+`tests/qemu_zonanet01_test.sh` (`make qemu-zonanet01-test`, también en `make
+qemu-test`): dos arranques de QEMU sobre el mismo disco, con hostfwd UDP al 7777
+de `10.0.2.21` (za), `10.0.2.22` (zb), `10.0.2.15` (la global), `10.0.2.23` (zc,
+sin manifiesto) y `10.0.2.24` (nadie), y captura pcap. Cubre: cada código de
+`zone ip` (30, 85, 61, 62, 60, 63, 84); `zone ip` en zonas con manifiesto sin
+`ip=` y en una sin manifiesto (udpeco en zc contesta por `10.0.2.23`; con `off`
+calla); za y zb en segundo plano con `zeco` (`src/user/zeco.lap`, `zone eco`) en
+el 7777 y la global con un socket del kernel en el mismo puerto (`udp kbind`):
+lo de `10.0.2.21` lo contesta solo za, lo de `10.0.2.22` solo zb, lo de
+`10.0.2.15` solo llega a la global, con la IP de origen correcta en el pcap y
+ARP solo por IP vivas; `zone halt` apaga la IP de la zona; `zone save`, un
+manifiesto guardado sin `ip=` y un reinicio real restauran `zone_ip`; `off` la
+limpia. Contra la base `6a709f4` falla (no hay `zone ip` ni `zone eco`).
 
 ### Zonas en segundo plano (ZONAS-IP; SCHED)
 
@@ -1124,12 +1208,14 @@ código viejo, se ven todas); termina en 1 si hubo alguna.
 
 ### Lo que queda fuera
 
-- **IP exclusiva** (exclusive-IP de Solaris: una interfaz por zona, con su
-  propia MAC y su propia pila). Hay una sola e1000 y una sola pila.
-- **Aislamiento de red en zonas sin manifiesto.** `zone create <nombre>
-  <páginas>` + `zone net` sigue compartiendo la IP de la global, por
-  compatibilidad con las pruebas de UDP, TCP y HTTP. Solo las zonas con
-  manifiesto tienen IP propia.
+- **Exclusive-IP de Solaris** (una interfaz por zona, con su propia MAC y su
+  propia pila). Hay una sola e1000 y una sola pila: la «IP exclusiva» de
+  ZONA-NET-01 (`zone ip`) es una IP propia de la zona sobre esa pila
+  compartida, no una interfaz propia.
+- **Aislamiento de red en zonas sin manifiesto sin `zone ip`.** `zone create
+  <nombre> <páginas>` + `zone net` sigue compartiendo la IP de la global, por
+  compatibilidad con las pruebas de UDP, TCP y HTTP. Desde ZONA-NET-01 `zone
+  ip <nombre> <a.b.c.d>` le da una IP propia (ver «IP exclusiva con zone ip»).
 - **Persistencia.** Desde ZONA-PERSIST-01 el manifiesto (cuota, máscara, IP,
   programa, autoboot) se guarda en `/etc/zonas` con `zone save`; ver
   «Persistencia de manifiestos». El estado y los contadores siguen en memoria.
@@ -1186,7 +1272,7 @@ Una zona tampoco ve su propio manifiesto: ni leerlo ni cambiarlo.
 
 ### Formato (versión 1)
 
-Texto, una clave por línea, **todas obligatorias (salvo `dquota`) y en este orden**, sin
+Texto, una clave por línea, **todas obligatorias (salvo `dquota`, y desde ZONA-NET-01 `ip`) y en este orden**, sin
 comentarios ni líneas vacías, y `\n` al final:
 
 ```
@@ -1213,7 +1299,7 @@ crc=390a49de
 | `cpu` | ticks por ventana de 20, 1..20, o `-` (sin límite) |
 | `cputot` | tope total de ticks, 1..100000, o `-` (sin tope) |
 | `syscalls` | la máscara, con las reglas de `zone create`: ni 0, 2, 9, 10, 11, 23, 24, 27, 32 ni desde 33 (49) |
-| `ip` | IP local, o `-` (sin red) |
+| `ip` | IP local (la exclusiva de la zona, la de `zone ip`), o `-` (sin red). ZONA-NET-01: la línea puede faltar (un manifiesto escrito a mano o de antes): la zona carga sin IP exclusiva. `zone save` la escribe siempre |
 | `autoboot` | `0` o `1` |
 | `dquota` | opcional (ZONA-QUOTA-01): cuota de bloques en disco, 1..1024. Se escribe solo si la zona tiene cuota; un manifiesto sin ella (también los de antes) carga sin cuota. Un valor malo (`abc`, `0`, `-`, `2000`) es 80 |
 | `crc` | CRC-32 de blk.lap (el de gzip y Ethernet), 8 hex en minúsculas, de todos los bytes anteriores a esta línea |

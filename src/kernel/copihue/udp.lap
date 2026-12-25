@@ -2,7 +2,7 @@
 // de 64 datagramas por socket y cinco syscalls para anillo 3:
 //
 //   12 bind(puerto | ip << 16)           fd (0..3), o -22 -24 -98 -99 -100 -101
-//   13 send(fd, buf, largo, dst)         0, o -9 -14 -22 -100 -113 -5
+//   13 send(fd, buf, largo, dst)         0, o -9 -14 -22 -99 -100 -113 -5
 //   14 recv(fd, buf, max, src, plazo)    largo, o -9 -11 -14 -22 -110
 //   15 close(fd)                         0, o -9
 //   16 ticks()                           ticks del PIT (para los plazos)
@@ -135,6 +135,7 @@ fn udp_reset() -> i64 {
     }
     udp_nfree = 96;
     udp_pinit = 1;
+    udp_kfd = 0 - 1;
     return 0;
 }
 
@@ -338,6 +339,9 @@ fn udp_rx(p: *u8, ihl: i64, total: i64) -> i64 {
     let sport = (((u.sp_hi & 255) as i64) << 8) | (u.sp_lo & 255);
     let pip: *IpPkt = p as *IpPkt;
     let s = udp_sock_at(net_ip4(pip.dip[0], pip.dip[1], pip.dip[2], pip.dip[3]), dport);
+    // ZONA-NET-01: el socket tiene que ser de un proceso de la zona dueña de
+    // esa IP (net_sock_zone_ok); si no, se descarta sin contestar.
+    if (s >= 0 && net_sock_zone_ok(udp_owner[s], udp_lip[s]) == 0) { return 0; }
     if (s < 0 || dport == 0) {
         udp_rx_nosock = udp_rx_nosock + 1;
         udp_unreach(p, ihl, total);
@@ -680,6 +684,9 @@ fn udp_syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
             udp_tmp[i] = b[0];
             i = i + 1;
         }
+        // ZONA-NET-01: sale con la IP del socket solo si es la de la zona del
+        // proceso (net_sock_zone_ok); si no, -99 y no sale nada.
+        if (net_sock_zone_ok(me, udp_lip[s]) == 0) { return NET_E_ADDR; }
         return udp_tx(udp_lip[s], udp_port[s], (a4 >> 16) & 0xFFFFFFFF, dport, udp_tmp, len);
     }
     if (nr == 14) {
@@ -980,12 +987,95 @@ fn udp_plant() -> i64 {
     return 0;
 }
 
+// ZONA-NET-01: un socket UDP del kernel en la IP de la global (10.0.2.15),
+// dueño UDP_K1. Con zonas en segundo plano el shell no arma procesos, así que
+// esta es la forma de tener a la global escuchando un puerto a la vez que las
+// zonas (tests/qemu_zonanet01_test.sh). Uno solo; `udp test` lo cierra.
+//   udp kbind <puerto>   udp kbind <puerto> ok, o udp kbind fail <n> (-22
+//                        puerto fuera de 1..65535, -98 ocupado en la global,
+//                        -24 ya hay uno o la tabla está llena)
+//   udp kq               udp kq <puerto> n=<datagramas> dato=<el primero o ->;
+//                        vacía la cola. Sin socket: udp kq fail -9
+//   udp kclose           udp kclose ok, o udp kclose fail -9
+let udp_kfd: i64 = 0 - 1;
+
+fn udp_kbind_cmd(pos: i64) -> i64 {
+    parse_pos = pos;
+    let port = parse_int();
+    let iflags: u64 = irq_save();
+    let r = 0 - 24;
+    if (udp_kfd < 0) { r = udp_bind_at(UDP_K1, port, NET_IP_GLOBAL); }
+    if (r >= 0) { udp_kfd = r; }
+    irq_restore(iflags);
+    if (r < 0) {
+        puts("udp kbind fail ");
+        put_int(r);
+        putc(10);
+        return 0;
+    }
+    puts("udp kbind ");
+    put_int(port);
+    puts(" ok\n");
+    return 0;
+}
+
+fn udp_kq_cmd() -> i64 {
+    let iflags: u64 = irq_save();
+    let s = 0 - 1;
+    if (udp_kfd >= 0) { s = udp_fd_sock(UDP_K1, udp_kfd); }
+    if (s < 0) {
+        irq_restore(iflags);
+        puts("udp kq fail -9\n");
+        return 0;
+    }
+    let n = udp_count[s];
+    let port = udp_port[s];
+    let len = 0 - 1;
+    if (n > 0) { len = udp_pop(s, 64); }
+    while (udp_count[s] > 0) { udp_pop(s, 0); }
+    irq_restore(iflags);
+    puts("udp kq ");
+    put_int(port);
+    puts(" n=");
+    put_int(n);
+    puts(" dato=");
+    if (len <= 0) { putc(45); }
+    let i = 0;
+    while (i < len) {
+        let c = udp_tmp[i] & 255;
+        if (c < 33 || c > 126) { c = 46; }
+        putc(c);
+        i = i + 1;
+    }
+    putc(10);
+    return 0;
+}
+
+fn udp_kclose_cmd() -> i64 {
+    let iflags: u64 = irq_save();
+    let r = 0 - 9;
+    if (udp_kfd >= 0) { r = udp_close(UDP_K1, udp_kfd); }
+    udp_kfd = 0 - 1;
+    irq_restore(iflags);
+    if (r != 0) {
+        puts("udp kclose fail ");
+        put_int(r);
+        putc(10);
+        return 0;
+    }
+    puts("udp kclose ok\n");
+    return 0;
+}
+
 fn cmd_udp() -> i64 {
     let pos = fs_scan(3, fs_sub);
     if (pos < 0) { return 0; }
     if (fs_is("test")) { return udp_selftest(); }
     if (fs_is("plant")) { return udp_plant(); }
     if (fs_is("stat")) { return udp_show(); }
+    if (fs_is("kbind")) { return udp_kbind_cmd(pos); }
+    if (fs_is("kq")) { return udp_kq_cmd(); }
+    if (fs_is("kclose")) { return udp_kclose_cmd(); }
     puts("udp fail arg\n");
     return 0;
 }

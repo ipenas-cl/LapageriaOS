@@ -27,6 +27,7 @@
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
 #   qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh).
 #   qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh).
+#   qemu-zonanet01-test  Solo la IP exclusiva por zona (zone ip) y el aislamiento de red, con reinicio (tests/qemu_zonanet01_test.sh).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
@@ -544,6 +545,17 @@ $(ZRED_IMG): src/user/zred.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	scripts/chksizes.sh $(BUILD_DIR)/zred.sizes entry=0x400000
 	scripts/mkaxe.sh -a $(ZRED_AXE) $@ zred_fill
 
+# ZONA-NET-01: eco UDP de una zona con IP exclusiva (`zone ip`), con la
+# etiqueta de su raíz en cada respuesta. AXE2 del compilador; `zone eco` lo
+# escribe como zeco y tests/qemu_zonanet01_test.sh lo corre en dos zonas a la vez.
+ZECO_AXE = $(BUILD_DIR)/zeco.axe
+ZECO_IMG = $(BUILD_DIR)/zeco_img.lap
+
+$(ZECO_IMG): src/user/zeco.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZECO_AXE) src/user/zeco.lap > $(BUILD_DIR)/zeco.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/zeco.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(ZECO_AXE) $@ zeco_fill
+
 # ZONA-PERSIST-01: una zona contra los manifiestos guardados en /etc/zonas (leer
 # y escribir fuera de su raíz) y el archivo que dejó el arranque anterior.
 # AXE2 del compilador; `zone pget` lo escribe como zpget y
@@ -680,7 +692,7 @@ USER_IMG_SRCS = \
 	$(EXEC_IMG) $(GRANDE_IMG) $(PAG2_IMG) $(ATK2_IMG) $(CAL_IMG) $(CHK_IMG) \
 	$(FORK_IMG) $(FWAIT_IMG) $(FEXEC_IMG) $(FHIJO_IMG) $(REGS_IMG) $(GASTA_IMG) \
 	$(PTAB_IMG) $(WBLK_IMG) $(FSW_IMG) $(FALLA_IMG) $(COW_IMG) $(COWQ_IMG) \
-	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) \
+	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) $(ZECO_IMG) \
 	$(ZPGET_IMG) $(UDPECO_IMG) $(UDPDOS_IMG) $(UDPWAIT_IMG) $(TCPECO_IMG) $(TCPCLI_IMG) \
 	$(TCPMULTI_IMG) $(TCPHOG_IMG) $(TCPSND_IMG) $(HTTPD_IMG) $(TRAZA_IMG) $(DTZ_IMG) \
 	$(DAG_IMG)
@@ -811,6 +823,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zquota_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zonanet01_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red04_test.sh $(OS_IMAGE)
@@ -868,6 +881,12 @@ qemu-zpersist-test: $(OS_IMAGE)
 .PHONY: qemu-zquota-test
 qemu-zquota-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zquota_test.sh $(OS_IMAGE)
+
+# ZONA-NET-01: IP exclusiva por zona con `zone ip` y aislamiento de la red por
+# zona, dos arranques sobre el mismo disco (tests/qemu_zonanet01_test.sh).
+.PHONY: qemu-zonanet01-test
+qemu-zonanet01-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zonanet01_test.sh $(OS_IMAGE)
 
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
@@ -1060,6 +1079,7 @@ help:
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."
 	@echo "  make qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh)."
 	@echo "  make qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh)."
+	@echo "  make qemu-zonanet01-test  Solo la IP exclusiva por zona (zone ip) y el aislamiento de red, con reinicio (tests/qemu_zonanet01_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh)."

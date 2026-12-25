@@ -1,0 +1,168 @@
+// zeco: eco UDP de una zona con IP exclusiva (ZONA-NET-01). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o zeco.axe zeco.lap
+//
+// `zone eco` lo escribe en el disco y tests/qemu_zonanet01_test.sh lo corre
+// como programa del manifiesto de dos zonas a la vez (en segundo plano), cada
+// una con su IP (`zone ip`), el mismo puerto 7777. Necesita las syscalls 1, 5,
+// 7, 12, 13, 14 y 15.
+//
+// Lee la etiqueta del archivo `tag` de su raíz (hasta 15 bytes; '?' si no
+// está), abre el 7777 en la IP de su zona (bind con IP 0) y contesta cada
+// datagrama a quien lo mandó con `<etiqueta>:<datos>`. Cada paso sale en una
+// línea con la etiqueta, para saber qué zona recibió qué:
+//
+//   zeco <etiqueta> bind=<fd o código>       (0, o -101 sin IP, -100 red apagada...)
+//   zeco <etiqueta> rx=<datos> tx=<0 o código del send>
+//   zeco <etiqueta> recv=<código>            (-110 plazo de 60 s vencido...)
+//   zeco <etiqueta> n=<datagramas contestados>
+//
+// Termina con el datagrama `fin`, al vencer un plazo, tras 32 datagramas o al
+// detener la zona (`zone halt`). E/S en la página 0x410000 (AXE2): nombre en
+// + 0x800, datos de la 7 en + 0xC00, origen del datagrama en + 0x100, lo
+// recibido en + 0x400 y la respuesta en + 0x600.
+
+let ntag: i64 = 0;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn b(a: i64) -> i64 {
+    let v: i64 = (*((a) as *u8)) as i64;
+    return v & 255;
+}
+
+fn setb(a: i64, v: i64) {
+    *((a) as *u8) = v as u8;
+}
+
+// "zeco <etiqueta> "
+fn head() {
+    say("zeco ");
+    let i: i64 = 0;
+    while (i < ntag) {
+        emit(b(0x410300 + i));
+        i = i + 1;
+    }
+    emit(' ');
+}
+
+fn line(t: *u8, n: i64) {
+    head();
+    say(t);
+    emit('=');
+    put_num(n);
+    emit(10);
+}
+
+fn zeco_main() {
+    // La etiqueta: el archivo "tag" de la raíz de la zona.
+    let i: i64 = 0;
+    while (i < 16) {
+        setb(0x410800 + i, 0);
+        i = i + 1;
+    }
+    setb(0x410800, 't');
+    setb(0x410801, 'a');
+    setb(0x410802, 'g');
+    let tn: i64 = syscall(7, 15);
+    ntag = 0;
+    i = 0;
+    while (i < tn && i < 15) {
+        let c: i64 = b(0x410C00 + i);
+        if (c > 32 && c < 127) {
+            setb(0x410300 + ntag, c);
+            ntag = ntag + 1;
+        }
+        i = i + 1;
+    }
+    if (ntag == 0) {
+        setb(0x410300, '?');
+        ntag = 1;
+    }
+    let fd: i64 = syscall(12, 7777);
+    line("bind", fd);
+    if (fd < 0) { return; }
+    let n: i64 = 0;
+    while (n < 32) {
+        let r: i64 = syscall(14, fd, 0x410400, 200, 0x410100, 6000);
+        if (r < 0) {
+            line("recv", r);
+            break;
+        }
+        // <etiqueta>:<datos>
+        let k: i64 = 0;
+        while (k < ntag) {
+            setb(0x410600 + k, b(0x410300 + k));
+            k = k + 1;
+        }
+        setb(0x410600 + k, ':');
+        k = k + 1;
+        let j: i64 = 0;
+        while (j < r) {
+            setb(0x410600 + k, b(0x410400 + j));
+            k = k + 1;
+            j = j + 1;
+        }
+        let src: i64 = *((0x410100) as *i64);
+        let s: i64 = syscall(13, fd, 0x410600, k, src);
+        head();
+        say("rx=");
+        j = 0;
+        while (j < r) {
+            let c2: i64 = b(0x410400 + j);
+            if (c2 < 33 || c2 > 126) { c2 = '.'; }
+            emit(c2);
+            j = j + 1;
+        }
+        say(" tx=");
+        put_num(s);
+        emit(10);
+        n = n + 1;
+        if (r == 3 && b(0x410400) == 'f' && b(0x410401) == 'i' && b(0x410402) == 'n') { break; }
+    }
+    line("n", n);
+    syscall(15, fd);
+}
+
+naked fn _start() {
+    zeco_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
