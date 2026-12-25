@@ -1,0 +1,158 @@
+# Diagnóstico aparte (no es parte de make qemu-test): disco plantado con la imagen de red-05 (fs format, fork plant, net plant),
+# después la base 5237a0a arrancada sobre ese disco y el resto de tests/qemu_red05_test.sh. resultado: exit=1
+# --- salida de la prueba ---
+FAIL: tcp test: falta 'tcp test ref ok': tcp test full ok|tcp test fault ok|tcp test ok|
+FAIL: (a) inicio: net socks used= (esperaba 0): 
+FAIL: (a) inicio: net socks refs= (esperaba 0): 
+FAIL: (a) inicio: net socks fds= (esperaba 0): 
+FAIL: (a) inicio: net socks bad= (esperaba 0): 
+FAIL: (a) inicio: net socks tcp.held= (esperaba 0): 
+FAIL: (a) inicio: net socks tcp.refs= (esperaba 0): 
+FAIL: (a) inicio: net socks tcp.fds= (esperaba 0): 
+FAIL: (a) inicio: net socks tcp.bad= (esperaba 0): 
+FAIL: (a) net socks dup no arranca en 0: 
+FAIL: (a) net socks unref no arranca en 0: 
+FAIL: (a) net socks forkfail no arranca en 0: 
+FAIL: (a) net socks max: 
+FAIL: sección con 13 fallas: (a) udp test y tcp test con las referencias (fork_dup, close parcial, tope FORK_E_SOCK, release); net socks en cero, max=6
+FAIL: (b) cliente 1 (uno tras otro): recibió []
+FAIL: (b) cliente 2 (uno tras otro): recibió []
+FAIL: (b) cliente 3 (uno tras otro): recibió []
+FAIL: (b) los 3 hijos no están vivos a la vez
+FAIL: (b) tras c6 debía haber terminado 1 hijo: 0
+FAIL: (b) tras c5 debían haber terminado 2 hijos: 0
+FAIL: (b) cliente c4 (a la vez): recibió []
+FAIL: (b) cliente c5 (a la vez): recibió []
+FAIL: (b) cliente c6 (a la vez): recibió []
+FAIL: (b) dos clientes a la vez los atendió el mismo hijo: [] [] []
+FAIL: (b) hijo 1: el escuchador heredado no se cerró solo para él
+FAIL: (b) hijo 1: no atendió (n=3 tx=11 close=0)
+FAIL: (b) hijo 2: el escuchador heredado no se cerró solo para él
+FAIL: (b) hijo 2: no atendió (n=3 tx=11 close=0)
+FAIL: (b) hijo 3: el escuchador heredado no se cerró solo para él
+FAIL: (b) hijo 3: no atendió (n=3 tx=11 close=0)
+FAIL: (b) hijo 4: el escuchador heredado no se cerró solo para él
+FAIL: (b) hijo 4: no atendió (n=3 tx=11 close=0)
+FAIL: (b) hijo 5: el escuchador heredado no se cerró solo para él
+FAIL: (b) hijo 5: no atendió (n=3 tx=11 close=0)
+FAIL: (b) hijo 6: el escuchador heredado no se cerró solo para él
+FAIL: (b) hijo 6: no atendió (n=3 tx=11 close=0)
+FAIL: (b) tras rsrv: net socks used= (esperaba 0): 
+FAIL: (b) tras rsrv: net socks refs= (esperaba 0): 
+FAIL: (b) tras rsrv: net socks fds= (esperaba 0): 
+FAIL: (b) tras rsrv: net socks bad= (esperaba 0): 
+FAIL: (b) tras rsrv: net socks tcp.held= (esperaba 0): 
+FAIL: (b) tras rsrv: net socks tcp.refs= (esperaba 0): 
+FAIL: (b) tras rsrv: net socks tcp.fds= (esperaba 0): 
+FAIL: (b) tras rsrv: net socks tcp.bad= (esperaba 0): 
+FAIL: (b) dup=12 (6 fork x 2 fd): 
+FAIL: (b) unref=12 (6 close del padre + 6 del hijo, sin cerrar): 
+FAIL: sección con 32 fallas: (b) rsrv accept()+fork(): 3 clientes seguidos y 3 a la vez (contestados en orden inverso con los otros hijos vivos); padre close=0 recv=-9, hijo close=0 accept=-9, cada hijo contesta y cierra, códigos 1..6; relisten=0; net socks sin fugas (dup=12 unref=12)
+FAIL: (c) el hijo debía contestar hijo:uno: [padre:uno]
+FAIL: (c) el padre no esperó en el 7310 tras el close del hijo
+FAIL: (c) el padre debía contestar padre:dos por el socket que el hijo cerró: []
+FAIL: (c) el hijo2 no esperó en el 7311
+FAIL: (c) el hijo2 debía contestar hijo2:cuatro después del close del padre: []
+FAIL: (c) rudp hijo: rudp hijo recv=-9 close=-9|
+FAIL: (c) rudp padre: rx=dos y rebind=0 tras cerrar los dos: rudp padre wait=15 code=0|rudp padre rx=uno tx=0 close=0 rebind=0|rudp padre close2=0 bind2=0|rudp padre wait2=16 code=0 rebind2=0|
+FAIL: (c) con el padre cerrado y el hijo vivo el 7311 debía seguir ocupado (-98)
+FAIL: (c) rudp hijo2: rudp hijo2 recv=-9 close=-9|
+FAIL: (c) tras rudp: net socks used= (esperaba 0): 
+FAIL: (c) tras rudp: net socks refs= (esperaba 0): 
+FAIL: (c) tras rudp: net socks fds= (esperaba 0): 
+FAIL: (c) tras rudp: net socks bad= (esperaba 0): 
+FAIL: (c) tras rudp: net socks tcp.held= (esperaba 0): 
+FAIL: (c) tras rudp: net socks tcp.refs= (esperaba 0): 
+FAIL: (c) tras rudp: net socks tcp.fds= (esperaba 0): 
+FAIL: (c) tras rudp: net socks tcp.bad= (esperaba 0): 
+FAIL: sección con 17 fallas: (c) rudp: el hijo cierra y el padre sigue recibiendo y contestando; el padre cierra primero (bind -98) y el hijo sigue; libre (rebind=0) solo cuando cierran los dos
+FAIL: (d) tope: rciclo forklim=46 close=0 rollback=0|
+FAIL: (d) tope, hijos: rciclo lim hijos=6 c20=0 close=0 relisten=0|
+FAIL: (d) tras rciclo: net socks used= (esperaba 0): 
+FAIL: (d) tras rciclo: net socks refs= (esperaba 0): 
+FAIL: (d) tras rciclo: net socks fds= (esperaba 0): 
+FAIL: (d) tras rciclo: net socks bad= (esperaba 0): 
+FAIL: (d) tras rciclo: net socks tcp.held= (esperaba 0): 
+FAIL: (d) tras rciclo: net socks tcp.refs= (esperaba 0): 
+FAIL: (d) tras rciclo: net socks tcp.fds= (esperaba 0): 
+FAIL: (d) tras rciclo: net socks tcp.bad= (esperaba 0): 
+FAIL: (d) forkfail=1: 
+FAIL: sección con 11 fallas: (d) rciclo: 24 fork con UDP+TCP abiertos (close, salida, #PF, exec), cada ciclo reabre los puertos con fd 0; 4+4 fd; tope: fork -45 deshace la referencia ya sumada (rollback=0); net socks sin fugas, forkfail=1
+FAIL: (e) cliente 1 de la zona: []
+FAIL: (e) cliente 2 de la zona: []
+FAIL: (e) hijo 1: rzona hijo k=1 global=-99 bind=0 close=-9 n=0 tx=-9 cclose=-9|
+FAIL: (e) hijo 2: rzona hijo k=2 global=-99 bind=0 close=-9 n=0 tx=-9 cclose=-9|
+FAIL: (e) tras rzona: net socks used= (esperaba 0): 
+FAIL: (e) tras rzona: net socks refs= (esperaba 0): 
+FAIL: (e) tras rzona: net socks fds= (esperaba 0): 
+FAIL: (e) tras rzona: net socks bad= (esperaba 0): 
+FAIL: (e) tras rzona: net socks tcp.held= (esperaba 0): 
+FAIL: (e) tras rzona: net socks tcp.refs= (esperaba 0): 
+FAIL: (e) tras rzona: net socks tcp.fds= (esperaba 0): 
+FAIL: (e) tras rzona: net socks tcp.bad= (esperaba 0): 
+FAIL: sección con 12 fallas: (e) rzona en zr (10.0.2.25): accept()+fork() en la zona, el hijo hereda zona e IP (global -99, bind 0), contesta por la conexión heredada; el 7350 de la global no contesta; sin fugas
+FAIL: (f) el padre no esperó en el 7360
+FAIL: (f) el padre debía contestar padre:dos: []
+FAIL: (f) hijo: rsalta hijo zona=1 recv=-9 send=-9 bind=0 rx=3 fin=1|
+FAIL: (f) padre (rx=dos, sin 'fuga' en la cola): rsalta padre wait=49 code=0 rx=fuga tx=0 resto=-11 close=0|
+FAIL: (f) net ip drop debía subir 3 (recv, send, entrega): 0 -> 0
+FAIL: (f) tras rsalta: net socks used= (esperaba 0): 
+FAIL: (f) tras rsalta: net socks refs= (esperaba 0): 
+FAIL: (f) tras rsalta: net socks fds= (esperaba 0): 
+FAIL: (f) tras rsalta: net socks bad= (esperaba 0): 
+FAIL: (f) tras rsalta: net socks tcp.held= (esperaba 0): 
+FAIL: (f) tras rsalta: net socks tcp.refs= (esperaba 0): 
+FAIL: (f) tras rsalta: net socks tcp.fds= (esperaba 0): 
+FAIL: (f) tras rsalta: net socks tcp.bad= (esperaba 0): 
+FAIL: sección con 13 fallas: (f) rsalta: el hijo en zr con el socket de la global: recv -99, send -99, lo que llega se descarta (drop +3); el padre recibe después lo nuevo y no lo descartado; sin fugas
+FAIL: (g) las respuestas de rzona no salieron de 10.0.2.25
+FAIL: sección con 1 fallas: (g) captura: las respuestas del 7350 (zr) salen de 10.0.2.25 y desde 10.0.2.15:7350 solo un RST; los del 7300 y el 7360 de 10.0.2.15
+FAIL: qemu_red05_test: 99 comprobaciones fallaron
+# --- líneas de los programas en el serial de la base ---
+rsrv listen=0
+rsrv padre k=1 pid=9 close=0 recv=-9
+rsrv hijo k=1 close=-9 accept=-9
+rsrv hijo k=1 n=0 tx=-9 close=-9
+rsrv padre k=2 pid=10 close=0 recv=-9
+rsrv reap pid=9 code=1
+rsrv hijo k=2 close=-9 accept=-9
+rsrv hijo k=2 n=0 tx=-9 close=-9
+rsrv padre k=3 pid=11 close=0 recv=-9
+rsrv reap pid=10 code=2
+rsrv hijo k=3 close=-9 accept=-9
+rsrv hijo k=3 n=0 tx=-9 close=-9
+rsrv reap pid=11 code=3
+rsrv padre k=4 pid=12 close=0 recv=-9
+rsrv padre k=5 pid=13 close=0 recv=-9
+rsrv padre k=6 pid=14 close=0 recv=-9
+rsrv hijo k=4 close=-9 accept=-9
+rsrv hijo k=4 n=0 tx=-9 close=-9
+rsrv hijo k=5 close=-9 accept=-9
+rsrv hijo k=6 close=-9 accept=-9
+rsrv hijo k=6 n=0 tx=-9 close=-9
+rsrv reap pid=12 code=4
+rsrv reap pid=14 code=6
+rsrv hijo k=5 n=0 tx=-9 close=-9
+rsrv reap pid=13 code=5
+rsrv close=0 relisten=0 done=6
+rudp bind=0
+rudp hijo recv=-9 close=-9
+rudp padre wait=15 code=0
+rudp padre rx=uno tx=0 close=0 rebind=0
+rudp padre close2=0 bind2=0
+rudp hijo2 recv=-9 close=-9
+rudp padre wait2=16 code=0 rebind2=0
+rciclo ciclos=24 c10=6 c11=6 c270=6 c0=6
+rciclo slots udp=4 tcp=4
+rciclo forklim=46 close=0 rollback=0
+rciclo lim hijos=6 c20=0 close=0 relisten=0
+rciclo done
+rzona listen=0 global=-99
+rzona hijo k=1 global=-99 bind=0 close=-9 n=0 tx=-9 cclose=-9
+rzona padre k=1 close=0 wait=47 code=1
+rzona hijo k=2 global=-99 bind=0 close=-9 n=0 tx=-9 cclose=-9
+rzona padre k=2 close=0 wait=48 code=2
+rzona done=2 close=0
+rsalta bind=0
+rsalta hijo zona=1 recv=-9 send=-9 bind=0 rx=3 fin=1
+rsalta padre wait=49 code=0 rx=fuga tx=0 resto=-11 close=0

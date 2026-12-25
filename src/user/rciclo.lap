@@ -1,0 +1,225 @@
+// rciclo: fork + close y salida de hijos muchas veces sin fugas de sockets ni
+// de fd, y el tope de referencias (RED-05). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o rciclo.axe rciclo.lap
+//
+// `net plant` lo escribe y tests/qemu_red05_test.sh lo corre con `exec rciclo`
+// (necesita `fork plant`: el modo 3 hace exec de fhijo). Sin red de afuera.
+//
+// 1. 24 ciclos. Cada uno abre el UDP 7320 y escucha en el TCP 7321 (tienen que
+//    dar el fd 0 los dos: si quedó una referencia del ciclo anterior, bind o
+//    listen dan -98) y hace fork. El hijo, según i % 4: 0 cierra los dos y sale
+//    con 10; 1 sale con 11 sin cerrar (los cierra la salida); 2 muere por un
+//    fallo (escribe en 0x10: #PF, código 256 + 14 = 270); 3 hace exec de fhijo
+//    con los dos fd abiertos (sale con 0). El padre cierra los suyos antes de
+//    wait en los ciclos pares y después en los impares.
+//      rciclo ciclos=<ciclos sanos> c10=<n> c11=<n> c270=<n> c0=<n>
+// 2. Los 4 fd UDP y los 4 TCP del proceso se pueden abrir otra vez.
+//      rciclo slots udp=<4> tcp=<4>
+// 3. Tope (SOCK_REFMAX = 6): 5 hijos heredan el escuchador del 7340 (6
+//    referencias) y esperan en accept 3 s (-110). El padre abre el UDP 7341 y
+//    hace fork: da -45 (FORK_E_SOCK) después de haber sumado la referencia del
+//    UDP, que se deshace: al cerrar el UDP el puerto queda libre (bind 0).
+//      rciclo forklim=<-45> rollback=<0>
+//      rciclo lim hijos=<5> codes=<5 x 20> relisten=<0>
+//   rciclo done
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn kv(k: *u8, v: i64) {
+    say(k);
+    put_num(v);
+}
+
+fn b(a: i64) -> i64 {
+    let v: i64 = (*((a) as *u8)) as i64;
+    return v & 255;
+}
+
+fn setb(a: i64, v: i64) {
+    *((a) as *u8) = v as u8;
+}
+
+let nm_fhijo: [u8; 16] = [0x66, 0x68, 0x69, 0x6a, 0x6f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+fn child(i: i64, u: i64, t: i64) {
+    let mode: i64 = i % 4;
+    if (mode == 0) {
+        syscall(15, u);
+        syscall(22, t);
+        syscall(5, 10);
+    }
+    if (mode == 1) { syscall(5, 11); }
+    if (mode == 2) {
+        setb(0x10, 1);
+        syscall(5, 12);
+    }
+    syscall(30, nm_fhijo as i64);
+    // exec falló: otro código.
+    syscall(5, 13);
+}
+
+fn cycles() {
+    let i: i64 = 0;
+    let ok: i64 = 0;
+    let c10: i64 = 0;
+    let c11: i64 = 0;
+    let c270: i64 = 0;
+    let c0: i64 = 0;
+    while (i < 24) {
+        let u: i64 = syscall(12, 7320);
+        let t: i64 = syscall(17, 7321);
+        if (u != 0 || t != 0) {
+            say("rciclo");
+            kv(" i=", i);
+            kv(" bind=", u);
+            kv(" listen=", t);
+            emit(10);
+            break;
+        }
+        let pid: i64 = syscall(29);
+        if (pid == 0) { child(i, u, t); }
+        if (pid < 0) {
+            kv("rciclo fork=", pid);
+            emit(10);
+            break;
+        }
+        if ((i & 1) == 0) {
+            syscall(15, u);
+            syscall(22, t);
+        }
+        let (w, code) = syscall2(31, pid, 0);
+        if ((i & 1) != 0) {
+            syscall(15, u);
+            syscall(22, t);
+        }
+        if (w == pid) { ok = ok + 1; }
+        if (code == 10) { c10 = c10 + 1; }
+        if (code == 11) { c11 = c11 + 1; }
+        if (code == 270) { c270 = c270 + 1; }
+        if (code == 0) { c0 = c0 + 1; }
+        i = i + 1;
+    }
+    say("rciclo");
+    kv(" ciclos=", ok);
+    kv(" c10=", c10);
+    kv(" c11=", c11);
+    kv(" c270=", c270);
+    kv(" c0=", c0);
+    emit(10);
+}
+
+fn slots() {
+    let nu: i64 = 0;
+    let nt: i64 = 0;
+    let k: i64 = 0;
+    while (k < 4) {
+        if (syscall(12, 7330 + k) == k) { nu = nu + 1; }
+        if (syscall(17, 7334 + k) == k) { nt = nt + 1; }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 4) {
+        syscall(15, k);
+        syscall(22, k);
+        k = k + 1;
+    }
+    say("rciclo slots");
+    kv(" udp=", nu);
+    kv(" tcp=", nt);
+    emit(10);
+}
+
+fn limit() {
+    let l: i64 = syscall(17, 7340);
+    let n: i64 = 0;
+    while (n < 5) {
+        let p: i64 = syscall(29);
+        if (p == 0) {
+            let a: i64 = syscall(18, l, 300);
+            if (a == 0 - 110) { syscall(5, 20); }
+            syscall(5, 21);
+        }
+        if (p < 0) { break; }
+        n = n + 1;
+    }
+    let u: i64 = syscall(12, 7341);
+    let f: i64 = syscall(29);
+    if (f == 0) { syscall(5, 30); }
+    let cu: i64 = syscall(15, u);
+    let rb: i64 = syscall(12, 7341);
+    if (rb >= 0) { syscall(15, rb); }
+    say("rciclo");
+    kv(" forklim=", f);
+    kv(" close=", cu);
+    kv(" rollback=", rb);
+    emit(10);
+    let got: i64 = 0;
+    let c20: i64 = 0;
+    while (1) {
+        let (w, code) = syscall2(31, 0 - 1, 0);
+        if (w <= 0) { break; }
+        got = got + 1;
+        if (code == 20) { c20 = c20 + 1; }
+    }
+    let cl: i64 = syscall(22, l);
+    let rl: i64 = syscall(17, 7340);
+    if (rl >= 0) { syscall(22, rl); }
+    say("rciclo lim");
+    kv(" hijos=", got);
+    kv(" c20=", c20);
+    kv(" close=", cl);
+    kv(" relisten=", rl);
+    emit(10);
+}
+
+fn rciclo_main() {
+    cycles();
+    slots();
+    limit();
+    say("rciclo done");
+    emit(10);
+}
+
+naked fn _start() {
+    rciclo_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

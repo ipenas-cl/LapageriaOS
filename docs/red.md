@@ -119,7 +119,7 @@ datagramas de hasta 512 bytes, sacados de un pool compartido de 96 slots
 pasaba de `0x480000` y rompía `stage2_big_test`). No hay fragmentos: se
 tiran. Un proceso
 tiene hasta 4 sockets (fd 0..3, en el orden en que los abre) y se cierran
-solos cuando el proceso muere (`release_proc`). Cada socket está atado a
+solos cuando el proceso muere (`release_proc`; desde RED-05 un socket heredado por fork se cierra con la última referencia, ver «Sockets heredados en fork»). Cada socket está atado a
 (IP local, puerto): la IP es la de la zona del proceso (`10.0.2.15` en la
 global; ver «IP locales (ZONAS-IP)»). Hay dos ranuras de proceso (`exec2 a
 b` los corre a la vez).
@@ -154,8 +154,8 @@ La ABI cambió en RD-01b: `syscall fn sys_user` recibe ahora 5 argumentos
 |---|---|---|
 | 12 | `bind(puerto)` | el fd (0..3); `-22` puerto fuera de 1..65535; `-98` en uso; `-24` sin fd o sin socket libre; `-100` red apagada |
 | 13 | `send(fd, buf, largo, dst)` | 0; `-9` fd malo; `-14` puntero; `-22` largo o puerto; `-99` la IP del socket no es la de la zona del proceso (ZONA-NET-01); `-100`, `-113`, `-5` |
-| 14 | `recv(fd, buf, max, src, plazo)` | largo (recortado a `max`); `-11` nada y plazo 0; `-110` venció el plazo; `-9`; `-14`; `-22` |
-| 15 | `close(fd)` | 0; `-9` |
+| 14 | `recv(fd, buf, max, src, plazo)` | largo (recortado a `max`); `-11` nada y plazo 0; `-110` venció el plazo; `-9`; `-14`; `-22`; `-99` (RED-05) la IP del socket no es la de la zona del proceso |
+| 15 | `close(fd)` | 0; `-9`. RED-05: quita la referencia de ese fd; el socket se cierra con la última (ver «Sockets heredados en fork») |
 | 16 | `ticks()` | ticks del PIT, para plazos |
 
 `dst` y `src` son un i64: `(ip << 16) | puerto`, con la IP como entero
@@ -288,11 +288,11 @@ rango que UDP (`uptr_range_ok`, ahora compartido), pero hasta 4096 bytes.
 | Nº | Llamada | Resultado |
 |---|---|---|
 | 17 | `listen(puerto)` | el fd; `-22` puerto fuera de 1..65535; `-98` en uso; `-24` sin fd o TCB; `-100` red apagada |
-| 18 | `accept(fd, plazo)` | fd nuevo; `-9`; `-22` no es escuchador; `-11` nada y plazo 0; `-110`; `-24` |
+| 18 | `accept(fd, plazo)` | fd nuevo; `-9`; `-22` no es escuchador; `-11` nada y plazo 0; `-110`; `-24`; `-99` (RED-05) el escuchador no es de la IP de la zona del proceso |
 | 19 | `connect(dst, plazo)` | el fd; plazo 1..6000 (`-22` si no); `-113` sin ARP de la puerta; `-111` rechazada; `-104`; `-110` venció (el intento se aborta); `-24` |
 | 20 | `send(fd, buf, largo, plazo)` | bytes copiados al buffer de envío (>= 1; puede ser menos que `largo`); 0 si `largo` es 0; `-14` puntero; `-22` largo; `-99` la IP del socket no es la de la zona del proceso (ZONA-NET-01); `-32` el socket ya no envía; `-104`/`-111` error del socket; `-11` buffer lleno y plazo 0; `-110` |
-| 21 | `recv(fd, buf, max, plazo)` | bytes (1..max); **0 = el par cerró y no queda nada**; `-14`; `-22`; error del socket; `-11`; `-110` |
-| 22 | `close(fd)` | 0; `-9` |
+| 21 | `recv(fd, buf, max, plazo)` | bytes (1..max); **0 = el par cerró y no queda nada**; `-14`; `-22`; error del socket; `-11`; `-110`; `-99` (RED-05) la IP del TCB no es la de la zona del proceso |
+| 22 | `close(fd)` | 0; `-9`. RED-05: quita la referencia de ese fd; FIN, RST o la liberación del escuchador solo con la última |
 
 `send` y `recv` duermen igual que el `recv` de UDP (estado 4, plazo en
 `udp_wdl`, marco reescrito para repetir la `syscall` al despertar). Cualquier
@@ -849,6 +849,154 @@ tiene su propia línea:
 | `net arp fail tx` / `net ping fail tx` | el chip no tomó la trama (DD) |
 | `net ping fail csum` | el eco armado no da su checksum |
 | `net arp fail tmo` / `net ping fail tmo` | no hubo respuesta en 100 ticks |
+
+## Sockets heredados en fork (RED-05)
+
+Hasta RED-05 el hijo de un `fork` (syscall 29) nacía sin sockets. Ahora hereda
+todos los del padre, UDP y TCP (también un escuchador y una conexión aceptada
+o conectada), y el socket de abajo cuenta cuántos fd lo apuntan.
+
+**Modelo.** Las tablas de fd por proceso ya existían: `udp_fdmap` y
+`tcp_fdmap`, 4 fd UDP y 4 TCP por dueño (las 8 ranuras de proceso y los dos
+dueños del kernel), cada entrada = socket + 1. RED-05 agrega la cuenta de
+referencias en el socket: `udp_ref[8]` (`udp.lap`) y `tc_ref[8]` (`tcp.lap`).
+Es siempre el número de entradas de fd que apuntan a ese socket. `udp_owner` y
+`tc_own` quedan como «un dueño cualquiera» (para el `tc_own < 0` de huérfano,
+que sigue valiendo justo cuando `tc_ref` es 0).
+
+- `bind`, `listen`, `accept` y `connect` dejan la primera referencia (1).
+- `fork` (`sys_fork`, `fork.lap`) copia cada fd del padre en el hijo con el
+  **mismo número** y suma una referencia (`udp_fork_dup`, `tcp_fork_dup`). Lo
+  hace después de armar las tablas del hijo y antes de compartir sus páginas.
+  Un `connect` a medias (`tcp_cpend`) no se hereda.
+- `close` (15, 22) quita solo la referencia de ese fd. Si quedan otras, el
+  socket no cambia: UDP no suelta el puerto ni la cola; TCP no manda FIN ni RST,
+  y un escuchador conserva su cola de hijos. Con la última, el cierre de
+  siempre: el puerto queda libre y la cola vuelve al pool (UDP); FIN después de
+  los datos, RST si hay datos sin leer, o el escuchador con RST a sus hijos
+  SYN_RCVD (TCP).
+- La salida normal, `exit` con código, la muerte por un fallo de anillo 3
+  (`user_kill`, `doom_reap`), `proc_kill` (26), `zone halt` y el tope de CPU
+  pasan todos por `release_proc`, que cierra cada fd con el `close` de arriba:
+  solo se van las referencias de ese proceso.
+- `exec` (30) no toca los fd (no hay `close-on-exec`): el socket sigue abierto
+  con la imagen nueva hasta que el proceso lo cierra o termina.
+
+**Despertar.** Un datagrama despierta a **todos** los dueños dormidos en recv
+de ese socket (`udp_rx`); un evento de un TCB, a todos los dueños dormidos con
+un fd a ese TCB, o a los del escuchador si es un hijo sin `accept`
+(`tcp_event`). Cada uno vuelve a ejecutar su syscall: el primero se lleva el
+dato y los demás vuelven a dormir.
+
+**Tope y errores.** `SOCK_REFMAX` = 6 referencias por socket (`net.lap`). Con
+un socket del padre ya en el tope, `fork` da **-45** (`FORK_E_SOCK`, nuevo en
+`fork.lap`; -40..-44 siguen siendo NOMEM, NOSLOT, QUOTA, NPROC y MAP). La tabla
+de fd del hijo es nueva y del mismo tamaño que la del padre, así que no se
+puede llenar; el único límite que se agota es ese tope. Lo que fork alcanzó a
+sumar se deshace: `udp_fork_dup` y `tcp_fork_dup` sacan lo suyo, y si falla lo
+de después (el TCP tras el UDP, o sin memoria y cuota en `fork_space`),
+`release_proc` del hijo cierra sus fd, que solo quita esas referencias. Ningún
+socket queda con una de más y el hijo no queda a medias. Los códigos de siempre
+no cambian: `close` de un fd que no es del proceso es -9 (también el que ya
+cerró su referencia mientras otro sigue usando el socket).
+
+**Zonas.** El hijo de un fork está en la zona del padre (`proc_zone`), así que
+los sockets heredados tienen la IP de su zona y las comprobaciones de
+ZONA-NET-01 siguen valiendo en los dos. Con varios dueños se miran todos:
+
+- Entrega (`udp_rx`; `tcp_rx_main` para la conexión y para el escuchador de un
+  SYN): `udp_zone_ok` / `tcp_zone_ok` exigen que **todos** los procesos con un
+  fd a ese socket sean de la zona dueña de su IP. Si uno no lo es (un hijo que
+  heredó el socket y pasó a otra zona con la syscall 9), no se entrega nada y
+  suma `net ip drop=`: lo que va a la IP de una zona no queda en una cola que se
+  lea desde otra.
+- `send` (13, 20), y desde RED-05 también `recv` (14, 21) y `accept` (18):
+  -99 (`NET_E_ADDR`) si la IP del socket no es la de la zona del que llama.
+  Antes de RED-05 recv y accept no lo miraban (un socket solo tenía un dueño, y
+  la entrega ya lo cubría).
+
+**Candados.** `fork` toma ahora `LK_ZONE | LK_NET | LK_CON` (antes `LK_ZONE |
+LK_CON`): suma referencias en las tablas de sockets, como las syscalls 12..22.
+Todo cambio de las tablas y de las cuentas se hace con IF en 0.
+
+**`net socks`** (con `LK_NET`; también con zonas en segundo plano), con IF en
+0:
+
+    net socks udp used=U refs=R fds=F bad=B tcp held=H refs=R fds=F orphan=O bad=B max=6 dup=D unref=N forkfail=E
+
+`used`: sockets UDP abiertos; `held`: TCB con algún fd; `orphan`: TCB vivos sin
+fd (cerrando, TIME_WAIT, hijos sin `accept`); `refs`: la suma de las cuentas;
+`fds`: entradas de fd ocupadas (procesos y kernel). `bad` cuenta lo que no
+cierra y tiene que ser 0: una cuenta distinta del número de fd que la apuntan,
+un fd a un socket libre, `tc_own` sin cuenta o al revés. Sin procesos vivos y
+sin fugas: `used=0 refs=0 fds=0 held=0` (los `orphan` en TIME_WAIT se van
+solos a los 200 ticks). `dup` son las referencias que sumó fork, `unref` los
+close que quitaron una referencia sin cerrar el socket (también los de la
+reversión de un fork fallido) y `forkfail` los fork que dieron -45. `udp test`
+y `tcp test` no cambian esos contadores.
+
+**Pruebas sin dispositivo.** `udp test` (`udp_selftest_ref`, chequeos 110..127)
+y `tcp test` (`tcp_st_ref`, chequeos 210..230, línea `tcp test ref ok`) con los
+dueños del kernel como padre e hijo: fork con dos referencias y el mismo fd,
+close del padre sin cerrar (UDP sigue recibiendo; TCP sigue ESTABLISHED, sin
+FIN), close del hijo de un escuchador que el padre sigue usando, datos leídos
+por el fd heredado, FIN solo en el último close, el tope (-45 sin tocar nada y
+deshaciendo la referencia ya sumada al primer socket) y release.
+
+**Programas** (`src/user/`, AXE2 del compilador; `net plant` los escribe):
+
+| Programa | Qué hace |
+|---|---|
+| `rsrv` | servidor TCP clásico en el 7300: `accept` + `fork` por cliente (6). El hijo cierra el escuchador heredado (`close=0`, luego `accept=-9`), lee una línea, contesta `r05 k=<k> <línea>` y cierra; el padre cierra su referencia a la conexión (`close=0`, luego `recv=-9`), recoge con `wait(-1, 1)` y vuelve a `accept`. Al final `relisten=0` |
+| `rudp` | UDP 7310 en padre e hijo: el hijo recibe, contesta y cierra, y el padre sigue recibiendo por el mismo socket; en el 7311 el padre cierra primero (`bind2=-98` mientras el hijo lo tiene) y el hijo sigue; libre (`rebind=0`) solo con los dos cerrados |
+| `rciclo` | 24 ciclos de `fork` con el UDP 7320 y el TCP 7321 abiertos (el hijo cierra, sale sin cerrar, muere por un `#PF` o hace exec de `fhijo`; el padre cierra antes o después de `wait`); cada ciclo los reabre con el fd 0. Luego los 4 + 4 fd y el tope: con el escuchador en 6 referencias fork da -45 y la referencia del UDP que ya había sumado se deshace (`rollback=0`) |
+| `rzona` | `accept` + `fork` en el 7350 dentro de una zona con IP exclusiva: el hijo tiene la IP de la zona (bind con la de la global -99, sin IP 0) y contesta `zr k=<k> <línea>` |
+| `rsalta` | el hijo de un proceso de la global pasa a una zona con la syscall 9 con el UDP 7360 heredado: recv y send -99 y nada se entrega al 7360 mientras lo tiene; después el padre recibe lo nuevo |
+
+**Qué no hace.** `dup`/`dup2`, `close-on-exec`, pasar un fd a un proceso que no
+es hijo, `shutdown` a medias, ni una cola de `accept` por dueño (los que
+esperan en el mismo escuchador compiten: el primero que vuelve a ejecutar
+`accept` se lleva la conexión). El tope de 6 vale por socket: un servidor cuyos
+hijos se quedan con el escuchador abierto puede tener hasta 5 hijos vivos a la
+vez con él. Sigue habiendo 8 sockets UDP y 8 TCB en total, y 8 ranuras de
+proceso.
+
+**Lo que no es de RED-05 y se vio en la prueba.** La syscall 9 cambia
+`proc_zone` sin pasar la cuenta de procesos (`zone_nproc`) de la global a la
+zona («no toca el tope», `docs/zonas.md`); al terminar, `release_proc` descuenta
+en la zona nueva, así que la global queda con uno de más hasta el próximo
+arranque. No se cambió: es el comportamiento documentado de la 9, y `rsalta` es
+lo último que corre en su arranque.
+
+### Prueba: `tests/qemu_red05_test.sh`
+
+`make qemu-red05-test`, y en `make qemu-test` después de RED-04. Un arranque de
+QEMU con `hostfwd` TCP y UDP a `10.0.2.15` y a `10.0.2.25` (la zona `zr`, con
+`zone net`, `zone fork` y `zone ip zr 10.0.2.25`) y `filter-dump`. Los clientes
+son `socat` y, para tener tres conexiones abiertas a la vez, `/dev/tcp` de
+bash.
+
+| Parte | Qué exige |
+|---|---|
+| (a) | `udp test ok`, `tcp test ref ok` y `tcp test ok`; `net socks` todo en 0, `max=6` |
+| (b) `rsrv` | 3 clientes seguidos con su respuesta exacta; 3 conectados a la vez antes de mandar nada (los 3 hijos vivos, ninguno terminado), contestados en orden inverso: tras el tercero terminó 1 hijo, tras el segundo 2; cada respuesta de un hijo distinto. Por hijo `close=0 accept=-9` y `n=3 tx=11 close=0`, por el padre `close=0 recv=-9`, códigos 1..6 en `wait`; `relisten=0 done=6`; `net socks` sin fd ni referencias, `dup=12 unref=12` |
+| (c) `rudp` | `hijo:uno` y después `padre:dos` por el socket que el hijo cerró; `bind2=-98` con el padre cerrado y el hijo vivo, `hijo2:cuatro`, `rebind=0` y `rebind2=0`; el 7310 ya no contesta |
+| (d) `rciclo` | `ciclos=24 c10=6 c11=6 c270=6 c0=6`, `slots udp=4 tcp=4`, `forklim=-45 close=0 rollback=0`, `lim hijos=5 c20=5 close=0 relisten=0`, 6 `fhijo ok`; `net socks` en 0 y `forkfail=1` |
+| (e) `rzona` | `listen=0 global=-99`; el 7350 de la global no contesta; `zr k=1 z1` y `zr k=2 z2`; por hijo `global=-99 bind=0 close=0 n=3 tx=10 cclose=0` |
+| (f) `rsalta` | `hijo zona=<id de zr> recv=-99 send=-99 bind=1 rx=3 fin=1`; nadie contesta `fuga`; `padre:dos` y `resto=-11` (la `fuga` no quedó en la cola); `net ip drop` +3 (recv, send y la entrega) |
+| (g) pcap | lo que sale del 7350 con datos sale de `10.0.2.25`; de `10.0.2.15:7350` solo el RST al cliente que probó la global; el 7300 y el 7360 desde `10.0.2.15` |
+
+Después de cada parte, `net socks` con `used=0 refs=0 fds=0 bad=0` y `held=0
+refs=0 fds=0 bad=0`.
+
+Contra la base `5237a0a` la prueba falla (`net plant` y `net socks` dan `net
+fail arg`, `tcp test` no tiene `ref`; salida 1). Para ver también el
+comportamiento, en una corrida aparte se plantaron los programas con la imagen
+de RED-05 y se arrancó la base sobre ese disco: los hijos reciben -9 en todo fd
+heredado (`rsrv hijo k=1 close=-9 accept=-9`, `rudp hijo recv=-9`), el
+`close` del padre corta la conexión (los clientes no reciben nada), el 7311 queda
+libre con el hijo vivo (`bind2=0`) y el fork del tope sale bien (`forklim=46`)
+(`docs/red05-base-comportamiento.log`).
 
 ## Prueba
 

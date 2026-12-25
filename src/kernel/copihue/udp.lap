@@ -3,8 +3,8 @@
 //
 //   12 bind(puerto | ip << 16)           fd (0..3), o -22 -24 -98 -99 -100 -101
 //   13 send(fd, buf, largo, dst)         0, o -9 -14 -22 -99 -100 -113 -5
-//   14 recv(fd, buf, max, src, plazo)    largo, o -9 -11 -14 -22 -110
-//   15 close(fd)                         0, o -9
+//   14 recv(fd, buf, max, src, plazo)    largo, o -9 -11 -14 -22 -99 -110
+//   15 close(fd)                         0, o -9 (RED-05: quita la referencia del fd)
 //   16 ticks()                           ticks del PIT (para los plazos)
 //
 // dst y src son un i64: (ip << 16) | puerto, con la IP como entero de 32
@@ -40,6 +40,15 @@
 // la red de usuario no tiene otro vecino. Largo máximo: 512 bytes. Un
 // datagrama a un puerto sin socket recibe ICMP port-unreachable (tipo 3,
 // código 3), con tope de 20 por segundo.
+//
+// RED-05: un socket puede estar en el fd de varios procesos (fork lo hereda:
+// udp_fork_dup). udp_ref cuenta esas referencias (las entradas de udp_fdmap que
+// lo apuntan). close (y la muerte del proceso, por release_proc) quita solo la
+// referencia de ese proceso; el socket se cierra de verdad (puerto libre, cola
+// al pool) cuando la cuenta llega a 0. udp_owner es uno cualquiera de los
+// dueños. Un datagrama despierta a todos los dueños dormidos en recv de ese
+// socket; la entrega exige que todos sean de la zona de su IP (udp_zone_ok) y
+// recv exige que lo sea el que llama (-99).
 
 packed struct UdpHdr {
     sp_hi: u8,
@@ -56,6 +65,8 @@ let udp_port: [i64; 8];
 // IP local del socket (ZONAS-IP).
 let udp_lip: [i64; 8];
 let udp_owner: [i64; 8];
+// RED-05: referencias (fd de procesos o del kernel) al socket; 0 = libre.
+let udp_ref: [i64; 8];
 let udp_head: [i64; 8];
 let udp_count: [i64; 8];
 // fd de un proceso -> socket + 1 (0 = libre). Índice: dueño * 4 + fd. Dueños:
@@ -119,6 +130,7 @@ fn udp_reset() -> i64 {
         udp_port[i] = 0;
         udp_lip[i] = 0;
         udp_owner[i] = 0;
+        udp_ref[i] = 0;
         udp_head[i] = 0;
         udp_count[i] = 0;
         i = i + 1;
@@ -200,19 +212,110 @@ fn udp_bind_at(owner: i64, port: i64, lip: i64) -> i64 {
     udp_port[s] = port;
     udp_lip[s] = lip;
     udp_owner[s] = owner;
+    udp_ref[s] = 1;
     udp_head[s] = 0;
     udp_count[s] = 0;
     udp_fdmap[owner * 4 + fd] = s + 1;
     return fd;
 }
 
+// RED-05: 1 si el dueño o tiene algún fd al socket s.
+fn udp_holds(o: i64, s: i64) -> i64 {
+    if (o < 0 || o > UDP_K1) { return 0; }
+    let fd = 0;
+    while (fd < 4) {
+        if (udp_fdmap[o * 4 + fd] == s + 1) { return 1; }
+        fd = fd + 1;
+    }
+    return 0;
+}
+
+// RED-05: un dueño cualquiera con un fd al socket s, o -1.
+fn udp_holder(s: i64) -> i64 {
+    let i = 0;
+    while (i < (NPROC + 2) * 4) {
+        if (udp_fdmap[i] == s + 1) { return i / 4; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// RED-05: cuántas entradas de fd (de todos los dueños) apuntan al socket s.
+// Tiene que ser igual a udp_ref[s] (sock_stat_cmd lo comprueba).
+fn udp_holders(s: i64) -> i64 {
+    let n = 0;
+    let i = 0;
+    while (i < (NPROC + 2) * 4) {
+        if (udp_fdmap[i] == s + 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+// RED-05 (ZONA-NET-01 con varios dueños): 1 si todos los procesos que tienen
+// el socket s son de la zona dueña de su IP (net_sock_zone_ok). Con uno que
+// no lo es (un hijo que heredó el socket y pasó a otra zona con la syscall 9)
+// no se entrega nada al socket: lo que va a la IP de una zona no puede llegar
+// a la cola que lee un proceso de otra.
+fn udp_zone_ok(s: i64) -> i64 {
+    let i = 0;
+    while (i < NPROC * 4) {
+        if (udp_fdmap[i] == s + 1) {
+            if (net_sock_zone_ok(i / 4, udp_lip[s]) == 0) { return 0; }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Quita la referencia del fd de owner. El socket se cierra (puerto libre,
+// cola al pool) solo con la última (RED-05); si quedan, sigue abierto para
+// los demás y udp_owner pasa a otro dueño si era este.
 fn udp_close(owner: i64, fd: i64) -> i64 {
     let s = udp_fd_sock(owner, fd);
     if (s < 0) { return 0 - 9; }
+    udp_fdmap[owner * 4 + fd] = 0;
+    if (udp_ref[s] > 1) {
+        udp_ref[s] = udp_ref[s] - 1;
+        if (udp_owner[s] == owner) { udp_owner[s] = udp_holder(s); }
+        sock_unref_n = sock_unref_n + 1;
+        return 0;
+    }
+    udp_ref[s] = 0;
     udp_drop_queue(s);
     udp_port[s] = 0;
     udp_lip[s] = 0;
-    udp_fdmap[owner * 4 + fd] = 0;
+    return 0;
+}
+
+// RED-05: fork. Cada fd UDP del dueño pp pasa al dueño ci (el hijo) con el
+// mismo número y apunta al mismo socket, que suma una referencia. Un socket
+// ya en el tope (SOCK_REFMAX) da FORK_E_SOCK: se deshacen las referencias que
+// esta llamada había sumado y ci queda sin fd UDP. 0 si salió bien.
+fn udp_fork_dup(pp: i64, ci: i64) -> i64 {
+    if (pp < 0 || pp > UDP_K1 || ci < 0 || ci > UDP_K1 || pp == ci) { return 0 - 22; }
+    let fd = 0;
+    while (fd < 4) {
+        let m = udp_fdmap[pp * 4 + fd];
+        if (m != 0) {
+            let s = m - 1;
+            if (udp_ref[s] >= SOCK_REFMAX) {
+                let k = 0;
+                while (k < fd) {
+                    let mk = udp_fdmap[ci * 4 + k];
+                    if (mk != 0) {
+                        udp_fdmap[ci * 4 + k] = 0;
+                        udp_ref[mk - 1] = udp_ref[mk - 1] - 1;
+                    }
+                    k = k + 1;
+                }
+                return FORK_E_SOCK;
+            }
+            udp_ref[s] = udp_ref[s] + 1;
+            udp_fdmap[ci * 4 + fd] = m;
+        }
+        fd = fd + 1;
+    }
     return 0;
 }
 
@@ -341,7 +444,8 @@ fn udp_rx(p: *u8, ihl: i64, total: i64) -> i64 {
     let s = udp_sock_at(net_ip4(pip.dip[0], pip.dip[1], pip.dip[2], pip.dip[3]), dport);
     // ZONA-NET-01: el socket tiene que ser de un proceso de la zona dueña de
     // esa IP (net_sock_zone_ok); si no, se descarta sin contestar.
-    if (s >= 0 && net_sock_zone_ok(udp_owner[s], udp_lip[s]) == 0) { return 0; }
+    // RED-05: todos los dueños del socket (fork lo comparte), no solo uno.
+    if (s >= 0 && udp_zone_ok(s) == 0) { return 0; }
     if (s < 0 || dport == 0) {
         udp_rx_nosock = udp_rx_nosock + 1;
         udp_unreach(p, ihl, total);
@@ -364,13 +468,16 @@ fn udp_rx(p: *u8, ihl: i64, total: i64) -> i64 {
     udp_count[s] = udp_count[s] + 1;
     udp_rx_ok = udp_rx_ok + 1;
     if (tr_en[13] != 0) { trace_hit(13, proc_pid[cur_i], dport, n); }
-    // Despierta al dueño si está dormido en recv de este socket.
-    let o = udp_owner[s];
-    if (o >= 0 && o < NPROC) {
-        if (proc_state[o] == 4 && udp_wsock[o] == s) {
+    // Despierta a los dueños dormidos en recv de este socket (RED-05: puede
+    // haber varios tras fork; el primero que vuelve a ejecutar recv se lleva
+    // el datagrama y los demás vuelven a dormir).
+    let o = 0;
+    while (o < NPROC) {
+        if (proc_state[o] == 4 && udp_wsock[o] == s && udp_holds(o, s) != 0) {
             proc_state[o] = 1;
             udp_woke = udp_woke + 1;
         }
+        o = o + 1;
     }
     return 0;
 }
@@ -695,6 +802,9 @@ fn udp_syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
         if (max > 0 && udp_uptr_ok(a2, max, 1) == 0) { return 0 - 14; }
         if (a4 != 0 && udp_uptr_ok(a4, 8, 1) == 0) { return 0 - 14; }
         if (a5 < 0 || a5 > 6000) { return 0 - 22; }
+        // RED-05: un socket heredado por un proceso que después pasó a otra
+        // zona (syscall 9) no se lee desde ella: -99, como send.
+        if (net_sock_zone_ok(me, udp_lip[s]) == 0) { return NET_E_ADDR; }
         return udp_recv(me, s, a1, a2, max, a4, a5);
     }
     return 0 - 22;
@@ -880,6 +990,8 @@ fn udp_selftest() -> i64 {
     proc_uva[0] = 0;
     cur_i = sv;
     if (ax != 1) { return udp_fail(ax); }
+    let rf = udp_selftest_ref();
+    if (rf != 0) { return udp_fail(rf); }
     // Límites de la tabla: 4 fds por dueño, 8 sockets en total.
     udp_reset();
     k = 0;
@@ -943,6 +1055,54 @@ fn udp_selftest() -> i64 {
     udp_rx_full = 0;
     puts("udp test ok\n");
     return 1;
+}
+
+// RED-05: referencias sin dispositivo, con los dueños del kernel UDP_K0 (el
+// «padre») y UDP_K1 (el «hijo»). 0 si pasó, o el número del chequeo (110..).
+fn udp_selftest_ref() -> i64 {
+    let sv = sock_unref_n;
+    let r = udp_selftest_ref2();
+    // Los contadores de `net socks` son de los procesos: la prueba no los toca.
+    sock_unref_n = sv;
+    return r;
+}
+
+fn udp_selftest_ref2() -> i64 {
+    udp_reset();
+    if (udp_bind(UDP_K0, 7900) != 0) { return 110; }
+    let s = udp_fd_sock(UDP_K0, 0);
+    if (s < 0 || udp_ref[s] != 1) { return 111; }
+    // fork: el hijo tiene el mismo fd al mismo socket, dos referencias.
+    if (udp_fork_dup(UDP_K0, UDP_K1) != 0) { return 112; }
+    if (udp_fd_sock(UDP_K1, 0) != s || udp_ref[s] != 2 || udp_holders(s) != 2) { return 113; }
+    // El padre cierra: el puerto sigue abierto para el hijo, que recibe.
+    if (udp_close(UDP_K0, 0) != 0) { return 114; }
+    if (udp_ref[s] != 1 || udp_port[s] != 7900 || udp_owner[s] != UDP_K1) { return 115; }
+    if (udp_close(UDP_K0, 0) != (0 - 9)) { return 116; }
+    udp_probe_frame(0, 10, 7900);
+    net_frame(udp_probe, 60);
+    if (udp_count[s] != 1) { return 117; }
+    // El último cierra: puerto libre y la cola vuelve al pool.
+    if (udp_close(UDP_K1, 0) != 0) { return 118; }
+    if (udp_ref[s] != 0 || udp_port[s] != 0 || udp_nfree != 96) { return 119; }
+    if (udp_bind(UDP_K0, 7900) != 0) { return 120; }
+    // Tope: el segundo socket en SOCK_REFMAX. fork falla con FORK_E_SOCK y
+    // deshace la referencia que ya había sumado al primero.
+    if (udp_bind(UDP_K0, 7901) != 1) { return 121; }
+    let s1 = udp_fd_sock(UDP_K0, 1);
+    udp_ref[s1] = SOCK_REFMAX;
+    if (udp_fork_dup(UDP_K0, UDP_K1) != FORK_E_SOCK) { return 122; }
+    if (udp_ref[s] != 1 || udp_ref[s1] != SOCK_REFMAX) { return 123; }
+    if (udp_fd_sock(UDP_K1, 0) >= 0 || udp_fd_sock(UDP_K1, 1) >= 0) { return 124; }
+    udp_ref[s1] = 1;
+    if (udp_fork_dup(UDP_K0, UDP_K1) != 0 || udp_ref[s] != 2 || udp_ref[s1] != 2) { return 125; }
+    // release (la muerte del proceso) quita solo las referencias de ese dueño.
+    udp_release(UDP_K1);
+    if (udp_ref[s] != 1 || udp_ref[s1] != 1 || udp_port[s] != 7900 || udp_port[s1] != 7901) { return 126; }
+    udp_release(UDP_K0);
+    if (udp_port[s] != 0 || udp_port[s1] != 0 || udp_ref[s] != 0 || udp_ref[s1] != 0) { return 127; }
+    udp_reset();
+    return 0;
 }
 
 fn udp_show() -> i64 {

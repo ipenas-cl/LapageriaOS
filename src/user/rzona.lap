@@ -1,0 +1,165 @@
+// rzona: accept() + fork() dentro de una zona con IP exclusiva (RED-05). Se
+// compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o rzona.axe rzona.lap
+//
+// `net plant` lo escribe y tests/qemu_red05_test.sh lo corre con `zone exec`
+// en una zona con `zone net`, `zone fork` y `zone ip` (10.0.2.25). Escucha en
+// el 7350 de la IP de su zona y atiende 2 clientes con fork. El hijo hereda la
+// zona del padre, así que su IP es la misma: bind con la IP de la global da -99
+// y bind sin IP le da un socket en la de su zona. Cierra el escuchador
+// heredado, lee una línea, contesta `zr k=<k> <línea>` por la conexión
+// heredada (sale desde la IP de la zona) y cierra. El padre cierra su
+// referencia a la conexión y espera al hijo.
+//
+//   rzona listen=<fd> global=<-99>
+//   rzona hijo k=<k> global=<-99> bind=<fd> close=<0> n=<bytes> tx=<bytes> cclose=<0>
+//   rzona padre k=<k> close=<0> wait=<pid> code=<k>
+//   rzona done=<clientes> close=<0>
+//
+// E/S en 0x410000 (AXE2): lo recibido en + 0x100 y la respuesta en + 0x600.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn kv(k: *u8, v: i64) {
+    say(k);
+    put_num(v);
+}
+
+fn b(a: i64) -> i64 {
+    let v: i64 = (*((a) as *u8)) as i64;
+    return v & 255;
+}
+
+fn setb(a: i64, v: i64) {
+    *((a) as *u8) = v as u8;
+}
+
+fn at(a: i64, b2: i64, c: i64, d: i64, port: i64) -> i64 {
+    return (((a << 24) | (b2 << 16) | (c << 8) | d) << 16) | port;
+}
+
+fn serve(cfd: i64, k: i64) {
+    let n: i64 = 0;
+    while (n < 200) {
+        let r: i64 = syscall(21, cfd, 0x410100 + n, 200 - n, 1000);
+        if (r <= 0) { break; }
+        n = n + r;
+        if (b(0x410100 + n - 1) == 10) { break; }
+    }
+    setb(0x410600, 'z');
+    setb(0x410601, 'r');
+    setb(0x410602, ' ');
+    setb(0x410603, 'k');
+    setb(0x410604, '=');
+    setb(0x410605, 48 + k);
+    setb(0x410606, ' ');
+    let m: i64 = 7;
+    let j: i64 = 0;
+    while (j < n) {
+        setb(0x410600 + m, b(0x410100 + j));
+        m = m + 1;
+        j = j + 1;
+    }
+    let s: i64 = syscall(20, cfd, 0x410600, m, 500);
+    kv(" n=", n);
+    kv(" tx=", s);
+    kv(" cclose=", syscall(22, cfd));
+}
+
+fn rzona_main() {
+    let lfd: i64 = syscall(17, 7350);
+    let g: i64 = syscall(12, at(10, 0, 2, 15, 7351));
+    if (g >= 0) { syscall(15, g); }
+    kv("rzona listen=", lfd);
+    kv(" global=", g);
+    emit(10);
+    if (lfd < 0) { return; }
+    let k: i64 = 1;
+    let done: i64 = 0;
+    while (k <= 2) {
+        let cfd: i64 = syscall(18, lfd, 6000);
+        if (cfd < 0) {
+            kv("rzona accept=", cfd);
+            emit(10);
+            break;
+        }
+        let pid: i64 = syscall(29);
+        if (pid == 0) {
+            let gh: i64 = syscall(12, at(10, 0, 2, 15, 7352));
+            if (gh >= 0) { syscall(15, gh); }
+            let bh: i64 = syscall(12, 7352);
+            if (bh >= 0) { syscall(15, bh); }
+            say("rzona hijo");
+            kv(" k=", k);
+            kv(" global=", gh);
+            kv(" bind=", bh);
+            kv(" close=", syscall(22, lfd));
+            serve(cfd, k);
+            emit(10);
+            syscall(5, k);
+        }
+        if (pid < 0) {
+            kv("rzona fork=", pid);
+            emit(10);
+            syscall(22, cfd);
+            break;
+        }
+        let c1: i64 = syscall(22, cfd);
+        let (w, code) = syscall2(31, pid, 0);
+        say("rzona padre");
+        kv(" k=", k);
+        kv(" close=", c1);
+        kv(" wait=", w);
+        kv(" code=", code);
+        emit(10);
+        done = done + 1;
+        k = k + 1;
+    }
+    kv("rzona done=", done);
+    kv(" close=", syscall(22, lfd));
+    emit(10);
+}
+
+naked fn _start() {
+    rzona_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}
