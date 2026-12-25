@@ -27,6 +27,11 @@ const ZS_RUNNING = 2;
 const ZS_EXITED = 3;
 const ZS_HALTED = 4;
 const ZS_CPUSTOP = 5;
+// SMF-01: mantenimiento (estilo `svcs` maintenance). La zona falló más veces
+// de las que su política de reinicio permite (max_restarts): no se reinicia
+// sola ni se puede arrancar con `zone boot` (88) hasta `zone clear`.
+const ZS_MAINT = 6;
+
 
 // Códigos de los comandos de zonas con manifiesto: `zone fail <n> <nombre>`
 // (zm_fail). La syscall 32 devuelve los mismos con signo menos. Ninguno se
@@ -112,12 +117,35 @@ const ZE_DQBAD = 80;
 // -84 y -85 no los usa nadie más.
 const ZE_IPBUSY = 84;
 const ZE_IPGLOBAL = 85;
+// SMF-01 (zman.lap, docs/zonas.md «Supervisión y reinicio»): política de
+// reinicio que no es never, on-failure ni always (86, en `zone policy` y en
+// `restart=` de un manifiesto); max_restarts fuera de 0..64 o mal escrito
+// (87, en `zone policy` y en `max_restarts=`); `zone boot` (o la syscall 32)
+// sobre una zona en mantenimiento (88: primero `zone clear`), y `zone clear`
+// sobre una zona que no está en mantenimiento (89). Zona inexistente sigue
+// siendo 30 y la global o una zona sin manifiesto 50. Un reinicio automático
+// que no puede arrancar el programa da el código de siempre (51..55, 66) en
+// `zone restart <nombre> fail <n> <nombre del código>`.
+const ZE_POLBAD = 86;
+const ZE_RMAXBAD = 87;
+const ZE_MAINT = 88;
+const ZE_NOTMAINT = 89;
+// Tope de max_restarts (y valor por defecto: 3).
+const ZONE_RMAX_TOP = 64;
+const ZONE_RMAX_DEF = 3;
+
 // Tope de una cuota: el FS v2 no pasa de 1024 bloques (fs_limit).
 const ZONE_DQ_MAX = 1024;
 
 // Código de salida de un proceso retirado por el tope total de CPU de su
 // zona (EXIT_KILLED + vector va de 256 a 287).
 const EXIT_CPUSTOP = 300;
+// SMF-01: last_exit de una zona cuyo último proceso retiró `zone halt` (301)
+// o que se fue sin pasar por exit ni por un fallo (302: proc_kill desde la
+// global). Ninguno sale de un exit (8 bits: 0..255) ni de un fallo (256..287).
+const EXIT_HALT = 301;
+const EXIT_RETIRED = 302;
+
 //
 // El nombre es de 16 bytes por zona. ZoneStr lo mide; zone_layout lo
 // chequea. El programa deja el nombre en la página de E/S + 0x800 y los
@@ -161,6 +189,22 @@ let zone_auto: [i64; 8];
 // tope. Se fija con `zone dquota`, viaja en el manifiesto (`dquota=`) y se
 // aplica en la syscall 6 (zone_dq_check).
 let zone_dquota: [i64; 8];
+// SMF-01 (zman.lap): supervisión. zone_rpol: política de reinicio (0 never,
+// 1 on-failure, 2 always). zone_rmax: max_restarts (0..64, 3 por defecto).
+// zone_rcnt: reinicios automáticos desde el último arranque manual o `zone
+// clear`. zone_lastx: código de salida (o EXIT_*) del último proceso que se
+// fue, -1 si nunca corrió. zone_hreq: la detuvo `zone halt` (nunca se
+// reinicia sola). zone_rpend: reinicio pendiente, lo hace el shell en un punto
+// seguro (zm_restart_poll). zone_rel_code: código del proceso que release_proc
+// está retirando (sched.lap), para zm_last_gone.
+let zone_rpol: [i64; 8];
+let zone_rmax: [i64; 8];
+let zone_rcnt: [i64; 8];
+let zone_lastx: [i64; 8];
+let zone_hreq: [i64; 8];
+let zone_rpend: [i64; 8];
+let zone_rel_code: i64 = 0;
+
 
 fn zone_fail(n: i64) -> i64 {
     puts("zone fail ");
@@ -1017,6 +1061,9 @@ fn zone_show(z: i64) -> i64 {
     put_int(zcpu_q[z]);
     puts("/20 tot=");
     put_int(zcpu_tot[z]);
+    // SMF-01: política y reinicios, solo en una zona con manifiesto (las de
+    // `zone create <nombre> <páginas>` y la global no se supervisan).
+    if (z > 0 && zone_st[z] != 0) { zm_put_smf(z); }
     // ZONA-QUOTA-01: solo si la zona tiene cuota de disco (el uso, en `fs stat`
     // y en `zone dquota <nombre>`: zone ls no lee el disco).
     if (z > 0 && zone_dquota[z] > 0) {
@@ -1559,5 +1606,9 @@ fn cmd_zone() -> i64 {
     if (fs_is("dquota")) { return zone_dquota_cmd(pos); }
     // ZONA-NET-01: IP exclusiva de una zona.
     if (fs_is("ip")) { return zm_ip_cmd(pos); }
+    // SMF-01 (zman.lap): supervisión y reinicio automático.
+    if (fs_is("policy")) { return zm_policy_cmd(pos); }
+    if (fs_is("clear")) { return zm_clear_cmd(pos); }
+    if (fs_is("stat")) { return zm_stat_cmd(pos); }
     return zone_fail(11);
 }

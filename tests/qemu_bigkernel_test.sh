@@ -24,8 +24,9 @@
 # tope de 4 MiB, así que la .bss empezaría pasados 3 MiB solo si midiera menos
 # de 1 MiB - 72 KiB = 974848 bytes; mide 998457 (las pilas de las 8 ranuras de
 # proceso son 512 KiB). En su lugar, relaciones exactas que no dependen del
-# tamaño: el fin de imagen a lo sumo a 76 KiB del tope (64 KiB, 8 KiB de align y el redondeo a KiB del relleno), la .bss en el primer
-# borde de página después de kernel.bin y del tamaño que suma kernel.asm, y
+# tamaño: el fin de imagen a lo sumo a 76 KiB del tope (64 KiB, 8 KiB de align y el redondeo a KiB del relleno), la .bss donde
+# la pone nasm (scripts/kimage_end.sh: borde de página después de kernel.bin,
+# con sus align internos; el kernel en ejecución lo confirma exacto), y
 # todo lo de kernel.bin por encima de 2 MiB (2 MiB menos la .bss y el margen)
 # volcado y comparado. Sigue cubriendo: kernel.bin > 2 MiB (la segunda página
 # de 2 MiB), la .bss más allá de 3 MiB, el relleno en memoria, BIOS y UEFI.
@@ -65,15 +66,19 @@ fail() {
 for f in "$B/kernel.bin" "$B/kernel.asm" "$COP"; do
     [ -e "$f" ] || fail "falta $f"
 done
-bss_of() {
-    awk '/^__bss_start:/{s=1; next} /^__bss_end:/{s=0} s && /resb /{b += $NF} s && /resw /{b += $NF * 2} s && /resd /{b += $NF * 4} s && /resq /{b += $NF * 8} END{print b + 0}' "$1"
+# SMF-01: inicio y fin reales de la .bss (offsets desde 0x400000), con las
+# alineaciones de nasm; ver scripts/kimage_end.sh.
+layout_of() {
+    sh "$(dirname "$0")/../scripts/kimage_end.sh" "$1/kernel.bin" "$1/kernel.asm"
 }
 REGION=$((MIB * 1048576))
 END=$((0x400000 + REGION))
 ksize=$(wc -c < "$B/kernel.bin" | tr -d ' ')
-bss=$(bss_of "$B/kernel.asm")
+lay=$(layout_of "$B") || fail "scripts/kimage_end.sh no pudo medir $B/kernel.asm"
+kend=${lay#* }
+bss=$((kend - ${lay% *}))
 # 64 KiB de margen hasta el tope y 8 KiB para los align 4096 que mueve el relleno.
-PAD=$(( (REGION - 65536 - 8192 - ksize - bss) / 1024 ))
+PAD=$(( (REGION - 65536 - 8192 - kend) / 1024 ))
 [ "$PAD" -gt 0 ] || fail "el kernel normal ya no deja lugar para el relleno (kernel.bin $ksize + .bss $bss en $REGION)"
 
 rm -rf "$KB"
@@ -81,11 +86,14 @@ log=$TMP/make.log
 make -s BUILD_DIR="$KB" COPIHUE="$COP" KERNEL_PAD_KIB="$PAD" "$KB/lapageriaos.img" "$KB/uefi/esp/EFI/BOOT/BOOTX64.EFI" "$KB/uefi/esp/kernel.bin" > "$log" 2>&1 \
     || { cat "$log"; fail "make KERNEL_PAD_KIB=$PAD no armó el kernel grande"; }
 bsize=$(wc -c < "$KB/kernel.bin" | tr -d ' ')
-bbss=$(bss_of "$KB/kernel.asm")
-bend=$((0x400000 + bsize + bbss))
+blay=$(layout_of "$KB") || fail "scripts/kimage_end.sh no pudo medir $KB/kernel.asm"
+bbss_at=${blay% *}
+bkend=${blay#* }
+bbss=$((bkend - bbss_at))
+bend=$((0x400000 + bkend))
 grep -q '^kernel_pad:' "$KB/kernel.asm" || fail "kernel.asm no tiene el relleno (kernel_pad)"
 [ "$bsize" -gt 2097152 ] || fail "kernel.bin del build grande mide $bsize: no pasa de 2 MiB"
-[ $((bsize + bbss)) -gt 3145728 ] || fail "kernel.bin + .bss = $((bsize + bbss)): no pasa de 3 MiB"
+[ "$bkend" -gt 3145728 ] || fail "kernel.bin + .bss llegan al offset $bkend: no pasa de 3 MiB"
 [ "$bend" -le "$END" ] || fail "fin de imagen 0x$(printf '%x' "$bend") pasa de 0x$(printf '%x' "$END")"
 # SHELL-PREEMPT: el relleno llena de verdad la región: el fin de imagen queda
 # a lo sumo a 64 KiB + 8 KiB (los align 4096) + 4 KiB (el relleno va en KiB
@@ -154,13 +162,14 @@ check_kernel() {
     # una .bss de menos de 1 MiB - 72 KiB (974848 bytes: el fin de imagen va a
     # 64 KiB + 8 KiB del tope de 4 MiB); con las pilas de las 8 ranuras de
     # proceso mide 997753 bytes (a718acf) y 998457 (SHELL-PREEMPT).
-    # SHELL-PREEMPT: en vez de umbrales fijos, relaciones exactas con lo que
-    # dice el build: la .bss empieza en el primer borde de página después de
-    # kernel.bin (y no más de 8 KiB después) y mide lo que suma kernel.asm
-    # (más lo que agregan sus align 4096 internos, menos de 8 KiB).
+    # SHELL-PREEMPT: en vez de umbrales fijos, relaciones con lo que dice el
+    # build. SMF-01: ahora exactas: el kernel en ejecución (bss_start() y
+    # bss_end()) tiene que dar justo lo que calcula scripts/kimage_end.sh
+    # (.bss alineada a 4096 después de kernel.bin, con sus align internos), lo
+    # mismo que usan make y tests/stage2_big_test.sh para el fin de imagen.
     [ $(($1)) -ge $((0x80400000 + bsize)) ] || fail "$WHO: la .bss empieza en $1, antes del fin de kernel.bin ($bsize bytes)"
-    [ $(($1)) -lt $((0x80400000 + bsize + 8192)) ] || fail "$WHO: la .bss empieza en $1, más de 8 KiB después del fin de kernel.bin ($bsize bytes)"
-    [ $(($2 - $1)) -ge "$bbss" ] && [ $(($2 - $1)) -le $((bbss + 8192)) ] || fail "$WHO: la .bss de $1 a $2 mide $(($2 - $1)), y kernel.asm dice $bbss"
+    [ $(($1)) -eq $((0x80400000 + bbss_at)) ] || fail "$WHO: la .bss empieza en $1 y scripts/kimage_end.sh dice 0x$(printf "%x" $((0x80400000 + bbss_at)))"
+    [ $(($2)) -eq $((0x80400000 + bkend)) ] || fail "$WHO: la .bss termina en $2 y scripts/kimage_end.sh dice 0x$(printf "%x" $((0x80400000 + bkend)))"
     [ $(($2)) -gt $((0x80700000)) ] || fail "$WHO: la .bss termina en $2, antes de 3 MiB de imagen"
     [ $(($2)) -le $((0x80000000 + END)) ] || fail "$WHO: la .bss termina en $2, pasado el tope"
     printf '%s\n' "$clean" | grep -Eq '^pmm edge fail' && fail "$WHO: $(printf '%s\n' "$clean" | grep '^pmm edge fail' | head -1)"
