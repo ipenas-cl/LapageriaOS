@@ -25,6 +25,7 @@ import "ata.lap";
 import "blk.lap";
 import "fs.lap";
 import "fs_send.lap";
+import "fs_incr.lap";
 import "user_imgs.lap";
 import "exec.lap";
 import "fork.lap";
