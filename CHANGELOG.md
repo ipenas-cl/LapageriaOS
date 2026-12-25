@@ -6,6 +6,46 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+FS-05, `fs send` y `fs recv` de snapshots con verificación de integridad al
+estilo de ZFS, desde `676a757` (PR 98, PIN47; Copihue v0.45.47, sin cambiar
+el pin). docs/fs.md, «Send y recv (FS-05)».
+
+- `fs_send.lap` (archivo nuevo, importado después de `fs.lap`; `Makefile`
+  `COPIHUE_KERNEL_SRC` y `kernel.lap`): `fs send <snap> <ruta>` arma en
+  `fs_big` el árbol entero del snapshot en preorden (pila de 32 niveles, una
+  sola tabla de directorio, cada bloque leído con su CRC) y lo escribe con
+  `fs_write` en un commit. `fs recv <ruta> <snap>` lee el flujo y lo valida
+  entero antes de asignar un bloque (cabecera, versión, largo, CRC de punta a
+  punta, estructura, bloques necesarios contra libres); después escribe el
+  árbol de abajo hacia arriba en bloques libres y publica el snapshot en un
+  solo `fs_commit`. Un error a mitad de camino llama a `fs_reload`: nada se
+  publica y no queda nada huérfano.
+- Flujo `LFS5` versión 1: cabecera de 40 bytes (magic, versión, flags, cuenta
+  de registros, largo del payload, generación y nombre del origen, CRC32 de la
+  cabecera), registros `tipo, largo del nombre, nombre, u32` (tamaño y bytes de
+  un archivo; cantidad de entradas de un directorio y sus hijos) y un CRC32
+  IEEE final de todo lo anterior. Hasta 73728 bytes (un archivo FS v2), 1024
+  nodos y 32 niveles.
+- Códigos `fs send|recv fail <n> <motivo>`, uno por causa: 50 argumentos, 51
+  y 52 origen, 53 a 56 ruta (inválida, inexistente, directorio, por archivo),
+  57 a 59 destino (existe, reservado, nombre), 60 magia, 61 versión, 62
+  truncado, 63 malformado, 64 CRC, 65 sin espacio, 66 demasiado grande, 67
+  tabla de snapshots llena, 68 sin fs, 69 demasiado profundo, 70 directorio
+  lleno, 71 cuota de zona, 72 falla inyectada; 5, 8 y 1..4 los de siempre.
+- `fs.lap`: el campo `zero` (offset 20) de la entrada de snapshot pasa a
+  flags; bit 0 = recibido. `fs diff` contra un snapshot recibido compara por
+  contenido (bloque a bloque, con CRC) un archivo con otro inodo y el mismo
+  tamaño (`df_same`); entre snapshots locales sigue por inodo o tamaño.
+  `fs_alloc` acepta una falla inyectada (`fs_fault`, solo `fs rvfault`).
+- `shell.lap`: `fs send`, `fs recv` (también con zonas en segundo plano, bajo
+  `LK_FS`), `fs snap` sin argumentos lista la tabla (`origen=local|recv`), y
+  las herramientas de prueba `fs poke`, `fs trunc`, `fs reseal` y `fs
+  rvfault`.
+- `tests/qemu_fs05_test.sh`, `make qemu-fs05-test` (16 `ok`), también en
+  `make qemu-test`: 460 `ok`, 0 `FAIL`, 0 `SKIP` con BIOS y UEFI.
+- Tamaños: `stage2.bin` 2490 B (igual); `kernel.bin` 1132033 → 1149194 B (2245
+  sectores), `.bss` 1140584 → 1177448 B, fin de imagen `0x62b768` → `0x638768`.
+
 ZONA-SVC-01, manifiestos multiprograma por zona (hasta 4 servicios), desde
 `ac40323` (PR 95, SMF-01). Pin de Copihue sin cambios (v0.45.44). Ningún
 archivo fuente nuevo (los mismos 29 `.lap` en `src/kernel/copihue`), ningún

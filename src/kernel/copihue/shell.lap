@@ -190,6 +190,7 @@ fn cmd_help() -> i64 {
     puts("  ahci w <lba> [p]  escribe un sector SATA (byte i = p+i) y lo verifica\n");
     puts("  nvme            detecta un controlador NVMe (sin driver)\n");
     puts("  fs              archivos, directorios, cp, mv, snapshots, diff, scrub, migrate\n");
+    puts("  fs send|recv    fs send <snap> <ruta>; fs recv <ruta> <snap> (flujo LFS5 con CRC32)\n");
     puts("  exec <nombre>   programa del disco en anillo 3\n");
     puts("  exec2 <a> <b>   dos programas del disco a la vez\n");
     puts("  fork plant|nomem|free  programas de fork/exec/wait, fork sin memoria, pool\n");
@@ -318,6 +319,49 @@ fn fs_cm_why(r: i64) -> i64 {
     return 0;
 }
 
+// FS-05: `fs send|recv fail <código> <motivo>`, un motivo por código
+// (docs/fs.md «Send y recv (FS-05)»).
+fn fs_sr_fail(rv: i64, r: i64) -> i64 {
+    if (rv != 0) { puts("fs recv fail "); }
+    else { puts("fs send fail "); }
+    put_int(r);
+    putc(' ');
+    fs_sr_why(r);
+    putc('\n');
+    return r;
+}
+
+fn fs_sr_why(r: i64) -> i64 {
+    if (r == 50) { puts("argumentos"); return 0; }
+    if (r == 51) { puts("origen-nombre"); return 0; }
+    if (r == 52) { puts("origen-inexistente"); return 0; }
+    if (r == 53) { puts("ruta-invalida"); return 0; }
+    if (r == 54) { puts("ruta-inexistente"); return 0; }
+    if (r == 55) { puts("ruta-directorio"); return 0; }
+    if (r == 56) { puts("ruta-por-archivo"); return 0; }
+    if (r == 57) { puts("destino-existe"); return 0; }
+    if (r == 58) { puts("destino-reservado"); return 0; }
+    if (r == 59) { puts("destino-nombre"); return 0; }
+    if (r == 60) { puts("stream-magia"); return 0; }
+    if (r == 61) { puts("stream-version"); return 0; }
+    if (r == 62) { puts("stream-truncado"); return 0; }
+    if (r == 63) { puts("stream-malformado"); return 0; }
+    if (r == 64) { puts("stream-crc"); return 0; }
+    if (r == 65) { puts("sin-espacio"); return 0; }
+    if (r == 66) { puts("demasiado-grande"); return 0; }
+    if (r == 67) { puts("snaps-llena"); return 0; }
+    if (r == 68) { puts("sin-fs"); return 0; }
+    if (r == 69) { puts("demasiado-profundo"); return 0; }
+    if (r == 70) { puts("directorio-lleno"); return 0; }
+    if (r == 71) { puts("cuota-de-zona"); return 0; }
+    if (r == 72) { puts("falla-inyectada"); return 0; }
+    if (r == 5) { puts("crc-bloque"); return 0; }
+    if (r == 8) { puts("fs-roto"); return 0; }
+    if (r >= 1 && r <= 4) { puts("disco"); return 0; }
+    puts("otro");
+    return 0;
+}
+
 fn fs_show(prefix: *u8, n: i64) -> i64 {
     if (n < 0) {
         if (n == 0 - 5) {
@@ -441,6 +485,8 @@ fn cmd_fs() -> i64 {
     if (fs_is("snap")) {
         pos = fs_scan(pos, fs_name);
         if (pos < 0) { return fs_fail(11); }
+        // FS-05: `fs snap` sin nada más lista la tabla de snapshots.
+        if (fs_name[0] == 0) { return fs_code(fs_snap_list()); }
         // fs snap rm <nombre>: "rm" no puede ser nombre de snapshot.
         if (fs_name[0] == 114 && fs_name[1] == 109 && fs_name[2] == 0) {
             pos = fs_scan(pos, fs_name);
@@ -533,6 +579,54 @@ fn cmd_fs() -> i64 {
         else { puts("fs cp ok\n"); }
         return 0;
     }
+    // FS-05: `fs send <snap> <ruta>` y `fs recv <ruta> <snap>`. Un código y
+    // un motivo por causa (fs_sr_why, docs/fs.md). Los nombres se leen con
+    // fs_scanp para que uno largo sea `origen-nombre`/`destino-nombre` y no
+    // `argumentos`.
+    if (fs_is("send") || fs_is("recv")) {
+        let rv = fs_is("recv");
+        pos = fs_scanp(pos, fs_path);
+        if (pos < 0) { return fs_sr_fail(rv, 50); }
+        pos = fs_scanp(pos, fs_path2);
+        if (pos < 0) { return fs_sr_fail(rv, 50); }
+        while (pos < line_len && line[pos] == ' ') { pos = pos + 1; }
+        if (pos < line_len || fs_path[0] == 0 || fs_path2[0] == 0) { return fs_sr_fail(rv, 50); }
+        let rs = 0;
+        if (rv != 0) { rs = fs_recv(fs_path, fs_path2); }
+        else { rs = fs_send(fs_path, fs_path2); }
+        if (rs == 12) { return fs_fail(rs); }
+        if (rs != 0) { return fs_sr_fail(rv, rs); }
+        return 0;
+    }
+    // FS-05, pruebas: mutaciones controladas de un archivo (fs_send.lap).
+    if (fs_is("poke")) {
+        pos = fs_scanp(pos, fs_path);
+        if (pos < 0 || fs_path[0] == 0) { return fs_fail(11); }
+        parse_pos = pos;
+        let off = parse_int();
+        let x = parse_int();
+        return fs_code(fs_poke(fs_path, off, x));
+    }
+    if (fs_is("trunc")) {
+        pos = fs_scanp(pos, fs_path);
+        if (pos < 0 || fs_path[0] == 0) { return fs_fail(11); }
+        parse_pos = pos;
+        return fs_code(fs_trunc(fs_path, parse_int()));
+    }
+    if (fs_is("reseal")) {
+        pos = fs_scanp(pos, fs_path);
+        if (pos < 0 || fs_path[0] == 0) { return fs_fail(11); }
+        return fs_code(fs_reseal(fs_path));
+    }
+    if (fs_is("rvfault")) {
+        parse_pos = pos;
+        sr_fault = parse_int();
+        if (sr_fault < 0) { sr_fault = 0; }
+        puts("fs rvfault ok n=");
+        put_int(sr_fault);
+        putc('\n');
+        return 0;
+    }
     if (fs_is("migrate")) {
         let r = fs_migrate();
         if (r == 15) {
@@ -617,6 +711,9 @@ fn bg_cmd_ok() -> i64 {
         if (fs_is("write") || fs_is("append") || fs_is("create") || fs_is("mkdir") || fs_is("rm")) { return 1; }
         // FS-04: `fs cp` y `fs mv` escriben como write y rm, bajo LK_FS.
         if (fs_is("cp") || fs_is("mv")) { return 1; }
+        // FS-05: `fs send` escribe un archivo y `fs recv` publica un
+        // snapshot, todo bajo LK_FS y en un solo commit cada uno.
+        if (fs_is("send") || fs_is("recv")) { return 1; }
         if (fs_is("scrub") || fs_is("check") || fs_is("bigw") || fs_is("bigr")) { return 1; }
         return 0;
     }

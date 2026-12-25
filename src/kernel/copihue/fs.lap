@@ -255,7 +255,20 @@ fn fs_taken(n: i64) -> i64 {
     return 0;
 }
 
+// FS-05: `fs rvfault <n>` arma fs_fault para un `fs recv`: la asignación n
+// falla como si el disco estuviera lleno y deja fs_fault_hit en 1 (así el
+// recv lo informa con su propio código, sin confundirlo con disco lleno).
+let fs_fault: i64;
+let fs_fault_hit: i64;
+
 fn fs_alloc() -> i64 {
+    if (fs_fault > 0) {
+        fs_fault = fs_fault - 1;
+        if (fs_fault == 0) {
+            fs_fault_hit = 1;
+            return 0 - 1;
+        }
+    }
     let s: *FsSuper = fs_sb(fs_super);
     let n = s.first;
     let lim = fs_limit();
@@ -1646,6 +1659,69 @@ let df_pl: [i64; 33];
 let df_path: [u8; 560];
 let df_cnt: i64;
 let df_live: [u8; 128];
+// FS-05: en 1 si A o B es un snapshot recibido con `fs recv` (flag 1 en el
+// campo `zero` de su entrada): no comparte inodos con su origen, así que un
+// archivo con otro inodo y el mismo tamaño se compara por contenido.
+let df_cmpc: i64;
+let df_bla: [i64; 144];
+let df_blk: [u8; 512];
+
+// FS-05: los archivos `a` y `b` (inodos distintos, mismo tamaño en sus
+// entradas) tienen los mismos bytes: 1 sí, 0 no, -(código) al leer (cada
+// bloque con su CRC). Usa fs_ib, fs_bl y blk_data, no las tablas del diff.
+fn df_same(a: i64, b: i64) -> i64 {
+    let r = fs_ino_load(a);
+    if (r != 0) { return 0 - r; }
+    let h: *FsIno = fs_ip(fs_ib);
+    if (h.kind != 1) { return 0 - 8; }
+    let sa = h.size;
+    let na = h.nblocks;
+    r = fs_ino_blocks();
+    if (r != 0) { return 0 - r; }
+    let k = 0;
+    while (k < na) {
+        df_bla[k] = fs_bl[k];
+        k = k + 1;
+    }
+    r = fs_ino_load(b);
+    if (r != 0) { return 0 - r; }
+    if (h.kind != 1) { return 0 - 8; }
+    let sb = h.size;
+    let nb = h.nblocks;
+    r = fs_ino_blocks();
+    if (r != 0) { return 0 - r; }
+    if (sa != sb) { return 0; }
+    let need = (sa + 511) / 512;
+    if (need > na || need > nb) { return 0 - 8; }
+    k = 0;
+    while (k < need) {
+        if (fs_range(df_bla[k]) == 0 || fs_range(fs_bl[k]) == 0) { return 0 - 8; }
+        r = blk_read(df_bla[k]);
+        if (r != 0) { return 0 - r; }
+        fs_copy(df_blk, blk_data, 512);
+        r = blk_read(fs_bl[k]);
+        if (r != 0) { return 0 - r; }
+        let cnt = sa - k * 512;
+        if (cnt > 512) { cnt = 512; }
+        let j = 0;
+        while (j < cnt) {
+            if ((df_blk[j] & 255) != (blk_data[j] & 255)) { return 0; }
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    return 1;
+}
+
+// 1 si `name` es un snapshot recibido con `fs recv`.
+fn df_recvd(name: *u8) -> i64 {
+    if ((name[0] & 255) == 0 || df_is_live(name) != 0) { return 0; }
+    let i = fs_snap_find(name);
+    if (i < 0) { return 0; }
+    let snap: *FsSnap = fs_snap(fs_super, i);
+    if ((snap.zero & 1) != 0) { return 1; }
+    return 0;
+}
 
 // Carga el directorio `ino` en la tabla de un lado (0 A, 1 B). Un inodo que
 // una entrada da por directorio y no lo es: estructura mala (8).
@@ -1786,7 +1862,15 @@ fn df_walk(ra: i64, rb: i64) -> i64 {
                         df_emit('T', d, nm);
                     } else {
                         if (ek == 1) {
-                            if (ei != fi || es != fsz) { df_emit('M', d, nm); }
+                            if (ei != fi || es != fsz) {
+                                let chg = 1;
+                                if (df_cmpc != 0 && es == fsz) {
+                                    let sm = df_same(ei, fi);
+                                    if (sm < 0) { return 0 - sm; }
+                                    if (sm == 1) { chg = 0; }
+                                }
+                                if (chg != 0) { df_emit('M', d, nm); }
+                            }
                         } else {
                             if (ei != fi) {
                                 r = df_down(d, nm, DF_BOTH, ei, fi);
@@ -1859,6 +1943,7 @@ fn fs_diff(a: *u8, b: *u8) -> i64 {
     if (ra < 0) { return 16; }
     let rb = df_root(b);
     if (rb < 0) { return 17; }
+    df_cmpc = df_recvd(a) | df_recvd(b);
     r = df_walk(ra, rb);
     if (r != 0) { return r; }
     if (df_cnt == 0) { puts("(sin cambios)\n"); }
