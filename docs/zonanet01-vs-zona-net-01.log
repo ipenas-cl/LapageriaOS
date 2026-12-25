@@ -1,0 +1,13 @@
+# tests/qemu_zonanet01_test.sh contra zona-net-01 (dentro de make qemu-test, Copihue v0.45.44)
+# resultado: exit=0
+ok   (a) za y zb de manifiestos sin ip=: zone ip za da ip=- local=- y zone list ip=-
+ok   (b) códigos: 30 sin nombre o zona inexistente, 85 la global, 61 la IP de la global, 62 reservadas (puerta, 0.0.0.0, difusión, loopback, multicast), 60 mal formadas, 63 argumento de más; ninguno cambió la IP
+ok   (b) zone ip za 10.0.2.21 y zb 10.0.2.22: la de za en zb 61, repetir la propia sirve, un manifiesto con 10.0.2.22 61; zone ip, zone list, zone ls y net stat (viva=0, defined)
+ok   (c) zc sin manifiesto: sin zone net ip=- local=-; con zone net local=10.0.2.15; zone ip zc 10.0.2.23: udpeco contesta por 10.0.2.23 (viva=1); zone ip zc off: vuelve a la global y 10.0.2.23 calla
+ok   (d) za y zb running con zeco en 7777: cambiar o quitar la IP de una zona en marcha da 84 (la IP no cambia); net stat viva=1
+ok   (d) el 7777 en 10.0.2.21, 10.0.2.22 y 10.0.2.15 a la vez: 10.0.2.21 lo contesta solo za (za:...), 10.0.2.22 solo zb, 10.0.2.15 llega solo al socket de la global (udp kq n=1) y a ninguna zona; 10.0.2.24 no contesta; net ip drop=0
+ok   (d) zone halt za: viva=0 y 10.0.2.21 calla (nadie más recibe lo suyo); zb sigue contestando; halt de zb; sin zone leak
+ok   (e) zone save za con ip=10.0.2.21; zone ip zb off y save con ip=-; un manifiesto guardado sin línea ip= (zv) pasa zone disk
+ok   (e) reinicio real sobre el mismo disco: za vuelve con 10.0.2.21 (zone ip, zone show; zb no la puede tomar: 61) y zeco contesta por ella; zb (ip=-) y zv (sin línea ip=) cargan sin IP; zone ip za off la limpia
+ok   (f) pcap: ARP reply por 10.0.2.21, 10.0.2.22 y 10.0.2.23, no por 10.0.2.24; za:... sale de 10.0.2.21, zb:... de 10.0.2.22, udpeco de zc de 10.0.2.23; nada de 10.0.2.15:7777 ni de 10.0.2.24
+PASS: qemu_zonanet01_test

@@ -6,6 +6,47 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+ZONA-NET-01, IP exclusiva por zona y aislamiento de la red por zona, desde
+`6a709f4` (PR 86, COW-01; pin de Copihue v0.45.44, sin cambiarlo).
+docs/zonas.md «IP exclusiva con zone ip» y docs/red.md «IP exclusiva por zona
+(ZONA-NET-01)».
+
+- `zone ip <nombre> [a.b.c.d|off]` (`zm_ip_cmd`, `zman.lap`; solo la zona
+  global, con `LK_ZONE | LK_NET` y permitido con zonas en segundo plano):
+  muestra (`zone ip <n> ip=<a.b.c.d|-> local=<a.b.c.d|->`), pone o quita la IP
+  exclusiva `zone_ip[z]` de una zona que ya existe, con manifiesto o sin él.
+  El valor pasa por `zm_ip` (60 `ip-mal-formada`, 62 `ip-reservada`, 61
+  `ip-duplicada`; la IP propia no cuenta como repetida). Códigos nuevos: 84
+  `zona-en-marcha` (running o con procesos: no se cambia en caliente) y 85
+  `ip-de-la-global`; además 30 zona inexistente y 63 por un argumento de más.
+  81..83 quedan sin usar (-80..-83 son de `mem_stat`).
+- `zone_local_ip`: la IP exclusiva manda siempre; una zona sin manifiesto sin
+  ella sigue en la de la global (igual que antes). `net_ip_live`: la IP de una
+  zona sin manifiesto está viva mientras la zona exista con las syscalls de
+  red (`zone_has_net`); la de una zona con manifiesto, solo en `running`.
+- `net_sock_zone_ok` (`net.lap`): segundo candado en `udp_rx`, en
+  `tcp_rx_main` (conexión y escuchador) y en `send` de UDP (13) y TCP (20, -99
+  nuevo): el socket tiene que ser de un proceso cuya zona tiene esa IP local.
+  Los negados suman `net ip drop=`.
+- `zone_ip_set` y `tcp_drop_lip`: al dejar una IP se sueltan los TCB huérfanos
+  atados a ella. `zone destroy` pasa por ahí.
+- `net stat` agrega `net ip 0 global 10.0.2.15 viva=1`, una línea `net ip <id>
+  <nombre> <a.b.c.d> viva=<0|1>` por zona con IP exclusiva y `net ip drop=<n>`.
+  `zone ls` agrega ` ip=<a.b.c.d>` al final de una zona con IP exclusiva;
+  `zone list` la muestra también en zonas sin manifiesto.
+- `zp_parse`: la línea `ip=` de un manifiesto guardado puede faltar (carga sin
+  IP exclusiva); `zone save` la sigue escribiendo siempre.
+- `udp kbind <puerto>`, `udp kq` y `udp kclose`: un socket UDP del kernel en
+  `10.0.2.15` (dueño `UDP_K1`), para que la global escuche un puerto a la vez
+  que las zonas en segundo plano.
+- Programa `zeco` (`src/user/zeco.lap`, AXE2, en `user_imgs.lap`; `zone eco`
+  lo escribe): eco UDP en el 7777 que antepone la etiqueta de la zona.
+- `tests/qemu_zonanet01_test.sh` (`make qemu-zonanet01-test`, también en `make
+  qemu-test`): códigos, dos zonas y la global en el mismo puerto UDP, ARP y
+  origen en el pcap, zona sin manifiesto, `zone halt`, `zone save` + reinicio
+  real, manifiesto sin `ip=`, `off`. Contra `6a709f4` falla
+  (`docs/zonanet01-vs-base-6a709f4.log`).
+
 COW-01, copia en escritura en fork, desde `41128de` (PR 84, DTRACE-01; pin de
 Copihue v0.45.34, sin cambiarlo). docs/exec.md «Copia en escritura (COW-01)»
 y docs/zonas.md «Cuota».
