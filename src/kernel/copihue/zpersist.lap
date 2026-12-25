@@ -8,8 +8,8 @@
 // "..": -13; relativa: cae dentro de su raíz) ni con base= (77
 // base-protegida). Solo la zona global (el shell) guarda, borra y carga.
 //
-// Formato, versión 1. Texto, una clave por línea, todas obligatorias y en este
-// orden, sin comentarios ni líneas vacías; termina en '\n':
+// Formato, versión 1. Texto, una clave por línea, todas obligatorias (salvo
+// dquota) y en este orden, sin comentarios ni líneas vacías; termina en '\n':
 //
 //   lzm=1                  cabecera y versión
 //   name=<nombre>          1 a 8 letras o dígitos; igual al nombre del archivo
@@ -23,6 +23,12 @@
 //                          23, 24, 27, 32 ni desde 33
 //   ip=<A.B.C.D|->         IP local ('-' sin red)
 //   autoboot=<0|1>         arrancar la zona al cargar el kernel
+//   dquota=<1..1024>       ZONA-QUOTA-01, opcional: cuota de bloques en disco.
+//                          Se escribe solo si la zona tiene cuota (0 = sin
+//                          tope = sin línea), así que un manifiesto de antes
+//                          de ZONA-QUOTA-01 se lee igual (sin cuota) y uno sin
+//                          cuota sigue siendo byte a byte el de antes. Un valor
+//                          malo (sin cifras, '-', 0, más de 1024) es 80.
 //   crc=<8 hex>            CRC-32 (el de blk.lap, en minúsculas) de todos los
 //                          bytes anteriores a esta línea
 //
@@ -32,7 +38,8 @@
 // corrupto (CRC que no calza, clave fuera de orden, sobra o falta una línea)
 // 73, nombre distinto del archivo 74, directorio 75, más de 512 bytes 33.
 // Los valores pasan por las mismas pruebas que `zone create` (zm_value): 40,
-// 47, 37, 42, 43, 49, 60, 61, 62; autoboot que no es 0 ni 1, 79.
+// 47, 37, 42, 43, 49, 60, 61, 62; autoboot que no es 0 ni 1, 79; dquota mala,
+// 80 (ZONA-QUOTA-01).
 //
 // El CRC detecta daño accidental (un byte cambiado que todavía parece un
 // manifiesto), no a quien escribe a propósito: eso lo impide el aislamiento
@@ -140,7 +147,8 @@ fn zp_putlim(v: i64) -> i64 {
     return zp_putn(v);
 }
 
-// Las líneas de los campos de la zona z, de name a autoboot.
+// Las líneas de los campos de la zona z, de name a autoboot (y dquota si hay
+// cuota de disco).
 fn zp_body(z: i64) -> i64 {
     zp_puts("name=");
     zp_putz(zp_zname(z));
@@ -181,6 +189,11 @@ fn zp_body(z: i64) -> i64 {
     zp_puts("\nautoboot=");
     zp_putn(zone_auto[z]);
     zp_putc(10);
+    if (zone_dquota[z] > 0) {
+        zp_puts("dquota=");
+        zp_putn(zone_dquota[z]);
+        zp_putc(10);
+    }
     return 0;
 }
 
@@ -251,6 +264,7 @@ fn zp_parse(path: *u8) -> i64 {
     zm_mask = 0;
     zm_ipv = 0;
     zp_auto = 0;
+    zm_dquota = 0;
     fs_zero(zm_name, 16);
     fs_zero(zm_prog, 16);
     fs_zero(zm_base, 64);
@@ -340,6 +354,13 @@ fn zp_parse(path: *u8) -> i64 {
     let a = zm_val[0] & 255;
     if (a != 48 && a != 49) { return ZE_PAUTO; }
     zp_auto = a - 48;
+    // ZONA-QUOTA-01: dquota= es opcional y va al final (antes de crc).
+    if (zp_pos != zp_end) {
+        r = zp_field("dquota");
+        if (r != 0) { return r; }
+        r = zm_dq_value();
+        if (r != 0) { return r; }
+    }
     if (zp_pos != zp_end) { return ZE_PCORRUPT; }
     return 0;
 }

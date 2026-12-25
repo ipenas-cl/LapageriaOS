@@ -302,7 +302,7 @@ ndk=$(between "$rb" "$RF" | grep -cE "^disk rd lba=900 n=32 crc=0x[0-9a-f]{8}$")
 [ "$ndk" = 250 ] || bad "disk rd durante rep: $ndk de 250"
 ndc=$(between "$rb" "$RF" | grep -E "^disk rd lba=900 n=32 crc=" | sort -u | wc -l | tr -d ' ')
 [ "$ndc" = 1 ] || bad "disk rd dio $ndc CRC distintos para los mismos sectores"
-want "lock" "lock fs=libre zone=libre con=libre .* bug=0 diferidos=[0-9]* cmd=[1-9][0-9]* cede=[0-9]* espera=0"
+want "lock" "lock fs=libre zone=libre net=libre con=libre .* bug=0 desorden=0 pausas=[0-9]* diferidos=[0-9]* cmd=[1-9][0-9]* cede=[0-9]* espera=0"
 okif "(a) httpd en una zona en segundo plano contesta 200 a 3 curl (rc:$rcs) durante 'rep 250' de fs bigr/ls/cat, zone list, ps y disk rd: $ng respuestas entre rep begin y rep fin; $rl"
 want "zone halt wa" "zone halted wa pag=0"
 settle
@@ -349,7 +349,7 @@ typewait "lock" 30
 ll=$(win "lock")
 p1=$(echo "$ll" | sed -n 's/.* parks fs=\([0-9]*\) .*/\1/p')
 md=$(echo "$ll" | sed -n 's/.* muertos=\([0-9]*\) .*/\1/p')
-echo "$ll" | grep -qE '^lock fs=libre zone=libre con=libre .* viejos=0 bug=0 .* espera=0$' || bad "lock tras (b): $ll"
+echo "$ll" | grep -qE '^lock fs=libre zone=libre net=libre con=libre .* viejos=0 bug=0 desorden=0 .* espera=0$' || bad "lock tras (b): $ll"
 [ "${p1:-0}" -gt "${p0:-0}" ] || bad "(b) ninguna syscall esperó el candado del fs: parks fs $p0 -> $p1"
 [ "${md:-0}" -gt 0 ] || bad "(b) ningún candado soltado por un proceso que salió con él: muertos=$md"
 want "ticks" "ticks [0-9]*" 30
@@ -462,7 +462,7 @@ clean | grep -q "^fsw ronda=[0-9]* mal=[1-9]" && bad "fw: rondas con bytes disti
 typewait "lock" 30
 ll=$(win "lock")
 w1=$(echo "$ll" | sed -n 's/.* esperas-muertas=\([0-9]*\) .*/\1/p')
-echo "$ll" | grep -qE '^lock fs=libre zone=libre con=libre .* viejos=0 bug=0 .* espera=0$' || bad "fw: lock: $ll"
+echo "$ll" | grep -qE '^lock fs=libre zone=libre net=libre con=libre .* viejos=0 bug=0 desorden=0 .* espera=0$' || bad "fw: lock: $ll"
 [ "${w1:-0}" -gt "${w0:-0}" ] || bad "fw: esperas-muertas no creció: $w0 -> $w1"
 typewait "ps" 30
 win "ps" | grep -q '^ps [0-9]* pid=' && bad "fw: quedó un proceso en ps: $(win ps | tr '\n' '|')"
@@ -473,13 +473,15 @@ okif "(e3) zone halt con el proceso esperando el candado del fs: [$lh], halted p
 # Errores del comando (con una zona en segundo plano, para `shell busy`).
 mf /m/gb "name=gb" "program=gasta" "mem=16"
 want "zone create /m/gb" "zone created 1 gb defined"
+# FS-03: snapshot para el fs diff de abajo (fs snap no corre con bg).
+want "fs snap pre" "fs snap ok"
 wantbg gb 1
 want "lock hold xx 5" "lock fail 1 candado-desconocido"
 want "lock hold con 5" "lock fail 1 candado-desconocido"
 want "lock hold fs 0" "lock fail 2 ticks"
 want "lock hold fs 6001" "lock fail 2 ticks"
 want "lock run fs 5" "lock fail 3 sin-comando"
-want "lock foo" "usage: lock \[hold|run <fs|zone> <ticks> \[comando\]\]"
+want "lock foo" "usage: lock \[hold|run <fs|zone|net> <ticks> \[comando\]\]"
 want "rep 0 ps" "usage: rep <1..10000> <comando>\[;<comando>...\]"
 want "rep 2 rep 2 ps" "usage: rep <1..10000> <comando>\[;<comando>...\]"
 want "rep 2 ps;;ps" "usage: rep <1..10000> <comando>\[;<comando>...\]"
@@ -488,13 +490,18 @@ win "rep 2 ps;fs format" | grep -q "^ps " && bad "rep con un comando no permitid
 want "fs format" "shell busy: zonas en segundo plano"
 want "disk rd 0 0" "usage: disk rd <lba> <1..256>"
 want "disk rd 5 1" "disk rd lba=5 n=1 crc=0x[0-9a-f]*"
+# FS-03: fs diff y fs stat solo leen (LK_FS) y corren con bg; fs snap del no.
+want "fs diff pre" "fs diff ok cambios=[0-9]*"
+want "fs stat" "fs stat total=[0-9]* usados=[0-9]* libres=[0-9]* snaps=1"
+want "fs snap del pre" "shell busy: zonas en segundo plano"
 want "zone halt gb" "zone halted gb pag=0"
 settle
 typewait "zone destroy gb" 30
-okif "(e4) errores: candado inexistente (1), ticks (2), run sin comando (3), usage, rep anidado o vacío, comando no permitido: líneas distintas"
+want "fs snap del pre" "fs snap del ok"
+okif "(e4) errores: candado inexistente (1), ticks (2), run sin comando (3), usage, rep anidado o vacío, comando no permitido: líneas distintas; fs diff y fs stat con bg, fs snap del no"
 
 # ---- (f) cierre ----
-want "lock" "lock fs=libre zone=libre con=libre .* viejos=0 bug=0 .* espera=0"
+want "lock" "lock fs=libre zone=libre net=libre con=libre .* viejos=0 bug=0 desorden=0 .* espera=0"
 fin=$(clean | grep '^zone bg fin mem=' | tail -1)
 echo "$fin" | grep -qx "zone bg fin mem=\([0-9]*\) antes=\1" || bad "zone bg fin: [$fin]"
 has "zone leak" && bad "zone leak"

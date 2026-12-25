@@ -69,6 +69,105 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+ZONA-QUOTA-01, cuota de bloques en disco por zona (estilo `zfs set quota`),
+desde `44cfa71` (PR 88, FS-03 con ZONA-PERSIST-01). Pin de Copihue sin cambios
+(v0.45.34). Formato del disco de FS v2 sin cambios; `kernel.lap` sigue con 62
+`import` (ningún `*_img.lap` nuevo). docs/zonas.md («Cuota de disco»),
+docs/fs.md («Cuota de disco por zona»).
+
+- `zone_dquota` en la tabla de zonas (0 = sin tope). `zone dquota <nombre>
+  <bloques>` (0..1024) y `zone dquota <nombre>` (`usados=<u> cuota=<q|->`),
+  solo desde la zona global. Códigos: 30, 50 (la global), 80
+  `dquota-invalida` (nuevo), 58.
+- Syscall 6 de una zona con cuota: antes de asignar un bloque calcula el uso
+  de `/zonas/<nombre>` (`fs_tree_blocks`, la cuenta de `fs stat`) y el
+  crecimiento de la escritura (`fs_write_delta`: archivo nuevo menos el que
+  reemplaza, más un bloque si el directorio crece). Si pasa: **-122
+  `ZONE_E_DQUOTA`** (código nuevo, distinto de -42 páginas, -13 ruta, -7
+  inexistente y los de E/S del fs), suma `niega` y deja `zone-deny` con `a` =
+  6 y **`b` = 6**; el archivo anterior y el disco no cambian. Una escritura que
+  no crece pasa siempre. La zona global no está sujeta.
+- Manifiestos: clave `dquota=<1..1024>` en `zone create`; en `/etc/zonas`,
+  línea opcional `dquota=` después de `autoboot` (dentro del CRC), escrita
+  solo si hay cuota: un manifiesto de antes carga sin cuota y uno sin cuota se
+  guarda byte a byte igual que antes. Valor malo: 80; una clave extra o
+  repetida sigue siendo 73.
+- Visibilidad: ` dquota=<q>` al final de `zone ls` y ` cuota=<q>` en `fs stat
+  zona <nombre> bloques=<n>` (solo con cuota); `zone show` y `zone save` con
+  `dquota=<q>`.
+- `src/user/fsw.lap` gana el modo `q` (`modo` = `q<s><nombre>`: escribe y
+  relee un archivo de 48 bytes); los modos `n` y `w` no cambian.
+- Prueba: `tests/qemu_zquota_test.sh` (`make qemu-zquota-test`, en `make
+  qemu-test`), 11 `ok`, dos arranques de QEMU sobre el mismo disco.
+  `make qemu-test` completo con UEFI: **373 `ok`**, 0 `FAIL`, 0 `SKIP`.
+  `kernel.bin` 891172 B, `.bss` 1071297 B, fin de imagen `0x5df1e5`,
+  `stage2.bin` 2521 B.
+
+RED-04, candado fino durmiente `LK_NET` para la red concurrente, desde
+`1e23eeb` (PR 87, ZONA-PERSIST-01). Pin de Copihue sin cambios (v0.45.34).
+Sin syscalls nuevas. docs/red.md, «Candado LK_NET», y docs/zonas.md,
+«Candados y shell apropiable».
+
+- `lock.lap`: cuarto candado durmiente `LK_NET` (la tabla de sockets UDP, los
+  TCB de TCP, `net_on`, `net_gw` y los contadores de `net|udp|tcp stat`).
+  Orden estricto documentado: `LK_FS`, `LK_ZONE`, `LK_NET`, `LK_CON` (CON
+  siempre último, por línea en `putc`); tomar uno de menor rango que otro ya
+  tomado suma `desorden` (fuera de `lock hold|run`, que anida a propósito).
+  Ninguna IRQ (e1000, PIT, teclado) lo toma: los anillos RX/TX y el búfer de
+  envío siguen con `irq_save` sin esperar.
+- Syscalls 12..15 y 17..22 toman `LK_NET` al entrar (`lk_sys_mask`); la 14
+  también `LK_CON` (`udp block`); la 16 nada. Las que duermen (recv, accept,
+  connect, send con plazo) lo sueltan al ceder la CPU o al dormir con
+  `sti; hlt` y lo retoman al volver a ejecutar el syscall; un proceso que
+  muere o se retira lo suelta en `release_proc`.
+- Shell: `net`, `udp` y `tcp` toman `LK_NET` (`udp|tcp plant`, `LK_FS`);
+  `zone halt` y `zone destroy`, `LK_ZONE | LK_NET`. Comandos nuevos `net ping`
+  y `net arp` (con el chip prendido; sueltan `LK_NET` mientras esperan la
+  respuesta: `lk_shell_pause`/`lk_shell_unpause`), con `ok ticks=`,
+  `fail off`, `fail tx`, `fail csum` y `fail tmo` distintos. `net stat` suma
+  `net live arp arpok ping pingok`.
+- Con zonas en segundo plano pasan ahora `net ping`, `net arp`, `udp plant` y
+  `tcp plant` (además de los `stat`). Siguen exclusivos (`shell busy`) `net`,
+  `net up`, `net down`, `net hold`, `udp test`, `tcp test` y `tcp fault`:
+  reinician o apagan el e1000 compartido, borran los sockets de todos o
+  pierden segmentos de todas las zonas.
+- `lock` (formato nuevo, en el orden de los candados): `lock fs= zone= net=
+  con= parks fs= zone= net= con= ... bug= desorden= pausas= ...`; `lock
+  hold|run net`. `tests/qemu_shellpreempt_test.sh` sigue el formato nuevo.
+- `tests/qemu_red04_test.sh` (`make qemu-red04-test`, en `make qemu-test`):
+  dos zonas con httpd en segundo plano y tráfico del host; ping, arp, stat y
+  `rep` de red sin `shell busy`; exclusivos; `lock hold net` con esperas;
+  retirar una zona que espera `LK_NET`; un zred que espera `LK_NET` y sale con
+  exit; cierre con todo libre, `net live`, `trace count` y pcap. Falla contra
+  `1e23eeb` (`net ping` da `shell busy`).
+- `make qemu-test` completo con UEFI: **360 `ok`**, 0 `FAIL`, 0 `SKIP`.
+  `kernel.bin` 874677 B, `.bss` 1064865 B, fin de imagen `0x5d9856`,
+  `stage2.bin` 2521 B.
+
+FS-03 (diff, snap del, stat), desde `1c51d93` (PR 85, DTRACE-02; pin de
+Copihue v0.45.34, sin cambiarlo). Sin cambios en el formato del disco (v2,
+`AFS1`, `AINO`, 8 snapshots). docs/fs.md («Diff», «Uso»).
+
+- **`fs diff <A> [B]`**, estilo `zfs diff`: `+`, `-`, `M` (otro inodo o
+  tamaño) y `T` (archivo <-> directorio) por ruta completa; `(sin cambios)` y
+  `fs diff ok cambios=N`. Sin `B`, o con `live`, contra el árbol vivo.
+  Recorre los dos árboles sin asignar memoria (pila de 32 niveles y dos tablas
+  de 2 KiB en `.bss`) y no baja a dos directorios con el mismo inodo. Códigos
+  distintos: 11 argumentos, 16 sin snapshot A, 17 sin snapshot B, 18 más de
+  32 niveles; 8 también para un ciclo de directorios. Corre con zonas en
+  segundo plano (`bg_cmd_ok`, bajo `LK_FS`).
+- **`fs snap del <nombre>`**: lo mismo que `fs snap rm` (que no cambia),
+  con 11 si falta el nombre o sobra algo. `del` y `live` quedan reservados
+  como `rm`: no se pueden usar de nombre de snapshot (11).
+- **`fs stat`** sin ruta: `total`, `usados`, `libres`, `snaps`; `vivo`,
+  `solo_snaps`, `sistema`, `huerfanos`; y una línea por zona de `/zonas` con
+  sus bloques. Cierra siempre: `usados + libres = total`, `usados = sistema +
+  vivo + solo_snaps + huerfanos`, scrub = `2 + vivo + solo_snaps`. 8 si el
+  barrido encuentra algo roto. `fs stat <ruta>` no cambia.
+- Prueba: `tests/qemu_fs03_test.sh` (`make qemu-fs03-test`, en `make
+  qemu-test`), 10 `ok`; `make qemu-test` completo: **349 `ok`**, 0 FAIL, 0 SKIP, UEFI incluido. `kernel.bin` 853080 B, `.bss` 1069073 B, fin de imagen `0x5d5469`, `stage2.bin` 2521 B. `tests/qemu_shellpreempt_test.sh` suma `fs diff`,
+  `fs stat` y `fs snap del` (negado) con una zona en segundo plano.
+
 ZONA-PERSIST-01, persistencia de manifiestos de zonas entre reinicios, desde
 `41128de` (PR 84, DTRACE-01). Pin de Copihue sin cambios (v0.45.34). Formato
 del disco de FS v2 sin cambios. docs/zonas.md, «Persistencia de manifiestos».

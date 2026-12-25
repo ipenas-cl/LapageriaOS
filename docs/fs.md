@@ -137,6 +137,8 @@ superbloque, y solo cuando ya hay una copia más nueva.
 | `fs_read_snap(snap, ruta, buf, max)` | lee esa raíz, no la viva |
 | `fs_rollback(snap)` | la raíz viva pasa a ser la del snapshot |
 | `fs_snap_remove(snap)` | saca el snapshot y libera lo que solo él mantenía |
+| `fs_diff(a, b)` | imprime las diferencias entre dos raíces (snapshot o `live`; ver [Diff](#diff-fs-diff)) |
+| `fs_usage()` | imprime el uso del disco (`fs stat` sin ruta; ver [Uso](#uso-fs-stat-sin-ruta)) |
 | `fs_remove_tree(ruta)` | saca un archivo o un directorio con todo lo de abajo |
 | `fs_clone_dir(origen, destino)` | `destino` (que no existe) nace como entrada nueva que apunta al inodo del directorio `origen`: un clon sin copiar datos. Vale por el copy-on-write de arriba (cambiar uno arma bloques nuevos; el otro ve los viejos) y porque `fs_remove`/`fs_remove_tree` solo desenlazan y `fs_gc` libera por alcanzabilidad. 0, 7, 13 si `origen` no es directorio, 11 si es la raíz o `destino` existe, 6. Raíz de una zona con `base=` (ZONAS-01, [zonas.md](zonas.md)) |
 | `fs_migrate` | pasa un disco versión 1 a versión 2 en el sitio |
@@ -149,7 +151,8 @@ entradas, o 8 snapshots), 7 no está (o falta un directorio intermedio),
 8 superbloque, inodo o directorio malo, 9 no cabe (más de 72 KiB),
 11 nombre malo o repetido, 12 disco versión vieja (`fs old version`),
 13 es un directorio cuando se esperaba un archivo o al revés,
-14 directorio no vacío.
+14 directorio no vacío, 16 y 17 el snapshot A o B de `fs diff` no existe, 18 árbol de más de 32
+niveles para `fs diff`.
 
 ## Shell
 
@@ -166,9 +169,12 @@ Las rutas van con `/`; `fs write /a/b/f hola`.
 | `fs ls [ruta]` | `fs file <nombre>` o `fs dir <nombre>`, uno por línea, en el orden de creación. Sin ruta: la raíz |
 | `fs rm <ruta>` | archivo o directorio vacío. `fs rm ok`. Igual que con `-r`, se niega a borrar `/`, `/zonas` y `/zonas/<nombre>` aunque estén vacías (`fs rm refused: raiz del sistema`, `raiz de zona`) |
 | `fs rm -r <ruta>` | borrado recursivo: la carpeta con sus subcarpetas y archivos (o un archivo). `fs rm -r ok`. Libera lo que nadie más usa; lo que un snapshot todavía apunta se queda. `-r` solo es la opción si le sigue una ruta; `/`, `/zonas`, `/zonas/<nombre>` y rutas con `.`, `..` o componentes vacíos se rechazan sin tocar el disco (`fs rm -r refused: raiz del sistema`, `raiz de zona`, `ruta con componente vacio, . o ..`) |
-| `fs snap rm <nombre>` | borra el snapshot y libera los bloques que solo él usaba. `fs snap rm ok`; 7 si no existe. `rm` está reservado: no se puede crear un snapshot con ese nombre (11) |
+| `fs snap rm <nombre>` | borra el snapshot y libera los bloques que solo él usaba. `fs snap rm ok`; 7 si no existe. `rm`, `del` y `live` están reservados: no se puede crear un snapshot con esos nombres (11) |
+| `fs snap del <nombre>` | lo mismo que `fs snap rm`: `fs snap del ok`; 7 si no existe; 11 sin nombre o con algo más después (`fs snap rm` sin nombre sigue dando 7) |
+| `fs diff <A> [B]` | diferencias entre el snapshot A y el B (o el árbol vivo si falta B o es `live`). Ver [Diff](#diff-fs-diff) |
 | `fs migrate` | migra un disco v1 a v2. `fs migrate ok snaps=S files=F`; en un disco que ya es v2, `fs migrate not needed` |
 | `fs stat <ruta>` | `fs stat file size=N blocks=K ino=I first=B` (o `dir`) |
+| `fs stat` | sin ruta: uso del disco. Ver [Uso](#uso-fs-stat-sin-ruta) |
 | `fs snap <nombre>` | guarda la raíz (hasta 8). `fs snap ok` |
 | `fs snap <nombre> <ruta>` | lee la ruta del snapshot: `fs snap <texto>` |
 | `fs rollback <nombre>` | `fs rollback ok` |
@@ -247,6 +253,107 @@ El tope de bloques sigue siendo 1024. Una migración con 9 raíces de 7
 archivos necesita, en el peor caso, 63 inodos y 18 bloques de directorio
 libres.
 
+## Diff (`fs diff`)
+
+`fs diff <A> [B]` compara dos raíces, al estilo de `zfs diff`. `A` y `B` son
+nombres de snapshot o `live` (el árbol vivo); sin `B`, `B` es el vivo. Las
+rutas son completas, desde `/`:
+
+| Línea | Qué significa |
+|---|---|
+| `+ <ruta>` | está en B y no en A |
+| `- <ruta>` | está en A y no en B |
+| `M <ruta>` | archivo en los dos, con otro inodo o con otro tamaño |
+| `T <ruta>` | cambió de tipo: archivo en uno, directorio en el otro |
+| `(sin cambios)` | no hubo ninguna línea de las de arriba |
+| `fs diff ok cambios=N` | siempre al final si no hubo error; `N` es la cantidad de líneas `+ - M T` |
+
+- Un directorio agregado sale como `+ <dir>` y después `+` por cada cosa
+  que tiene adentro, a cualquier profundidad; uno borrado, igual con `-`.
+- Un directorio que está en los dos no sale nunca como `M`: salen sus hijos
+  que cambiaron. Si los dos lados apuntan al mismo inodo, por copy-on-write
+  el subárbol es idéntico y no se baja.
+- `T` no baja: lo que hay dentro del directorio nuevo o del viejo no se
+  lista.
+- `M` es por inodo o tamaño, no por contenido: reescribir un archivo con
+  el mismo texto le da un inodo nuevo y sale como `M`.
+- Orden: primero las entradas de A en el orden de su directorio (`-`, `M`,
+  `T`, y lo de adentro de los directorios que difieren), después las de B
+  que A no tiene (`+`).
+
+El recorrido no asigna memoria: una pila de 32 niveles en `.bss` (inodo de
+cada lado, modo, fase, índice y largo de la ruta) y dos tablas de directorio
+de 2 KiB, una por lado, las del nivel de arriba; al volver de un hijo se
+recargan las del padre.
+
+Códigos (`fs fail <n>`), uno por causa:
+
+| Código | Causa |
+|---|---|
+| 11 | argumentos malos: falta A, un tercer argumento, o un nombre de más de 11 bytes |
+| 16 | el snapshot A no existe |
+| 17 | el snapshot B no existe |
+| 18 | un árbol de más de 32 niveles (se puede armar con clones) |
+| 1..5, 8, 12 | los de siempre al leer: disco, CRC (5), estructura mala o un ciclo de directorios (8), disco v1 (12) |
+
+Se revisa en ese orden: argumentos, montar, A, B. Si un error salta en
+medio del recorrido, las líneas ya impresas quedan y no sale la línea `ok`.
+
+## Uso (`fs stat` sin ruta)
+
+```
+fs stat total=T usados=U libres=L snaps=S
+fs stat vivo=V solo_snaps=X sistema=Y huerfanos=H
+fs stat zona <nombre> bloques=N
+fs stat zona <nombre> bloques=N cuota=Q
+```
+
+- `total`: bloques del disco (`limit`, tope 1024). `usados`: bits en 1 del
+  bitmap. `libres = total - usados`. `snaps`: snapshots en la tabla.
+- `vivo`: bloques alcanzables desde la raíz viva. `solo_snaps`: alcanzables
+  desde algún snapshot y no desde la viva (lo que se libera si se borran
+  todos). `sistema`: los bloques 0 a 3 (`disk` y los dos superbloques).
+  `huerfanos`: marcados y que nadie alcanza (`fs leak`; `fs scrub` los dice).
+- Siempre `usados = sistema + vivo + solo_snaps + huerfanos`, y
+  `fs scrub ok bloques=` da `2 + vivo + solo_snaps`.
+- Una línea `zona` por cada directorio de `/zonas` (si existe), en el orden
+  del directorio: lo alcanzable desde `/zonas/<nombre>`, con su inodo. Dos
+  zonas que comparten bloques (un clon con `base=`) los cuentan las dos, así
+  que la suma puede pasar de `vivo`.
+  Con `cuota=Q` si la zona viva de ese nombre tiene cuota de disco (ver
+  «Cuota de disco por zona»).
+- Borrar un snapshot sube `libres` y baja `solo_snaps` en lo mismo: los
+  bloques que solo ese snapshot sostenía.
+- `fs fail 8` si el barrido encuentra algo roto o un bloque alcanzable que el
+  bitmap da por libre; `fs scrub` dice cuál. No imprime cuentas a medias.
+
+`fs stat <ruta>` sigue igual; `fs stat /` sigue siendo 11.
+
+## Cuota de disco por zona (ZONA-QUOTA-01)
+
+Una zona puede tener un tope de bloques para su árbol `/zonas/<nombre>`
+(`zone dquota <nombre> <bloques>`, `dquota=` en el manifiesto; docs/zonas.md,
+«Cuota de disco»). El formato del disco no cambia: la cuota es un dato de la
+zona, no del fs.
+
+El fs pone dos cuentas que solo leen (`fs.lap`):
+
+- `fs_tree_blocks(dir)`: los bloques alcanzables desde `dir` con su inodo,
+  lo mismo que la línea `fs stat zona`;
+- `fs_write_delta(ruta, largo)`: cuánto cambiaría ese número si
+  `fs_write(ruta, largo)` saliera bien: `1 + ceil(largo / 512)` (inodo y
+  datos, más el indirecto si pasa de 16 bloques), menos los bloques del
+  archivo que reemplaza, más uno si el directorio padre pasa a necesitar otro
+  bloque (cada 16 entradas). Los directorios de la cadena hasta la raíz se
+  reescriben con el mismo tamaño y no suman.
+
+La syscall 6 de una zona con cuota llama a las dos **antes** de
+`fs_write`: si no cabe devuelve -122 (`ZONE_E_DQUOTA`) sin haber asignado
+nada, así que el archivo de antes sigue igual y `fs scrub` sale limpio. Si la
+cuenta misma falla da el código de fs que daría la escritura (-7 sin el
+directorio, -8 algo roto, -5 E/S...), nunca -122. Los snapshots no cuentan
+para la cuota.
+
 ## Qué no hace
 
 - No migra de v2 a v1 (no hay vuelta atrás una vez publicado).
@@ -255,7 +362,7 @@ libres.
   que escriban a la vez entran al fs por syscall uno tras otro, sin
   reentrar (un cambio de proceso no ocurre dentro de la syscall).
 - No guarda fechas, permisos ni nombres de más de 15 bytes.
-- `fs snap rm` y `fs rm -r` liberan por alcanzabilidad (`fs_gc`): si el
+- `fs snap rm` (o `del`) y `fs rm -r` liberan por alcanzabilidad (`fs_gc`): si el
   barrido encuentra un bloque malo no libera nada y el espacio se filtra
   hasta que el disco se repare. `fs rm -r` rechaza `/`, `/zonas` y la raíz de
   una zona (`/zonas/<nombre>`), exista o no. `fs rm` (sin `-r`) de una raíz de
@@ -312,3 +419,17 @@ kernel anterior a FS-02 (`git worktree add <dir> d122028^` y `make all
 COPIHUE=<copihue>`), agrega la sección D: ese kernel v1 real lee el disco de
 `mkv1` (valida el formato del generador) y escribe un disco v1 que el kernel
 nuevo migra.
+
+## Prueba FS-03 (diff, snap del, stat)
+
+`make qemu-fs03-test` (también dentro de `make qemu-test`) corre
+`tests/qemu_fs03_test.sh`: un árbol, `snap1`, cambios con `+`, `-`, `M` y `T`
+(archivo a directorio y al revés), `snap2`, cambios en el vivo; `fs diff` en
+todas las combinaciones (también al revés y `live`) con las líneas exactas;
+los códigos 11, 16 y 17; `fs snap del snap1` libera los 17 bloques que solo él
+tenía (libres +17, solo_snaps -17) y lo compartido se sigue leyendo; tres
+zonas con sus bloques contados a mano; un inodo de directorio pisado desde
+afuera da `fs fail 5` en `fs diff`, y un bloque en uso marcado libre, `fs fail
+8` en `fs stat`. Cada `fs stat` cuadra con el bitmap y con `fs scrub`.
+`tests/qemu_shellpreempt_test.sh` comprueba además que `fs diff` y `fs stat`
+corren con una zona en segundo plano y `fs snap del` no.

@@ -25,12 +25,15 @@
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
 #   qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh).
+#   qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
+#   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
 #   qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona
 #              (tests/qemu_fs2_test.sh).
 #   qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh;
 #              necesita cc para scripts/mkv1.c).
+#   qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh).
 #   qemu-ata-test  Solo la prueba del timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh).
 #   qemu-ahci-test  Solo la lectura de sectores por AHCI (tests/qemu_ahci_test.sh).
 #   qemu-ahci-fs-test  disk y fs sobre el disco SATA, por blk (tests/qemu_ahci_fs_test.sh, HR-03).
@@ -224,7 +227,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-testqemu-shell-test qemu-vm-testmkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -466,7 +469,8 @@ $(WBLK_IMG): src/user/wblk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	scripts/mkaxe.sh -a $(WBLK_AXE) $@ wblk_fill
 
 # SHELL-PREEMPT: fsw (el fs desde una zona mientras el shell también lo usa),
-# AXE2 del compilador. `fork plant` lo escribe; tests/qemu_shellpreempt_test.sh.
+# AXE2 del compilador. `fork plant` lo escribe; tests/qemu_shellpreempt_test.sh
+# (ZONA-QUOTA-01: el modo q, tests/qemu_zquota_test.sh).
 FSW_AXE = $(BUILD_DIR)/fsw.axe
 FSW_IMG = $(KERNEL_SRC)/copihue/fsw_img.lap
 
@@ -813,6 +817,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_iso_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs2_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs3_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs03_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ata_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
@@ -820,9 +825,11 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_cow_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zquota_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_red04_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -872,6 +879,12 @@ qemu-zoneip-test: $(OS_IMAGE)
 qemu-zpersist-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
 
+# ZONA-QUOTA-01: cuota de bloques en disco por zona (`zone dquota`), dos
+# arranques sobre el mismo disco (tests/qemu_zquota_test.sh).
+.PHONY: qemu-zquota-test
+qemu-zquota-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zquota_test.sh $(OS_IMAGE)
+
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
 qemu-sched-test: $(OS_IMAGE)
@@ -882,6 +895,12 @@ qemu-sched-test: $(OS_IMAGE)
 .PHONY: qemu-shellpreempt-test
 qemu-shellpreempt-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
+
+# RED-04: el candado durmiente LK_NET y los comandos de red con zonas en
+# segundo plano (tests/qemu_red04_test.sh).
+.PHONY: qemu-red04-test
+qemu-red04-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_red04_test.sh $(OS_IMAGE)
 
 # Etapa 4: fork, wait y exec desde anillo 3 (tests/qemu_fork_test.sh).
 .PHONY: qemu-fork-test
@@ -987,6 +1006,11 @@ qemu-fs2-test: $(OS_IMAGE)
 qemu-fs3-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs3_test.sh $(OS_IMAGE)
 
+# Solo FS-03 (diff, snap del, stat): fs diff entre snapshots y contra el vivo,
+# fs snap del con las cuentas de fs stat, uso por zona y códigos distintos.
+qemu-fs03-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs03_test.sh $(OS_IMAGE)
+
 # Solo FS-04/1: 6 corridas de la prueba de aislamiento con -icount shift=4,
 # a la vez, sin timeout ATA ("exec fail 1").
 qemu-ata-test: $(OS_IMAGE)
@@ -1038,10 +1062,13 @@ help:
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."
 	@echo "  make qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh)."
+	@echo "  make qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
+	@echo "  make qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh)."
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
+	@echo "  make qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."
 	@echo "  make qemu-cpu-test  Solo la cuota de CPU por zona (tests/qemu_cpu_test.sh)."
 	@echo "  make qemu-bigkernel-test  Solo el kernel grande con relleno, BIOS y UEFI (tests/qemu_bigkernel_test.sh)."

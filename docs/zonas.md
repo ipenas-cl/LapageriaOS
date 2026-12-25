@@ -60,7 +60,7 @@ La máscara de una zona nueva deja pasar solo estas:
 |---|---|
 | 1 | escribe un carácter |
 | 5 | `exit` |
-| 6 | escribe un archivo en la raíz de la zona. El nombre está en `0x401800` y los datos en `0x401C00`. `rdi` es el largo |
+| 6 | escribe un archivo en la raíz de la zona. El nombre está en `0x401800` y los datos en `0x401C00`. `rdi` es el largo. Si la zona tiene cuota de disco y la escritura la haría pasar, -122 (`ZONE_E_DQUOTA`, ver «Cuota de disco») |
 | 7 | lee con el mismo convenio. El nombre `@estado` no es un archivo: en una zona da -13 (ver `docs/red.md`, «Servidor HTTP») |
 | 8 | pide una página. Si pasa el tope, devuelve -42 (`ZONE_E_QUOTA`, el mismo valor que `FORK_E_QUOTA`; antes de ZONAS-01, -1) y no toma el marco |
 
@@ -496,6 +496,7 @@ clave de hasta 15 bytes.
 | `base` | directorio del que la raíz nace como clon | raíz vacía |
 | `ip` | IP local de la zona, `A.B.C.D` (ZONAS-IP, ver «IP por zona») | sin IP: la zona no tiene red |
 | `procs` | tope de procesos vivos o zombis de la zona, 1..8 (`NPROC`; SCHED) | 2 |
+| `dquota` | cuota de bloques en disco de `/zonas/<nombre>`, 1..1024 (ZONA-QUOTA-01, ver «Cuota de disco»); otro valor: 80 | sin tope |
 
 `syscalls` admite 1, 3..8, 12..22, 25, 26 y 28..31. No admite las que son de
 la global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 23
@@ -651,10 +652,10 @@ global, como en `zone exec`.
 
 `zone fail <n> <nombre>` en el shell; la syscall 32 devuelve los suyos con
 signo menos. Son 30..63, más 66 y 67 (SCHED) y 68..79 (ZONA-PERSIST-01, ver
-«Persistencia de manifiestos»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
+«Persistencia de manifiestos»), y 80 (ZONA-QUOTA-01, ver «Cuota de disco»), y no se cruzan con los `zone fail` viejos (4, 6, 11,
 16), que siguen siendo de `zone create nombre paginas`, `zone exec` y
 compañía. Son el canal del shell y de la 32: no se confunden con los
-códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42), que son otro
+códigos de las syscalls 6, 7 y 8 de una zona (-13, -7, -42, -122), que son otro
 camino (la 32 nunca devuelve -42 ni -13).
 
 | n | nombre | cuándo |
@@ -696,6 +697,7 @@ camino (la 32 nunca devuelve -42 ni -13).
 | 64, 65 | — | sin usar (SCHED): la syscall 32 da los códigos con signo menos, y -64 (retirado) y -65 (`WAIT_E_ARG`) son de wait |
 | 66 | `tabla-llena` | la tabla de procesos del kernel está llena (las 8 ranuras, vivos o zombis): `zone boot <z> bg`, y -66 en la syscall 32 (SCHED) |
 | 67 | `zonas-en-segundo-plano` | `zone boot <z>` sin `bg` con zonas en segundo plano vivas (SCHED) |
+| 80 | `dquota-invalida` | cuota de disco mal formada: `zone dquota <z> <algo>` fuera de 0..1024, sin cifras o con algo más; `dquota=` de un manifiesto fuera de 1..1024 (ZONA-QUOTA-01) |
 
 Hasta ZONAS-IP no tenían prueba propia 52, 53, 54 (desde el shell), 57 y
 58; ahora las tiene `tests/qemu_zoneip_test.sh` (ver «Prueba de ZONAS-IP»).
@@ -795,7 +797,11 @@ primer plano ni tocan el planificador o la red: `help`, `echo`, `ticks`,
 `irqs`, `spin`, `ps`, `rep` y `lock`; `zone list`, `ls`, `halt`, `boot`,
 `cpu`, `create` y `destroy`; `fs cat`, `ls`, `stat` y (SHELL-PREEMPT, con el
 candado del fs) `write`, `append`, `create`, `mkdir`, `rm`, `scrub`, `check`,
-`bigw` y `bigr`; `disk rd`; `net stat`, `udp stat` y `tcp stat`. Los demás
+`bigw` y `bigr`; `disk rd`; `net stat`, `udp stat` y `tcp stat` y (RED-04,
+con el candado de la red) `net ping`, `net arp`, `udp plant` y `tcp plant`.
+Siguen exclusivos los de red que reinician o apagan el e1000 compartido o la
+tabla de sockets de todos: `net`, `net up`, `net down`, `net hold`,
+`udp test`, `tcp test` y `tcp fault` (docs/red.md, «Candado LK_NET»). Los demás
 (entre ellos `fs format`, `rollback` y `migrate`, que cambian el fs entero
 debajo de las zonas) responden `shell busy: zonas en segundo plano` y no hacen
 nada. Desde SHELL-PREEMPT los procesos siguen corriendo mientras el shell
@@ -912,15 +918,17 @@ contexto si lo tiene el shell**. `lock.lap`:
 |---|---|---|---|
 | `LK_FS` | fs, disco (blk/ATA/AHCI), `exec_buf` y la carga de programas, `fs_name`/`fs_path` | `fs ...`, `disk ...`, `zone boot`, `zone create` | 6, 7, 30, 32 |
 | `LK_ZONE` | tablas de zonas y de procesos cuando el shell las recorre o cambia; `zone_raw/path/io` | `zone ...`, `ps` | 5, 6, 7, 8, 9, 25, 26, 27, 29, 30, 31, 32 |
+| `LK_NET` (RED-04) | la tabla de sockets UDP y los TCB de TCP vistos por una syscall o por el shell, `net_on`, `net_gw` y los contadores de `net/udp/tcp stat` (no los anillos RX/TX: son de la IRQ) | `net ...`, `udp ...`, `tcp ...` (salvo `plant`: LK_FS), `zone halt`, `zone destroy` | 12, 13, 14, 15, 17, 18, 19, 20, 21, 22 |
 | `LK_CON` | la línea de la consola | por línea, en `putc`: del primer carácter al `'\n'`; la suelta al esperar una tecla | 1 (si vacía la línea), 2, 3, 5, 10, 11, 14, 23, 24, 26, 27, 29, 30, 32 |
 
 Dueño (`lk_owner`): libre (0), shell (1) o la ranura i (2 + i) durante su
 syscall; 0 solo quiere decir libre. Secciones cortas con IF = 0 para lo que
 es muy corto o lo toca una IRQ: cada carácter de `putc`, cada marco del PMM
 (`alloc_from`, `free_page`), cada sector ATA, armar y retirar un proceso
-(`zone boot`, `zone halt`), la red y la tabla de sockets (syscalls 12–22, la
-IRQ de la e1000, `tcp_tick`/`udp_tick`; el shell solo la lee con `net/udp/tcp
-stat` y lee el chip con IF = 0), la contabilidad de los candados y el fin del
+(`zone boot`, `zone halt`), los anillos RX/TX del e1000 y su búfer de envío (los
+comparten la IRQ de la e1000, `net ping`, `net arp` y los envíos de las
+syscalls; RED-04: la IRQ nunca toma `LK_NET` y entrega a los sockets con
+IF = 0), `tcp_tick`/`udp_tick` desde el PIT, la contabilidad de los candados y el fin del
 modo (`bg_check_end`).
 
 - **Shell.** `run_command` toma los candados del comando (`cmd_locks`) antes
@@ -955,29 +963,43 @@ modo (`bg_check_end`).
 - **Dueño muerto.** Lo que tenía una syscall que no vuelve (exit) lo suelta
   `release_proc` (`muertos`); una ranura retirada mientras esperaba deja de
   esperar (`esperas-muertas`). El shell no muere.
-- **Orden.** Un comando toma FS y después ZONE; CON es siempre por línea y
-  va último; una syscall los toma todos juntos al entrar. Como nadie espera
-  teniendo un candado (el shell nunca espera, una syscall espera antes de
-  tomar nada) el orden no puede cruzarse; se documenta igual.
+- **Orden (estricto, RED-04).** FS, ZONE, NET y CON, siempre en ese orden.
+  `lk_shell_take` recorre los bits de un comando de menor a mayor (`zone
+  boot`: FS y ZONE; `zone halt`: ZONE y NET). CON es siempre el último: va
+  por línea, en `putc`, con todo lo demás ya tomado. El shell no puede tomar
+  uno nuevo de menor rango que otro que ya tiene (CON aparte): `desorden`
+  lo cuenta y tiene que quedar en 0. Solo `lock hold|run` anida a propósito
+  fuera de orden (el comando que se le da corre con el candado ya tomado) y
+  ahí no se cuenta. Una syscall los toma todos juntos al entrar. Además nadie
+  espera teniendo un candado (el shell nunca espera, una syscall espera antes
+  de tomar nada), así que el orden no puede cruzarse.
+- **Esperas de red (RED-04).** Una syscall de red que duerme (recv, accept,
+  connect, send con plazo) suelta `LK_NET` al ceder la CPU (`switch_to`,
+  `bg_leave`) o al dormir con `sti; hlt` (`lk_sleep`/`lk_wake`), y lo vuelve
+  a tomar al volver a ejecutar el `syscall` (`lk_sys_enter`; si el shell lo
+  tiene, espera con `lk_park`). El shell que espera una respuesta (`net
+  ping`, `net arp`) lo suelta entero antes de dormir y lo retoma al
+  despertar (`lk_shell_pause`, `lk_shell_unpause`; `pausas` lo cuenta).
 - **cputot, kill y `zone halt`** siguen andando con un proceso que espera un
   candado: el que espera no corre, y `release_proc` lo retira igual.
 
 `lock` muestra el estado (antes de imprimir) y los contadores:
 
 ```
-lock fs=<libre|shell|r<ranura>> zone=<...> con=<...> parks fs=<n> zone=<n> con=<n> muertos=<n> esperas-muertas=<n> viejos=<n> bug=<n> diferidos=<n> cmd=<n> cede=<n> espera=<n>
+lock fs=<libre|shell|r<ranura>> zone=<...> net=<...> con=<...> parks fs=<n> zone=<n> net=<n> con=<n> muertos=<n> esperas-muertas=<n> viejos=<n> bug=<n> desorden=<n> pausas=<n> diferidos=<n> cmd=<n> cede=<n> espera=<n>
 ```
 
-`parks`: syscalls que esperaron cada candado. `viejos` y `bug` tienen que
-quedar en 0 (un candado de una ranura con el shell corriendo; un give sin take
+`parks`: syscalls que esperaron cada candado (en el orden de los candados).
+`viejos`, `bug` y `desorden` tienen que quedar en 0 (un candado de una ranura con el shell corriendo; un give sin take
 o una syscall que encuentra un candado del shell con el shell fuera de la
-ronda). `diferidos`: retiros que esperaron los candados. `cmd`: cambios de
+ronda; un candado tomado fuera de orden). `pausas`: esperas de red del shell
+que soltaron `LK_NET`. `diferidos`: retiros que esperaron los candados. `cmd`: cambios de
 contexto del PIT con el shell dentro de un comando (no esperando una tecla,
 no en `spin`, no cediendo). `espera`: ranuras que esperan ahora.
 
-Para probar los bordes: `lock hold <fs|zone> <ticks> [comando]` toma el
+Para probar los bordes: `lock hold <fs|zone|net> <ticks> [comando]` toma el
 candado, gasta los ticks, informa y corre el comando con el candado tomado;
-`lock run <fs|zone> <ticks> <comando>` corre el comando primero:
+`lock run <fs|zone|net> <ticks> <comando>` corre el comando primero:
 
 ```
 lock <hold|run> <c> ticks=<n> espera=<ranuras que lo esperan> pendientes=<retiros que esperan>
@@ -1162,7 +1184,7 @@ Una zona tampoco ve su propio manifiesto: ni leerlo ni cambiarlo.
 
 ### Formato (versión 1)
 
-Texto, una clave por línea, **todas obligatorias y en este orden**, sin
+Texto, una clave por línea, **todas obligatorias (salvo `dquota`) y en este orden**, sin
 comentarios ni líneas vacías, y `\n` al final:
 
 ```
@@ -1191,6 +1213,7 @@ crc=390a49de
 | `syscalls` | la máscara, con las reglas de `zone create`: ni 0, 2, 9, 10, 11, 23, 24, 27, 32 ni desde 33 (49) |
 | `ip` | IP local, o `-` (sin red) |
 | `autoboot` | `0` o `1` |
+| `dquota` | opcional (ZONA-QUOTA-01): cuota de bloques en disco, 1..1024. Se escribe solo si la zona tiene cuota; un manifiesto sin ella (también los de antes) carga sin cuota. Un valor malo (`abc`, `0`, `-`, `2000`) es 80 |
 | `crc` | CRC-32 de blk.lap (el de gzip y Ethernet), 8 hex en minúsculas, de todos los bytes anteriores a esta línea |
 
 No se guarda `base=`: solo sirve al crear la raíz, y la raíz ya está en
@@ -1266,6 +1289,7 @@ compartidos:
 | 77 | `base-protegida` | `base=` en `/etc`, `/etc/zonas` o debajo |
 | 78 | `sin-fs-v2` | sin disco de datos, sin superbloque v2 válido, o disco v1 |
 | 79 | `autoboot-invalido` | `autoboot=` que no es `0` ni `1` |
+| 80 | `dquota-invalida` | `dquota=` que no es un número de 1 a 1024 (ZONA-QUOTA-01). Una clave de más después de `autoboot` (o `dquota` dos veces) sigue siendo 73 |
 
 Los valores malos de un campo dan los códigos de siempre: 33 (más de 512
 bytes o línea de más de 80), 37, 40, 42, 43, 47, 49, 60, 61, 62. 30 y 50
@@ -1293,3 +1317,77 @@ qemu-test`): tres arranques de QEMU sobre el mismo disco de datos.
   global escribe `/etc/zonas`.
 - Un cambio al archivo no cambia una zona ya definida: hay que `zone destroy`
   y `zone load`.
+
+## Cuota de disco (ZONA-QUOTA-01)
+
+Cada zona puede tener un tope de **bloques en disco** para su árbol
+`/zonas/<nombre>`, como `zfs set quota`. `0` es sin tope (lo que traen todas
+las zonas al nacer). La cuota vive en la tabla de zonas (`zone_dquota`,
+`zone.lap`) y viaja en el manifiesto (`dquota=`).
+
+### Comando
+
+Solo desde el shell (la zona global); fuera de ella, `zone denied` como todo
+`zone`. Se permite con zonas en segundo plano.
+
+| Comando | Salida |
+|---|---|
+| `zone dquota <nombre> <bloques>` (0..1024; 0 = sin tope) | `zone dquota <n> <bloques> ok` |
+| `zone dquota <nombre>` (lee el disco) | `zone dquota <n> usados=<u> cuota=<bloques o ->` |
+
+Errores: 30 `zona-inexistente`, 50 `zona-sin-manifiesto` para la global (no
+tiene cuota, como en `zone save global`), 80 `dquota-invalida` (sin cifras,
+`-1`, más de 1024, o algo más después del número) y 58 `raiz-error-fs` si no
+se pudo contar la raíz. Sirve también para las zonas sin manifiesto (`zone
+create <nombre> <páginas>`), pero esas no se guardan.
+
+La cuota es de la zona en memoria: `zone save` la escribe en
+`/etc/zonas/<nombre>` y al arrancar vuelve con el manifiesto. Un manifiesto
+sin `dquota=` (los de antes de ZONA-QUOTA-01) carga sin cuota, y una zona sin
+cuota se guarda byte a byte como antes (sin la línea).
+
+Se ve en:
+
+- `zone ls`: ` dquota=<bloques>` al final de la línea, solo si hay cuota;
+- `fs stat`: `fs stat zona <nombre> bloques=<usados> cuota=<bloques>` (el
+  `cuota=` solo si la zona viva de ese nombre tiene cuota);
+- `zone show` y el manifiesto guardado: `dquota=<bloques>`.
+
+### Qué cuenta y cuándo se niega
+
+El uso es lo mismo que `fs stat zona`: los bloques alcanzables desde
+`/zonas/<nombre>` en el árbol vivo, con el inodo del directorio (una raíz
+vacía usa 1). Los snapshots no cuentan. Una zona clonada con `base=` cuenta
+también los bloques que comparte con su base.
+
+Se aplica en la **syscall 6** de una zona no global, antes de asignar un solo
+bloque: el kernel calcula cuánto crecería el árbol (inodo y datos del archivo
+nuevo, menos los del archivo que reemplaza, más un bloque si el directorio
+necesita otro para la entrada nueva) y, si `usados + crecimiento > cuota`:
+
+- devuelve **-122 `ZONE_E_DQUOTA`**, que ningún otro hecho usa (-42 es la
+  cuota de páginas, -13 una ruta negada, -7 un archivo o directorio que no
+  existe, y los errores del disco o de E/S son los códigos de fs con signo
+  menos, como -5 o -8);
+- suma `niega` de la zona y deja `zone-deny` (sonda 19) con `a` = 6 (la
+  syscall) y **`b` = 6** (cuota de disco);
+- no toca el disco: el archivo de antes queda igual, no se asigna ningún
+  bloque y `fs scrub` sigue limpio.
+
+Una escritura que no hace crecer el árbol (reescribir un archivo con el mismo
+tamaño o menos) pasa siempre, aunque la zona ya esté sobre la cuota (por
+ejemplo, si se bajó después): así la zona puede achicarse. La zona global
+(el shell, `fs write`, `zone rm`) no está sujeta a la cuota: es la que
+administra.
+
+### Prueba
+
+`tests/qemu_zquota_test.sh` (`make qemu-zquota-test`, también en `make
+qemu-test`), dos arranques sobre el mismo disco. El programa de la zona es
+`fsw` en modo `q` (`src/user/fsw.lap`): `modo` = `q<s><nombre>` escribe
+`<nombre>` con 48 bytes y lo relee.
+
+| Arranque | Qué mira |
+|---|---|
+| 1 | bordes 30, 50 y 80; cuota 6 con 4 usados: `a` entra justo (6/6), `b` da -122 con `niega=1` y un `zone-deny` `a 6 b 6`, `b` no existe, `a` intacto, `fs scrub ok` y `fs stat` sin cambios; reescribir `a` pasa; `zone save` escribe `dquota=6`; manifiestos guardados sin `dquota` (cargan), con `abc`, `0`, `-`, `2000` (80), clave extra o repetida (73); `zone create` con `dquota=4` y `dquota=x` (80) |
+| 2 | zq vuelve con `dquota=6` (`zone ls`, `zone dquota`, `fs stat`, `zone show`) y `b` sigue negada; cuota 8: `b` pasa y se lee; cuota 0: `c` pasa; `zone save` sin cuota es el formato de antes |
