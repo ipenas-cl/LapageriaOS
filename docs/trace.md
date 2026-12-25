@@ -1,4 +1,4 @@
-# Trazas (OB-01, DTRACE-01, DTRACE-02)
+# Trazas (OB-01, DTRACE-01, DTRACE-02) e historial y top (OBS-02)
 
 Veintiuna sondas estáticas, un anillo fijo de 1024 registros en memoria con
 filtros que actúan **antes de grabar**, un interruptor maestro, agregaciones en
@@ -442,12 +442,99 @@ Ocho millones de veces el chequeo `tr_en[4] != 0` tardaron 6 o 7 ticks contra
 10 ms: el número no es más fino que eso. DTRACE-01 no cambió el chequeo (sigue
 siendo un `i64` por sonda; el maestro está adentro) y no se volvió a medir.
 
+## Historial y `top` (OBS-02)
+
+Dos herramientas del shell para mirar el sistema en vivo sin trazas: el
+historial de comandos y una instantánea compacta de zonas y procesos. Todo
+el código va en `keyboard.lap`, `shell.lap` y `pmm.lap` (ningún `import` ni
+`*_img.lap` nuevo). Prueba: `tests/qemu_obs02_test.sh`.
+
+### Flechas en el teclado PS/2
+
+Las teclas extendidas del set 1 llegan como `0xE0` y un segundo byte.
+`kbd_on_scancode` deja `kbd_ext = 1` con `0xE0` y, en el byte siguiente,
+traduce solo dos:
+
+| Scancodes | Tecla | Código en la cola |
+|---|---|---|
+| `E0 48` | flecha arriba | `KBD_UP` = `0x81` |
+| `E0 50` | flecha abajo | `KBD_DOWN` = `0x82` |
+
+Son códigos internos fuera de ASCII (nunca los produce `kbd_translate`) y solo
+los entiende `read_line`; cualquier otro byte `>= 0x80` que llegue a la línea
+se descarta. Los break (`E0 C8`, `E0 D0`), las demás teclas extendidas y el
+shift falso (`E0 2A` / `E0 AA`) se descartan como antes, sin tocar
+`kbd_shift`. `0xE1` (Pausa) deja `kbd_ext = 2` y su byte siguiente también se
+descarta, igual que antes. Las flechas cuentan en `kbd_chars` y, si la cola
+está llena, en `kbd_lost`, como cualquier tecla.
+
+### Historial
+
+- Anillo fijo en la `.bss`: 16 líneas de hasta 79 bytes (el largo máximo de
+  `line`), `hist_buf[1280]` y `hist_len[16]`; sin memoria dinámica. Con el
+  anillo lleno se pisa la más vieja.
+- `shell_run` guarda la línea antes de correrla si no está vacía (ni es solo
+  espacios) y no es igual a la inmediatamente anterior. Los comandos de
+  `rep` no se guardan (solo la línea `rep ...`).
+- En `read_line`, flecha arriba reemplaza la línea (en pantalla, con
+  retrocesos, y en el búfer) por la entrada anterior; en la más vieja se queda.
+  Flecha abajo va a la siguiente; desde la más nueva, o sin haber subido,
+  deja la línea vacía. Enter corre lo que haya quedado.
+- Solo el shell toca el historial: no lleva candado y sirve con zonas en
+  segundo plano (`bg_cmd_ok`).
+
+```
+history                 history <n> <línea>, de la más vieja (1) a la más nueva
+                        (la última es el mismo history); sin entradas: history vacio
+history clear           history clear ok (vacía el anillo)
+history <otra cosa>     history fail 1 subcomando-desconocido (uso: history [clear])
+history clear <algo>    history fail 2 sobra-argumento (uso: history [clear])
+uptime                  uptime <s>.<cc>s ticks=<ticks>   (PIT a 100 Hz)
+uptime <algo>           uptime fail 1 sobra-argumento (uso: uptime)
+```
+
+Ningún error toca el historial.
+
+### `top`
+
+```
+top ticks=2204 up=22.04s marcos=31443/31456 zonas=2 activas=1 procesos=1
+ ZONA NOMBRE           ESTADO      PROCS  PAG/CUOTA DQUOTA
+    0 global           global          0    0/32768      -
+    1 g1               running         1       7/16     50
+  PID ZONA ESTADO       TICKS
+    1    1 listo           49
+```
+
+- Resumen: ticks del PIT y tiempo desde el arranque, marcos libres del PMM /
+  marcos que maneja (`pmm_total`, los libres al terminar `pmm_init`), zonas
+  vivas, zonas `running` y procesos vivos (ranuras con estado distinto de
+  libre, como `ps`).
+- Una fila por zona viva: id, nombre, estado (los de `zone list`), procesos,
+  páginas usadas / cuota de memoria (`-` sin tope) y cuota de disco en
+  bloques (`-` sin cuota, ZONA-QUOTA-01).
+- Una fila por proceso vivo: pid, zona, estado (los de `ps`) y ticks que
+  corrió; sin procesos, `    (sin procesos)`.
+- `top <algo>`: `top fail 1 sobra-argumento (uso: top)`, sin imprimir nada más.
+
+Candados: `top` toma `LK_ZONE` (`cmd_locks`), como `ps` y `zone list`, así
+que la tabla de zonas no cambia debajo. Lo que sigue moviéndose con los
+procesos corriendo (ticks, marcos libres, páginas de cada zona, estado y
+ticks de cada proceso) se copia de una vez con IF = 0 (`irq_save`) a tablas
+propias de la `.bss` y después se imprime: las tres partes son del mismo
+instante. No lee el fs (la cuota de disco está en la tabla de zonas), así
+que no toma `LK_FS`; la consola (`LK_CON`) la toma `putc` por línea, después
+de `LK_ZONE`, en el orden de siempre. Con zonas en segundo plano entra en
+`bg_cmd_ok`; la prueba corre `rep 30 top;history;ps` con una zona gastando
+CPU y `lock` queda libre con `bug=0 viejos=0 desorden=0`.
+
 ## Pruebas
 
 | Prueba | Qué |
 |---|---|
 | `tests/qemu_dtrace_test.sh` (`make qemu-dtrace-test`, también en `make qemu-test`) | DTRACE-01: estado inicial, un programa en una zona con sus syscalls, pid, zona y retornos reales, switch, zone-state (create, boot, exited, halt, cpu-stopped, destroy), filtros por zona, tipo y pid antes de grabar, desborde (`dropped`, 1024 completas y en orden), bordes del comando y de las syscalls, negación desde una zona |
 | `tests/qemu_dtrace2_test.sh` (`make qemu-dtrace2-test`, también en `make qemu-test`) | DTRACE-02: agregaciones vacías al arrancar; `trace agg` = el anillo celda por celda (sonda, zona, sonda/zona, syscall/zona) y `trace agg hist` = el histograma que sale de emparejar el dump, cubo por cubo; `trace clear` no vacía las agregaciones y `trace agg clear` no vacía el anillo; maestro apagado y filtros de zona, pid y sonda; ops 9 y 10 con -70 desde una zona y sus bordes en la global; ráfaga de entrada por PS/2 sin caracteres perdidos y desborde de la cola contado (`kbd_lost`) |
+| `tests/qemu_obs02_test.sh` (`make qemu-obs02-test`, también en `make qemu-test`) | OBS-02: `history` y `history clear`, sin duplicado consecutivo; `sendkey up` y `sendkey down` por el monitor (re-ejecutar, subir hasta la más vieja, bajar a la línea vacía), anillo de 16; errores de `history`, `top` y `uptime`; `top` sin zonas y con una zona en segundo plano (ticks que suben, `rep 30 top;history;ps` sin `shell busy` ni deadlock) |
 | `tests/qemu_trace_test.sh` | OB-01: `traza` contra los contadores propios del kernel (syscalls, filtros al leer, teclado, anillo, rdtsc, UDP, TCP, zonas) |
 | `tests/qemu_shell_test.sh` | líneas `trace counters`, `trace syscall`, `trace off`, `trace overflow` |
 | `tests/qemu_zswitch_test.sh` | `switch` y `zone-switch` con dos procesos de zonas distintas (`zone pair`) |

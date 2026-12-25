@@ -59,6 +59,9 @@ let pmm_last_err: i64 = 0;
 let pmm_free: i64 = 0;
 let pmm_lo: i64 = 0;
 let pmm_hi: i64 = 0;
+// OBS-02: marcos que maneja el PMM (los libres al terminar pmm_init, ya sin la
+// imagen del kernel). `top` imprime libres/total.
+let pmm_total: i64 = 0;
 // Si es > 0, la página se carga a esa zona. Llena la cuota: no se toma el marco.
 let charge_zone: i64 = 0;
 
@@ -187,6 +190,7 @@ fn pmm_init() -> i64 {
     puts(" end=");
     put_hex64(pmm_hi);
     puts("\n");
+    pmm_total = pmm_free;
     return 0;
 }
 
