@@ -2,9 +2,9 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.50, commit
-`cc5652c1f74b06eebb34560b308d8f3afc17af78` (PIN50). Hasta PIN50 el pin era v0.45.47,
-commit `2fe96b56e598cf22156ccd65b377dfa706eb23ad` (PIN47). Hasta PIN47 el pin era v0.45.44,
+Compilador fijado en el Makefile: v0.45.51, commit
+`08d74e862309b79610065f3531fc5ec95731a1a9` (PIN51). Hasta PIN51 el pin era v0.45.50,
+commit `cc5652c1f74b06eebb34560b308d8f3afc17af78` (PIN50). Hasta PIN50 el pin era v0.45.47, commit `2fe96b56e598cf22156ccd65b377dfa706eb23ad` (PIN47). Hasta PIN47 el pin era v0.45.44,
 commit `676307499c3db5d97347c2c25448efca2934e490` (PIN44). Hasta PIN44 el pin era v0.45.34,
 commit
 `bd1650abd8a710b4a2719677eb194a569e8ba5ff` (PIN34). Hasta PIN29 el pin era v0.45.29
@@ -40,6 +40,18 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## PIN51 (pin v0.45.51)
+
+Pin de Copihue v0.45.50 → v0.45.51 (`08d74e862309b79610065f3531fc5ec95731a1a9`),
+sobre `f6aa112` (PR 104, FS-06), en el PR 103. Sin errores ni avisos de
+compilación y sin cambios de código del kernel. v0.45.51 hace que `--flat`
+emita `--sizes`, `--elf`, `--axe1` y `--axe2` desde el ensamblador propio,
+sube las copias por clase genérica a 4096, valida los inicializadores
+globales y acorta los mensajes de tipos de más de 128 niveles. Además se
+corrige la carrera de `tests/qemu_smf01_test.sh` con `gasta` tras
+`zone boot g bg` (2/2 `PASS: qemu_smf01_test` en local). No hay pedido nuevo
+a Copihue.
 
 ## PIN50 (pin v0.45.50)
 

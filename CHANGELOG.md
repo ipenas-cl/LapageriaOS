@@ -6,6 +6,29 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+PIN51, pin de Copihue v0.45.50 → v0.45.51 (`08d74e8`), sobre `f6aa112`
+(PR 104, FS-06), en la rama `pin-v0.45.50` (PR 103). El árbol compila sin
+errores ni avisos con v0.45.51; no hizo falta cambiar código del kernel.
+
+- v0.45.51 (187, 188, 189): `--flat` emite también `--sizes`, `--elf`,
+  `--axe1` y `--axe2` desde el ensamblador propio, byte a byte igual a
+  `nasm`; más de 64 copias por clase genérica (hasta 4096); inicializadores
+  globales validados con el mismo tipo que un `let` local; mensajes de tipos
+  de más de 128 niveles acortados. Nada de esto cambia el código del kernel.
+- `tests/qemu_smf01_test.sh`: corrige una carrera. `gasta` escribe una sola
+  vez al arrancar; si sale después del prompt de `zone boot g bg`, el shell
+  reimprime el prompt recién con la tecla siguiente, y ese prompt extra hacía
+  que `want` leyera la salida antes de tiempo. Ahora, si el serial no termina
+  en el prompt, un `ret` con la línea vacía saca el prompt reimpreso y el
+  propio, y se esperan los dos. Además `want` relee la ventana hasta 5 s
+  hasta que aparece la línea exacta y la cierra el prompt siguiente; si no,
+  falla igual que antes. Sin Python.
+- Prueba local: `bash tests/qemu_smf01_test.sh build/lapageriaos.img` 2 veces,
+  2/2 `PASS: qemu_smf01_test` (7 `ok` cada una, 0 `FAIL`). El
+  `make qemu-test` completo lo corre el CI del PR 103.
+- Tamaños con v0.45.51 sobre `f6aa112`: `stage2.bin` 2490 B, `kernel.bin`
+  1187345 B, `.bss` 1186424 B en `0x522000`, fin de imagen `0x643a78`.
+
 PIN50, pin de Copihue v0.45.47 → v0.45.50 (`cc5652c`), desde `6b062e0`
 (PR 100, HTTP-03). Salta v0.45.48 y v0.45.49. El árbol compila sin errores
 ni avisos con v0.45.50; no hizo falta cambiar código del kernel.
