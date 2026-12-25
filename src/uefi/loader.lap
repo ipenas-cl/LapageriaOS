@@ -2,13 +2,14 @@
 //   1. abre el volumen del que salió (la ESP) y lee kernel.bin,
 //   2. lo deja en físico 0x400000 y reserva las páginas bajas 0x1000..0x9FFFF,
 //   3. pide el mapa de memoria, llama a ExitBootServices,
-//   4. escribe el mapa en 0x8000 en el formato E820 que lee pmm.lap,
+//   4. escribe el mapa en 0x8000 en el formato E820 que lee pmm.lap y, en
+//      0x81C0, el bootinfo con el RSDP de la ConfigurationTable (ACPI-01),
 //   5. arma las tablas de páginas de stage2.lap (CR3 0x1000, identidad 0..2 MiB,
 //      ventana alta 0xFFFFFFFF80000000, imagen del kernel en PD[2], [3]...) y una GDT
 //      igual a la suya, y salta a 0xFFFFFFFF80400000 con la pila en
 //      0xFFFFFFFF80090000.
 // El kernel es el mismo binario plano que carga el camino BIOS. Ver
-// docs/hr02-uefi-ahci.md para lo que esto NO resuelve (VGA, ACPI, Secure Boot).
+// docs/hr02-uefi-ahci.md para lo que esto NO resuelve (VGA, Secure Boot); ACPI-01 en docs/acpi.md.
 //
 // Se compila con `copihue --flat 0x1000 --pic` y src/uefi/pe.asm lo envuelve en
 // un PE32+ (BOOTX64.EFI, subsistema 10). 0x1000 es el RVA de .text; el entry es
@@ -45,6 +46,14 @@ data efi_g_lip {
 data efi_g_sfs {
     db 0x22, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B;
 }
+// ACPI-01: GUID de las tablas ACPI 2.0 (8868e871-e4f1-11d3-bc22-0080c73c8881) y
+// ACPI 1.0 (eb9d2d30-2d88-11d3-9a16-0090273fc14d) en EFI_CONFIGURATION_TABLE.
+data efi_g_acpi20 {
+    db 0x71, 0xE8, 0x68, 0x88, 0xF1, 0xE4, 0xD3, 0x11, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81;
+}
+data efi_g_acpi10 {
+    db 0x30, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D;
+}
 // L"kernel.bin"
 data efi_w_kernel {
     dw 107, 101, 114, 110, 101, 108, 46, 98, 105, 110, 0;
@@ -66,6 +75,11 @@ data efi_strs {
     db "uefi: low pages held by boot services memory (reclaimed after exit), pages=", 0;
     db "uefi: kernel.bin empty", 0;
     db "uefi: kernel.bin too large, max=", 0;
+    db "uefi: acpi rsdp=", 0;
+    db " guid=acpi20", 0;
+    db " guid=acpi10", 0;
+    db "uefi: acpi rsdp none (no ACPI GUID in ConfigurationTable)", 0;
+    db "uefi: bootinfo at 0x81c0", 0;
 }
 
 fn efi_str(n: i64) -> i64 {
@@ -271,6 +285,51 @@ naked fn efi_tramp() {
 naked fn efi_tramp_end() { asm("ret"); }
 naked fn efi_enter() { asm("mov rax, 0x7000; jmp rax"); }
 
+// ACPI-01: 1 si los 16 bytes de a y b son iguales.
+fn efi_guid_eq(a: i64, b: i64) -> i64 {
+    let x: *u8 = a as *u8;
+    let y: *u8 = b as *u8;
+    let i = 0;
+    while (i < 16) {
+        if (x[i] != y[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ACPI-01: VendorTable de la primera entrada de EFI_SYSTEM_TABLE.ConfigurationTable
+// (+0x70; NumberOfTableEntries en +0x68) con el GUID g. Cada entrada mide 24
+// bytes: el GUID y el puntero. 0 si no está. El kernel valida el RSDP.
+fn efi_cfg_find(systab: i64, g: i64) -> i64 {
+    let st: *i64 = systab as *i64;
+    let n = st[13];
+    let ct = st[14];
+    if (ct == 0) { return 0; }
+    let k = 0;
+    while (k < n) {
+        let e = ct + k * 24;
+        if (efi_guid_eq(e, g) != 0) {
+            let vp: *i64 = (e + 16) as *i64;
+            return vp[0];
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ACPI-01: bootinfo en 0x81C0 (el mismo bloque que la etapa 2, con firmware 2):
+// magic "LPBI", versión 1, RSDP, GUID (20 ACPI 2.0, 10 ACPI 1.0, 0 ninguno).
+// Ver src/kernel/copihue/acpi.lap.
+fn efi_bootinfo(rsdp: i64, guid: i64) -> i64 {
+    efi_w32(0x81C0, 0x4942504C);
+    efi_w32(0x81C4, 1);
+    efi_w64(0x81C8, rsdp);
+    efi_w32(0x81D0, guid);
+    efi_w32(0x81D4, 2);
+    efi_w64(0x81D8, 0);
+    return 0;
+}
+
 // EFI_SYSTEM_TABLE: RuntimeServices +0x58, BootServices +0x60.
 // EFI_BOOT_SERVICES (índice i64 = desplazamiento / 8): AllocatePages 5,
 // GetMemoryMap 7, HandleProtocol 19, ExitBootServices 29.
@@ -368,6 +427,25 @@ fn efi_main(systab: i64, image: i64, sa: i64) -> i64 {
     efi_crlf();
     if (held != 0) { efi_sayv(11, held); }
 
+    // ACPI-01: el RSDP sale de la ConfigurationTable (ACPI 2.0 primero, 1.0
+    // de respaldo). La tabla sigue en memoria después de ExitBootServices.
+    w[21] = efi_cfg_find(systab, &efi_g_acpi20 as i64);
+    w[22] = 20;
+    if (w[21] == 0) {
+        w[21] = efi_cfg_find(systab, &efi_g_acpi10 as i64);
+        w[22] = 10;
+    }
+    if (w[21] == 0) {
+        w[22] = 0;
+        efi_say(17);
+        efi_crlf();
+    } else {
+        efi_say(14);
+        efi_hex(w[21]);
+        if (w[22] == 20) { efi_say(15); } else { efi_say(16); }
+        efi_crlf();
+    }
+
     // 5. Búfer del mapa (64 KiB) y ExitBootServices con la clave al día.
     r = f(0, 2, 16, sa + 56);
     if (r != 0) { return efi_die(systab, 13, r); }
@@ -393,6 +471,9 @@ fn efi_main(systab: i64, image: i64, sa: i64) -> i64 {
     efi_sayv(6, w[8] / w[10]);
     efi_sayv(7, n);
     if (w[20] != 0) { efi_sayv(10, w[20]); }
+    efi_bootinfo(w[21], w[22]);
+    efi_say(18);
+    efi_crlf();
     efi_tables();
     let src: *u8 = &efi_tramp as *u8;
     let dst: *u8 = 0x7000 as *u8;

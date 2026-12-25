@@ -61,6 +61,52 @@ ni avisos con v0.45.50; no hizo falta cambiar código del kernel.
   sesión no tenía `/usr/sbin`; sin fallos de prueba hasta ahí).
   `make copihue-gaps-test` 3 `ok`, salida 0.
 
+ACPI-01, parser ACPI (RSDP, RSDT/XSDT y MADT) por BIOS y por UEFI, desde
+`25745ba` (PR 102, APIC-01). Pin de Copihue sin cambios (v0.45.47). Un archivo
+fuente nuevo, `src/kernel/copihue/acpi.lap` (31 `.lap` versionados en
+`src/kernel/copihue`), importado después de `apic.lap` y en
+`COPIHUE_KERNEL_SRC`; cambios en `kernel.lap`, `shell.lap`,
+`src/bootloader/stage2.lap` y `src/uefi/loader.lap`. docs/acpi.md.
+
+- Bootinfo de 32 bytes en el físico `0x81C0` (entre el E820 y la etapa 2):
+  magic `"LPBI"`, versión 1, RSDP (u64), GUID (20 ACPI 2.0, 10 ACPI 1.0, 0) y
+  firmware (1 BIOS, 2 UEFI). La etapa 2 lo escribe con RSDP 0; el cargador
+  UEFI, tras `ExitBootServices`, con el RSDP de la ConfigurationTable.
+- UEFI: `efi_cfg_find` busca el GUID `8868e871-e4f1-11d3-bc22-0080c73c8881`
+  y, de respaldo, `eb9d2d30-2d88-11d3-9a16-0090273fc14d`; imprime
+  `uefi: acpi rsdp=0x0f77e014 guid=acpi20` en QEMU/OVMF con `-m 256`.
+- BIOS: `"RSD PTR "` alineado a 16 en el primer KiB de la EBDA (`0x40E`) y en
+  `0xE0000..0xFFFFF`; en QEMU/SeaBIOS está en `0x000f52e0` (ROM), rev 0.
+- Mapeo por una ventana de 32 páginas en `0x3FFC0000` (CR3 `0x1000`, solo
+  lectura, NX, sin usuario), vacía después del arranque.
+- Validación: firma y checksum de 20 bytes del RSDP; con rev >= 2, `length
+  >= 36` y checksum extendido; RSDT/XSDT y MADT con firma, `36 <= length <=
+  64 KiB` y suma de todos los bytes 0 mod 256; raíz con entradas enteras y no
+  nulas; MADT `>= 44` y subentradas con `length >= 2`, dentro de la tabla y
+  `>= 8/12/10` para los tipos 0/1/2. Estados distintos: `notfound`,
+  `checksum`, `length`, `map`, `nomadt`, `signature`, `entry`, `noroot`,
+  `nullptr`, `bootinfo`, con la estructura (`where`).
+- MADT: `lapic_addr`, `PCAT_COMPAT`, hasta 16 CPUs (`acpi_id`, `apic_id`,
+  enabled, online-capable), 4 I/O APIC y 16 ISO; el total y lo guardado salen
+  por separado. En QEMU: `lapic=0xfee00000`, I/O APIC 0 en `0xfec00000` con
+  GSI base 0, 5 ISO (IRQ 0 -> GSI 2, 5, 9, 10 y 11 con flags `0xd`).
+- Shell: `acpi` (permitido con zonas en segundo plano; `acpi <algo>` da
+  `acpi fail 1 args`) y `acpitest` (27 casos de tablas corruptas por el mismo
+  parser y re-parseo de las reales). Línea de arranque `acpi: ok src=...`.
+- Prueba: `tests/qemu_acpi01_test.sh` (`make qemu-acpi01-test`, en `make
+  qemu-test`), 10 `ok` por BIOS `-smp 1`, 10 por BIOS `-smp 2` y 10 por UEFI
+  `-smp 2`, y `PASS qemu_acpi01_test (BIOS -smp 1, BIOS -smp 2 y UEFI -smp
+  2)`. Contra una imagen de `25745ba` falla (salida 1) en el primer paso (sin
+  línea `acpi:` al arrancar): docs/acpi01-vs-base-25745ba.log y
+  docs/acpi01-vs-acpi-01.log. `make qemu-test` completo (BIOS y UEFI con OVMF
+  de Homebrew, `/usr/sbin` en el PATH): **526 `ok`**, 13 `PASS:`, `PASS
+  qemu_apic01_test (BIOS y UEFI)` y `PASS qemu_acpi01_test (...)`, 0 `FAIL`,
+  0 `SKIP`, salida 0.
+  `kernel.bin` 1197170 B (antes 1174770), `.bss` 1186424 B (antes 1182328),
+  fin de imagen `0x646a78` (antes `0x63fa78`), `stage2.bin` 2566 B (antes
+  2490), `boot.bin` 512 B, `loader.bin` 8506 B (antes 7368),
+  `lapageriaos.img` 4198912 B.
+
 FS-06, `fs send -i` y `fs recv` incremental de snapshots al estilo de `zfs
 send -i`, desde `eb7e8c8` (PR 101, FS-05; Copihue v0.45.47, sin cambiar el
 pin). docs/fs.md, «Send y recv incremental (FS-06)».
