@@ -47,6 +47,7 @@ docs/memsec.md.
 - Tamaños: `boot.bin` 512 B, `stage2.bin` 2490 B, `kernel.bin` 1204335 B
   (2353 sectores; base 1174770 B), `.bss` 1182328 B en `0x527000`, fin de
   imagen `0x647a78` (base `0x63fa78`, tope `0x800000`).
+
 PIN52, pin de Copihue v0.45.51 → v0.45.52 (`d0befa3`), en la rama `pin-v0.45.50` (PR 103),
 tras mergear `origin/main` `d659d66` (PR 105, ACPI-01). El árbol compila sin
 errores ni avisos con v0.45.52; no hizo falta cambiar código.
