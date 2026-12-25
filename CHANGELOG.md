@@ -6,6 +6,48 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+HTTP-03, httpd concurrente con `accept()` + `fork()`, desde `8707278` (PR 97,
+RED-05; pin de Copihue v0.45.44, sin cambiarlo). docs/red.md «HTTP-03: httpd
+concurrente con `accept()` + `fork()`».
+
+- `src/user/httpd.lap`: tras `accept`, `fork`. El hijo cierra el escuchador
+  heredado, atiende la petición entera (el mismo `serve` de siempre: `/`,
+  `/estado`, `/zonas`, `/fs`, `/www`, 400/403/404/500/501/503, `GET` y `HEAD`),
+  cierra la conexión y sale con 0 si contestó o 1 si no hubo petición (el par
+  cerró o venció el plazo). El padre cierra su referencia a la conexión
+  (RED-05) y vuelve a `accept`: un cliente lento ya no detiene a los demás.
+- Cosecha sin bloquear: antes de cada fork, con hijos vivos, cede la CPU una
+  vez (4) y recoge con `wait(-1, 1)`; con hijos vivos, `accept` usa plazos de
+  100 ticks y recoge en cada vencimiento. Al terminar por inactividad (60 s,
+  como antes) o por un error de `accept`, espera a todos los hijos antes de
+  `httpd fin peticiones=N`. `peticiones` (de `/estado` y de `httpd fin`)
+  cuenta las respuestas de los hijos por su código de salida.
+- Tope de 4 hijos vivos (`HKIDS`): 1 + 4 referencias al escuchador de las 6 de
+  `SOCK_REFMAX`, 1 + 4 ranuras de las 8 de `NPROC`, 6 de los 8 TCB. Con el
+  tope, el padre espera a un hijo (`wait(-1, 0)`) antes de aceptar otra.
+- Si `fork` falla (-1, -40, -41, -42, -43, -45), `httpd fork <código> en
+  linea` y la conexión se atiende en el propio proceso; con -1 no lo vuelve a
+  intentar. Sin la 31 en la máscara (sonda `wait(-1, 1)` al arrancar: -60 sí,
+  -1 no) nunca hace fork: `httpd modo en-linea wait=-1` y el mismo
+  `accept(lfd, 6000)` de antes. Las zonas de las pruebas viejas siguen así.
+- Líneas nuevas: `httpd modo fork tope=4` / `httpd modo en-linea wait=<r>` al
+  arrancar, `httpd hijos fork=F recogidos=R vivos=0 max=M mudos=U muertos=K
+  en-linea=L forkfail=E` antes de `httpd fin` (en modo fork o si un fork
+  falló), `httpd hijo pid=P muerto code=C` por un hijo muerto por excepción.
+  `httpd fin peticiones=N` no cambia.
+- `kernel.lap`: `kmain` llama a `tcp_reset()` después de `zone_init`. La
+  `.bss` dejaba `tc_own` = 0 en los 8 TCB libres y `net socks` daba `bad=8` en
+  un arranque limpio (y en los TCB nunca usados, después).
+- `tests/qemu_http03_test.sh` (`make qemu-http03-test`, también en `make
+  qemu-test`): cliente lento contra un cliente concurrente (`/`, `/zonas`,
+  `/hola.txt`), ráfaga de 6 `curl`, rutas malas 400/403/404/501, `/estado` sin
+  fuga de marcos, cero zombis y cero fugas al salir (`ps`, `net socks`, `fork
+  cow`, `lock`, `tcp stat`), httpd con fork en una zona en segundo plano
+  (mirada desde el shell después de la ráfaga) y la degradación en línea con
+  `procs=1` (-43). Contra `8707278` falla en (a).
+- `tests/qemu_http_test.sh` pasa sin cambios: `exit ... freed=14` (13 antes:
+  el texto de httpd pasa de 4 a 5 páginas) y la memoria de `/estado` cuadra
+  con 34 páginas de resto (26 antes: más las 8 del hijo que contesta).
 PIN47, pin de Copihue v0.45.44 → v0.45.47 (`2fe96b5`), desde `5237a0a`
 (PR 94, ZONA-NET-01). Salta v0.45.45 y v0.45.46. El árbol compila sin
 errores con v0.45.47; no hizo falta cambiar código del kernel.

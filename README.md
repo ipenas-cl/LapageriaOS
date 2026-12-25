@@ -109,6 +109,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - SHELL-PREEMPT (`tests/qemu_shellpreempt_test.sh`, en `make qemu-test`): httpd contesta 200 durante `rep` de comandos reales (fs, zone list, ps, disk rd; no spin); dos zonas y el shell escriben el fs a la vez sin corrupción (byte a byte y `fs scrub`); `regs` en 0 tras esperar un candado; `cputot` con el shell ocupado; bordes con un candado tomado (cputot, fallo de anillo 3, `zone halt` de un proceso que espera). Ver [docs/zonas.md](docs/zonas.md);
 - RED-04 (`tests/qemu_red04_test.sh`, `make qemu-red04-test`, en `make qemu-test`): dos zonas con httpd en segundo plano y tráfico del host mientras el shell corre `net ping`, `net arp`, `net|udp|tcp stat`, `udp plant` y un `rep` de red sin `shell busy`; `net`, `net up/down/hold`, `udp|tcp test` y `tcp fault` siguen exclusivos; `lock hold net` hace esperar a las syscalls de red; `zone halt` de una zona que espera `LK_NET` y un zred que lo espera y sale con exit lo dejan libre (`bug=0`, `viejos=0`, `desorden=0`); `net live`, `trace count` y el pcap cuadran. Ver [docs/red.md](docs/red.md);
 - HTTP-02 (`tests/qemu_http02_test.sh`, `make qemu-http02-test`, en `make qemu-test`): `/www/index.html` y `/hola.txt` exactos; `/zonas` y `/fs` con los datos de `zone ls` y `fs stat`, sin que `/www/zonas` o `/www/fs` los tapen; 404, 403 (directorio) y 500 (CRC malo) distintos; 26 rutas malas (`..`, `//`, `\`, `%2e`, NUL, control...) dan 400 sin fuga de `/etc/zonas`; una zona sin la 33 da 403 en archivos y una con `syscalls=...,33` ve solo su `/zonas/<nombre>/www`; `/zonas` y `/fs` 403 fuera de la global. Ver [docs/red.md](docs/red.md);
+- HTTP-03 (`tests/qemu_http03_test.sh`, `make qemu-http03-test`, en `make qemu-test`): httpd concurrente con `accept()` + `fork()`. Un cliente lento que retiene la conexión 4 s no detiene a otro que pide `/`, `/zonas` y `/hola.txt` (200 con el cuerpo exacto en menos de 2 s cada uno); 6 `curl` a la vez dan 200; rutas malas 400, directorio 403, inexistente 404; tras la ráfaga y al salir httpd, `ps` sin zombis, `net socks` en cero, los marcos libres de `/estado` y `fork cow` iguales a los de antes y `lock` limpio; en una zona en segundo plano con la 29 y la 31, lo mismo mirado desde el shell; con `procs=1`, fork da -43 y httpd atiende en línea. Contra `8707278` falla (el segundo cliente queda detrás del lento). Ver [docs/red.md](docs/red.md);
 - SCHED (`tests/qemu_sched_test.sh`, en `make qemu-test`): httpd en una zona en segundo plano contesta 200 durante `spin 600`; dos procesos CPU-bound avanzan los dos; `cputot` detiene una zona durante `spin`; tabla de procesos llena (-41, 66, -66, 67) y `procs=`; wait bloqueante sin otro proceso listo (y sus bordes). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-IP (`tests/qemu_zoneip_test.sh`, en `make qemu-test`): una IP por zona, dos zonas con httpd en el 80 a la vez (curl a cada IP por `hostfwd`), -99/-101/-1/-100 distintos, bordes de `ip=` (60, 61, 62), códigos 52, 53, 54, 57 y 58, `zone boot <nombre> bg` y `zone halt` desde el shell con la zona en marcha, ARP y origen de cada zona en el pcap. Ver [docs/zonas.md](docs/zonas.md);
 - ZONA-NET-01 (`tests/qemu_zonanet01_test.sh`, `make qemu-zonanet01-test`, en `make qemu-test`): IP exclusiva por zona con `zone ip <nombre> [a.b.c.d|off]`, en zonas con manifiesto y sin él. Cada falla con su código: 30 zona inexistente, 85 la global, 60 mal formada, 62 reservada, 61 duplicada, 63 argumento de más, 84 zona en marcha (no se cambia en caliente). Dos zonas con `zeco` en el mismo puerto UDP y la global con un socket del kernel (`udp kbind`): lo que va a `10.0.2.21` lo contesta solo esa zona y sale de esa IP en el pcap, y así para `10.0.2.22` y `10.0.2.15`; ARP solo por IP vivas; `zone save` y un reinicio real restauran la IP; un manifiesto guardado sin `ip=` carga sin IP. Ver [docs/zonas.md](docs/zonas.md) y [docs/red.md](docs/red.md);
@@ -228,6 +229,7 @@ scripts/chksizes.sh           compara la salida de copihue --sizes con lo espera
 tests/mkaxe_test.sh           scripts/mkaxe.sh en el anfitrión (make mkaxe-test)
 tests/qemu_ahci_test.sh       AHCI (CRC de lectura contra gzip, escritura verificada en el anfitrión), nvme none/found y ATA intacto (make qemu-ahci-test)
 tests/qemu_http02_test.sh     httpd: /www, /zonas, /fs y rutas malas 400 (make qemu-http02-test, HTTP-02)
+tests/qemu_http03_test.sh     httpd concurrente con accept() + fork(): cliente lento, ráfaga, sin zombis ni fugas, zonas (make qemu-http03-test, HTTP-03)
 tests/qemu_fs03_test.sh       fs diff (+ - M T), fs snap del y fs stat de uso por vivo, snapshots y zonas (make qemu-fs03-test, FS-03)
 tests/qemu_fs04_test.sh       fs cp (chico y con indirecto), fs mv atómico entre directorios, fs rm -r con snapshot, cuota y un código por causa (make qemu-fs04-test, FS-04)
 tests/qemu_obs02_test.sh      history, flechas arriba/abajo por sendkey, anillo de 16 y top con una zona en segundo plano (make qemu-obs02-test, OBS-02)
@@ -435,6 +437,18 @@ la 33 en su manifiesto lee solo su propia `/zonas/<nombre>/www`. Syscalls
 nuevas 33 (`www_read`) y 34
 (`obs`), con `LK_FS | LK_ZONE`. Prueba: `tests/qemu_http02_test.sh`. Detalle
 en `docs/red.md` («HTTP-02»).
+
+HTTP-03: httpd atiende cada conexión en un hijo de `fork` (`accept()` +
+`fork()` sobre los sockets heredados de RED-05): el hijo cierra el escuchador,
+contesta, cierra la conexión y sale con 0 (contestó) o 1 (sin petición); el
+padre cierra su copia de la conexión y vuelve a `accept`. Recoge a los hijos
+sin bloquear (`wait(-1, 1)`) antes de cada fork y cada segundo con hijos vivos,
+y a todos antes de `httpd fin`; tope de 4 hijos vivos (bajo `SOCK_REFMAX`,
+`NPROC` y los 8 TCB). Si fork falla, atiende en línea; en una zona sin la 31
+(las de `zone create` y los manifiestos sin `29,31`) sigue una conexión a la
+vez. `net socks` ya no cuenta `bad=8` en un arranque limpio (`tcp_reset` en
+`kmain`). Prueba: `tests/qemu_http03_test.sh`. Detalle en `docs/red.md`
+(«HTTP-03»).
 
 OBS-02: historial del shell y `top`. Un anillo fijo de 16 líneas guarda los
 comandos (`history`, `history clear`) y las flechas arriba/abajo del teclado
