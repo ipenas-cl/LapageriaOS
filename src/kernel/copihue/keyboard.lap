@@ -89,14 +89,22 @@ fn kbd_flush() -> i64 {
 // (bg_wait, sched.lap): el PIT le da la CPU a los procesos. Si escribieron
 // algo, el prompt y lo que ya se tecleó vuelven a salir debajo
 // (shell_reprompt). Sin procesos vivos se termina el modo (bg_check_end).
+// SMF-01: es también el punto seguro de los reinicios automáticos de zonas
+// (zm_restart_poll, zman.lap): el shell no está dentro de un comando ni tiene
+// candados, y el PIT lo despierta aunque nadie teclee. Antes de bg_check_end:
+// una zona que se reinicia no apaga y vuelve a prender el modo.
 fn kbd_getc() -> i64 {
     while (kbd_head == kbd_tail) {
         if (bg_on != 0) {
             let o = con_nout;
             bg_wait();
+            zm_restart_poll();
             bg_check_end();
             if (con_nout != o) { shell_reprompt(); }
         } else {
+            let o2 = con_nout;
+            zm_restart_poll();
+            if (con_nout != o2) { shell_reprompt(); }
             hlt();
         }
     }

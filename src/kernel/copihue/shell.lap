@@ -107,6 +107,8 @@ fn cmd_help() -> i64 {
     puts("  zone save|unsave|load|autoboot|disk|show  manifiestos en /etc/zonas\n");
     puts("  zone dquota <nombre> [bloques]  cuota de disco de la zona (0 = sin tope)\n");
     puts("  zone ip <nombre> [a.b.c.d|off]  IP exclusiva de la zona\n");
+    puts("  zone policy <nombre> never|on-failure|always [max]  reinicio automatico\n");
+    puts("  zone clear|stat <nombre>  sacar de maintenance; estado de supervision\n");
     puts("  net             ARP, ping, IRQ y descarte; up, down, stat, ping, arp, hold\n");
     puts("  udp             sockets UDP: test, plant, stat, kbind, kq, kclose\n");
     puts("  tcp             sockets TCP: test, plant, stat\n");
@@ -482,9 +484,9 @@ fn cmd_fs() -> i64 {
 // que el comando comparte con ellos lo protegen los candados (cmd_locks) o
 // secciones con IF = 0. Solo pasan los comandos que no arman procesos en
 // primer plano ni tocan el planificador o la red: help, echo, ticks, irqs,
-// spin, ps, rep, lock; zone list, ls, halt, boot, cpu, create y destroy (boot
-// sin bg da 67); fs (abajo); disk rd; net stat|ping|arp, udp y tcp stat|plant
-// (RED-04, abajo). Lo demás:
+// spin, ps, rep, lock; zone list, ls, halt, boot, cpu, create, destroy (boot
+// sin bg da 67), policy, clear y stat (SMF-01); fs (abajo); disk rd; net
+// stat|ping|arp, udp y tcp stat|plant (RED-04, abajo). Lo demás:
 // `shell busy: zonas en segundo plano`.
 fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
@@ -501,6 +503,8 @@ fn bg_cmd_ok() -> i64 {
         if (fs_is("dquota")) { return 1; }
         // ZONA-NET-01: `zone ip` (LK_ZONE y LK_NET; con una zona en marcha da 84).
         if (fs_is("ip")) { return 1; }
+        // SMF-01: supervisión (solo la tabla de zonas, con LK_ZONE).
+        if (fs_is("policy") || fs_is("clear") || fs_is("stat")) { return 1; }
         return 0;
     }
     // SHELL-PREEMPT: el fs tiene su candado (LK_FS), así que con zonas en

@@ -32,7 +32,12 @@
 //                          de ZONA-QUOTA-01 se lee igual (sin cuota) y uno sin
 //                          cuota sigue siendo byte a byte el de antes. Un valor
 //                          malo (sin cifras, '-', 0, más de 1024) es 80.
-//   crc=<8 hex>            CRC-32 (el de blk.lap, en minúsculas) de todos los
+//   restart=<never|on-failure|always>  SMF-01, opcional: política de reinicio.
+//                          Se escribe solo si no es never. Otro valor: 81.
+//   max_restarts=<0..64>   SMF-01, opcional: se escribe solo si no es 3. Otro
+//                          valor: 82. Sin estas dos líneas (un manifiesto de
+//                          antes de SMF-01) la zona carga con never y 3.
+//   crc=<8 hex>           CRC-32 (el de blk.lap, en minúsculas) de todos los
 //                          bytes anteriores a esta línea
 //
 // Lectura estricta (zp_parse), cada hecho con su código (ZE_P*, zone.lap):
@@ -197,6 +202,18 @@ fn zp_body(z: i64) -> i64 {
         zp_putn(zone_dquota[z]);
         zp_putc(10);
     }
+    // SMF-01: solo si no son los de por defecto (never, 3): un manifiesto sin
+    // supervisión sigue siendo byte a byte el de antes.
+    if (zone_rpol[z] != 0) {
+        zp_puts("restart=");
+        zp_puts(zm_pol_name(zone_rpol[z]));
+        zp_putc(10);
+    }
+    if (zone_rmax[z] != ZONE_RMAX_DEF) {
+        zp_puts("max_restarts=");
+        zp_putn(zone_rmax[z]);
+        zp_putc(10);
+    }
     return 0;
 }
 
@@ -243,6 +260,18 @@ fn zp_field(key: *u8) -> i64 {
     return 0;
 }
 
+// SMF-01: 1 si la línea en zp_pos es `<key>=...` (antes de zp_end).
+fn zp_at(key: *u8) -> i64 {
+    let k = 0;
+    while ((key[k] & 255) != 0) {
+        if (zp_pos + k >= zp_end) { return 0; }
+        if ((zp_buf[zp_pos + k] & 255) != (key[k] & 255)) { return 0; }
+        k = k + 1;
+    }
+    if (zp_pos + k >= zp_end || (zp_buf[zp_pos + k] & 255) != 61) { return 0; }
+    return 1;
+}
+
 fn zp_dash() -> i64 {
     if (zm_vlen == 1 && (zm_val[0] & 255) == 45) { return 1; }
     return 0;
@@ -268,6 +297,8 @@ fn zp_parse(path: *u8) -> i64 {
     zm_ipv = 0;
     zp_auto = 0;
     zm_dquota = 0;
+    zm_rpol = 0;
+    zm_rmax = ZONE_RMAX_DEF;
     fs_zero(zm_name, 16);
     fs_zero(zm_prog, 16);
     fs_zero(zm_base, 64);
@@ -364,10 +395,25 @@ fn zp_parse(path: *u8) -> i64 {
     if (a != 48 && a != 49) { return ZE_PAUTO; }
     zp_auto = a - 48;
     // ZONA-QUOTA-01: dquota= es opcional y va al final (antes de crc).
-    if (zp_pos != zp_end) {
+    if (zp_at("dquota") != 0) {
         r = zp_field("dquota");
         if (r != 0) { return r; }
         r = zm_dq_value();
+        if (r != 0) { return r; }
+    }
+    // SMF-01: restart= y max_restarts=, opcionales, en ese orden, después de
+    // dquota. Un valor malo: 81 o 82. Cualquier otra línea (o una repetida, o
+    // fuera de orden) sigue siendo 73.
+    if (zp_at("restart") != 0) {
+        r = zp_field("restart");
+        if (r != 0) { return r; }
+        r = zm_pol_value();
+        if (r != 0) { return r; }
+    }
+    if (zp_at("max_restarts") != 0) {
+        r = zp_field("max_restarts");
+        if (r != 0) { return r; }
+        r = zm_rmax_value();
         if (r != 0) { return r; }
     }
     if (zp_pos != zp_end) { return ZE_PCORRUPT; }
