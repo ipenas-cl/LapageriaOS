@@ -387,6 +387,9 @@ fn sys_fork() -> i64 {
     proc_ihi[ci] = proc_ihi[pp];
     proc_wlo[ci] = proc_wlo[pp];
     proc_stk[ci] = proc_stk[pp];
+    // MEM-SEC-01: la misma guarda (fork_space no copia hojas ausentes: queda
+    // sin mapa también en el hijo).
+    proc_guard[ci] = proc_guard[pp];
     proc_uva[ci] = proc_uva[pp];
     udp_release(ci);
     tcp_release(ci);
@@ -581,12 +584,14 @@ fn sys_exec(uname: i64) -> i64 {
     let o_ihi = proc_ihi[pi];
     let o_wlo = proc_wlo[pi];
     let o_stk = proc_stk[pi];
+    let o_guard = proc_guard[pi];
     let o_uva = proc_uva[pi];
     proc_npages[pi] = 0;
     proc_io[pi] = 0;
     proc_ihi[pi] = 0;
     proc_wlo[pi] = 0;
     proc_stk[pi] = 0;
+    proc_guard[pi] = 0;
     proc_uva[pi] = 0;
     charge_zone = z;
     let ok = proc_tables(pi);
@@ -594,9 +599,7 @@ fn sys_exec(uname: i64) -> i64 {
         if (ex_kind[0] == 2) {
             ok = image_fill(pi, exec_code as i64, ex_sz[0], ex_text[0], ex_mem[0]);
         } else {
-            build_guard = 1;
             ok = legacy_fill(pi, exec_code as i64, ex_sz[0], 0);
-            build_guard = 0;
         }
     }
     if (ok == 0) {
@@ -622,6 +625,7 @@ fn sys_exec(uname: i64) -> i64 {
         proc_ihi[pi] = o_ihi;
         proc_wlo[pi] = o_wlo;
         proc_stk[pi] = o_stk;
+        proc_guard[pi] = o_guard;
         proc_uva[pi] = o_uva;
         proc_state[pi] = 2;
         return r;

@@ -91,11 +91,23 @@ fn take_table(pi: i64) -> i64 {
     return pa;
 }
 
-fn map_user(pi: i64, va: i64, pa: i64, flags: i64) -> i64 {
-    if (map_in(proc_pml4[pi], va, pa, flags) != MAP_OK) { return 0; }
+// MEM-SEC-01: mapea una hoja de usuario de la ranura pi y devuelve el código
+// de map_in (MAP_OK o MAP_E_*). La guarda de la pila del proceso (proc_guard)
+// no se mapea nunca: MAP_E_GUARD. Un pedido W+X es MAP_E_WX (map_in). Una tabla
+// nueva queda en la lista del proceso; si no cabe, MAP_E_NOMEM.
+fn map_user_r(pi: i64, va: i64, pa: i64, flags: i64) -> i64 {
+    let g = proc_guard[pi];
+    if (g != 0 && ((va >> 12) << 12) == g) { return MAP_E_GUARD; }
+    let r = map_in(proc_pml4[pi], va, pa, flags);
+    if (r != MAP_OK) { return r; }
     if (last_alloc_pt != 0) {
-        if (track(pi, last_alloc_pt) == 0) { return 0; }
+        if (track(pi, last_alloc_pt) == 0) { return MAP_E_NOMEM; }
     }
+    return MAP_OK;
+}
+
+fn map_user(pi: i64, va: i64, pa: i64, flags: i64) -> i64 {
+    if (map_user_r(pi, va, pa, flags) != MAP_OK) { return 0; }
     return 1;
 }
 
@@ -486,6 +498,7 @@ fn release_proc(pi: i64) -> i64 {
     proc_ihi[pi] = 0;
     proc_wlo[pi] = 0;
     proc_stk[pi] = 0;
+    proc_guard[pi] = 0;
     udp_release(pi);
     tcp_release(pi);
     // SHELL-PREEMPT: lo que tenía su syscall (exit) se suelta, y si esperaba
@@ -788,10 +801,9 @@ fn copy_user(pi: i64, src: i64, n: i64, code: i64) -> i64 {
 
 // Distribución de memoria de un proceso (EX-01, docs/exec.md).
 //
-// Legado (AXE1, build_proc sin build_guard): una página de código en 0x400000,
-// una página de pila y E/S en 0x401000 (pila hasta 0x402000), páginas pedidas
-// con la syscall 8 desde 0x402000. proc_io, proc_ihi y proc_wlo valen 0.
-// Los AXE1 de exec (build_guard, EX-04) separan la pila: la E/S sigue sola en
+// AXE1 (build_proc, legacy_fill): una página de código en 0x400000. Antes de
+// MEM-SEC-01 había un modo sin guarda (pila y E/S juntas en 0x401000); ya no:
+// todos los AXE1 (exec, demos, exec desde anillo 3) separan la pila (EX-04): la E/S sigue sola en
 // 0x401000, las páginas pedidas siguen desde 0x402000 y llegan hasta 0x40D000,
 // 0x40E000 es una guarda sin mapa y la pila va en 0x40F000 (tope 0x410000,
 // proc_stk). Un desborde cae en la guarda y mata solo a ese proceso.
@@ -809,20 +821,22 @@ fn copy_user(pi: i64, src: i64, n: i64, code: i64) -> i64 {
 let proc_io: [i64; NPROC];
 let proc_ihi: [i64; NPROC];
 let proc_wlo: [i64; NPROC];
-// Base de la pila de un AXE1 con guarda (0x40F000), o 0 (AXE2 y build_proc sin guarda).
+// Base de la pila de un AXE1 (0x40F000), o 0 (AXE2).
 let proc_stk: [i64; NPROC];
-// exec_build lo pone en 1 antes de build_proc: pide la pila con guarda.
-let build_guard: i64 = 0;
+// MEM-SEC-01: página de guarda (sin hoja) justo debajo de la pila de usuario de
+// la ranura: 0x40E000 en un AXE1, 0x411000 en un AXE2; 0 sin proceso. La
+// fijan legacy_fill e image_fill, fork la hereda y exec la recalcula. El #PF
+// la clasifica con ella (memsec.lap: guard_faults) y map_user_r se niega a
+// mapearla (MAP_E_GUARD).
+let proc_guard: [i64; NPROC];
 let proc_img: [i64; NPROC * 16];
 
-// EX-05: build_proc con la pila con guarda, para las demos `hh`, `nx` y `sched`
-// (las de exec ya la pedían con build_guard). La E/S queda en 0x401000, 0x40E000
-// sin mapa y la pila en 0x40F000 (tope 0x410000).
+// EX-05: build_proc con la pila con guarda, para las demos `hh`, `nx` y `sched`.
+// MEM-SEC-01: todo build_proc lleva ya la guarda (legacy_fill); queda el nombre.
+// La E/S queda en 0x401000, 0x40E000 sin mapa y la pila en 0x40F000 (tope
+// 0x410000).
 fn build_proc_g(pi: i64, src: i64, n: i64, secret: i64) -> i64 {
-    build_guard = 1;
-    let ok = build_proc(pi, src, n, secret);
-    build_guard = 0;
-    return ok;
+    return build_proc(pi, src, n, secret);
 }
 
 // 1 si las tablas `root` tienen la distribución con guarda: la E/S en 0x401000
@@ -874,6 +888,7 @@ fn proc_begin(pi: i64) -> i64 {
     proc_ihi[pi] = 0;
     proc_wlo[pi] = 0;
     proc_stk[pi] = 0;
+    proc_guard[pi] = 0;
     udp_release(pi);
     tcp_release(pi);
     proc_lkw[pi] = 0;
@@ -940,24 +955,24 @@ fn legacy_fill(pi: i64, src: i64, n: i64, secret: i64) -> i64 {
         zone_errno = 6;
         return 0;
     }
-    // EX-04: con guarda, 0x401000 queda solo para la E/S y la pila va en
-    // 0x40F000 (tope 0x410000), con 0x40E000 sin mapa debajo.
-    let top = 0x402000;
-    if (build_guard != 0) {
-        let stk = take_page(pi, 0);
-        if (stk == 0) {
-            charge_zone = 0;
-            zone_errno = 6;
-            return 0;
-        }
-        if (map_user(pi, 0x40F000, stk, 7 | pte_nx_bit()) == 0) {
-            charge_zone = 0;
-            zone_errno = 6;
-            return 0;
-        }
-        proc_stk[pi] = 0x40F000;
-        top = 0x410000;
+    // EX-04: 0x401000 queda solo para la E/S y la pila va en 0x40F000 (tope
+    // 0x410000), con 0x40E000 sin mapa debajo. MEM-SEC-01: siempre (antes solo
+    // con build_guard; todos los que llamaban lo pedían). La guarda se anota
+    // antes de mapear la pila: desde aquí map_user_r no la deja mapear.
+    proc_guard[pi] = 0x40E000;
+    let stk = take_page(pi, 0);
+    if (stk == 0) {
+        charge_zone = 0;
+        zone_errno = 6;
+        return 0;
     }
+    if (map_user(pi, 0x40F000, stk, 7 | pte_nx_bit()) == 0) {
+        charge_zone = 0;
+        zone_errno = 6;
+        return 0;
+    }
+    proc_stk[pi] = 0x40F000;
+    let top = 0x410000;
     if (secret != 0) {
         let data = take_page(pi, 0);
         if (data == 0) {
@@ -1013,6 +1028,8 @@ fn image_fill(pi: i64, src: i64, n: i64, text_n: i64, mem_n: i64) -> i64 {
         zone_errno = 9;
         return 0;
     }
+    // MEM-SEC-01: la guarda de la pila (0x411000), anotada antes de mapear.
+    proc_guard[pi] = 0x411000;
     let i = 0;
     while (i < npg) {
         let pg = take_page(pi, 0);

@@ -98,6 +98,37 @@ const MAP_E_HUGE = 15;
 const MAP_E_NOMEM = 16;
 // root no es una tabla (<= 0 o sin alinear), o pa negativo o sin alinear.
 const MAP_E_ARG = 17;
+// MEM-SEC-01: la hoja pedida sería de escritura y ejecutable a la vez (bit 1
+// puesto y bit 63 en 0) con EFER.NXE prendido. W^X estricto: no se mapea ni se
+// cambia nada, y wx_map_denied sube. No es MAP_E_ARG: los flags están bien
+// formados, lo que se niega es la política.
+const MAP_E_WX = 18;
+// MEM-SEC-01: la va es la página de guarda de la pila del proceso
+// (proc_guard, sched.lap). Una guarda no se mapea nunca (ni heap ni mmap).
+const MAP_E_GUARD = 19;
+
+// MEM-SEC-01: W^X estricto en el mapeador. wx_strict queda en 1 cuando nx_init
+// confirmó EFER.NXE (sin NXE el bit 63 es reservado y toda hoja es ejecutable:
+// no hay W^X que aplicar, y `memsec` lo dice con wx=off). wx_map_denied cuenta
+// los pedidos W+X negados con MAP_E_WX por map_in y protect_in.
+let wx_strict: i64 = 0;
+let wx_map_denied: i64 = 0;
+
+// 1 si flags describe una hoja presente, de escritura y ejecutable.
+fn pte_is_wx(flags: i64) -> i64 {
+    if ((flags & 1) == 0) { return 0; }
+    if ((flags & 2) == 0) { return 0; }
+    if ((flags >> 63) != 0) { return 0; }
+    return 1;
+}
+
+// MAP_OK, o MAP_E_WX (y wx_map_denied + 1) si la política niega los flags.
+fn wx_check(flags: i64) -> i64 {
+    if (wx_strict == 0) { return MAP_OK; }
+    if (pte_is_wx(flags) == 0) { return MAP_OK; }
+    wx_map_denied = wx_map_denied + 1;
+    return MAP_E_WX;
+}
 
 fn map_err_name(code: i64) -> *u8 {
     if (code == MAP_OK) { return "ok"; }
@@ -108,6 +139,8 @@ fn map_err_name(code: i64) -> *u8 {
     if (code == MAP_E_HUGE) { return "huge"; }
     if (code == MAP_E_NOMEM) { return "nomem"; }
     if (code == MAP_E_ARG) { return "arg"; }
+    if (code == MAP_E_WX) { return "wx"; }
+    if (code == MAP_E_GUARD) { return "guard"; }
     return "?";
 }
 
@@ -163,11 +196,17 @@ fn map_leaf_slot(root: i64, va: i64, code_out: *i64) -> *u64 {
 
 // Mapea va -> pa con flags. MAP_OK o un MAP_E_*. Nunca pisa una hoja presente:
 // para cambiar permisos está protect_in, y para cambiar el marco, unmap_in
-// primero. Una tabla nueva entra al PD con el bit de usuario solo en la mitad
+// primero. MEM-SEC-01: flags W+X (bit 1 sin bit 63) con NXE da MAP_E_WX y no
+// toca nada; el código se copia con W+NX y después protect_in lo deja en 5.
+// Una tabla nueva entra al PD con el bit de usuario solo en la mitad
 // baja (7); en la ventana del kernel va con 3.
 fn map_in(root: i64, va: i64, pa: i64, flags: i64) -> i64 {
     last_alloc_pt = 0;
     if (pa < 0 || (pa & 4095) != 0) { return MAP_E_ARG; }
+    // MEM-SEC-01: antes de bajar por las tablas, así un pedido W+X no deja
+    // ni una tabla nueva.
+    let wx = wx_check(flags);
+    if (wx != MAP_OK) { return wx; }
     let pdpa: i64 = 0;
     let r = map_walk(root, va, &pdpa);
     if (r != MAP_OK) { return r; }
@@ -227,6 +266,8 @@ fn unmap_page(va: i64, pa_out: *i64) -> i64 {
 // Cambia los flags de una hoja presente y conserva su marco (por ejemplo, el
 // código de usuario que pasa de escritura a 5 después de copiarlo).
 fn protect_in(root: i64, va: i64, flags: i64) -> i64 {
+    let wx = wx_check(flags);
+    if (wx != MAP_OK) { return wx; }
     let r: i64 = 0;
     let slot = map_leaf_slot(root, va, &r);
     if (r != MAP_OK) { return r; }
