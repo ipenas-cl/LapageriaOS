@@ -26,6 +26,11 @@ const NET_IP_GW = 0x0A000202;
 // la IP local pedida no es la de la zona del proceso (-99).
 const NET_E_NOIP = -101;
 const NET_E_ADDR = -99;
+// RED-05: tope de referencias (fd de procesos) a un mismo socket UDP o TCP.
+// fork suma una por cada socket que hereda el hijo; con un socket ya en el
+// tope, fork da FORK_E_SOCK (fork.lap) y deshace lo que había sumado. Ver
+// docs/red.md, «Sockets heredados en fork (RED-05)».
+const SOCK_REFMAX = 6;
 
 packed struct RxD {
     addr: u64,
@@ -626,7 +631,9 @@ fn net_ip_live(v: i64) -> i64 {
 // esto cubre a un proceso de la global que abrió un socket y después pasó a una
 // zona con IP propia (syscall 9): no recibe lo de la global ni manda con ella.
 // Los dueños del kernel (las pruebas, owner fuera de 0..NPROC-1) y los TCB sin
-// fd (owner < 0) no se miran. 1 vale, 0 no (y suma net_zdrop).
+// fd (owner < 0) no se miran. 1 vale, 0 no (y suma net_zdrop). RED-05: un
+// socket heredado en fork tiene varios dueños; la entrega mira a todos
+// (udp_zone_ok, tcp_zone_ok) y recv/accept miran al que llama.
 let net_zdrop: i64 = 0;
 fn net_sock_zone_ok(owner: i64, lip: i64) -> i64 {
     if (owner < 0 || owner >= NPROC) { return 1; }
@@ -1378,6 +1385,9 @@ fn cmd_net() -> i64 {
     if (fs_is("stat")) { return net_stat(); }
     if (fs_is("arp")) { return net_live_cmd(1); }
     if (fs_is("ping")) { return net_live_cmd(2); }
+    // RED-05: referencias de los sockets (tcp.lap) y los programas de la prueba.
+    if (fs_is("socks")) { return sock_stat_cmd(); }
+    if (fs_is("plant")) { return red05_plant(); }
     puts("net fail arg\n");
     return 0;
 }

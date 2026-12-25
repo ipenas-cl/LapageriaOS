@@ -1,0 +1,182 @@
+// rudp: un socket UDP heredado en fork (RED-05). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o rudp.axe rudp.lap
+//
+// `net plant` lo escribe y tests/qemu_red05_test.sh lo corre con `exec rudp`.
+// Dos fases; en cada una el socket lo tienen padre e hijo, y cerrarlo en uno
+// no lo cierra para el otro hasta que cierran los dos:
+//
+//   1. 7310. El hijo recibe el primer datagrama, contesta `hijo:<datos>` y
+//      cierra. El padre (que esperó al hijo con wait) recibe el segundo por el
+//      mismo socket, contesta `padre:<datos>` y cierra. Ya sin referencias, el
+//      puerto está libre: bind otra vez da el fd 0.
+//   2. 7311. El padre cierra primero: bind del 7311 da -98 (el hijo lo sigue
+//      teniendo). El hijo recibe, contesta `hijo2:<datos>` y cierra. Después
+//      de wait, bind del 7311 vuelve a dar el fd 0.
+//
+//   rudp bind=<fd>
+//   rudp hijo rx=<datos> tx=<0> close=<0>
+//   rudp padre wait=<pid> code=<0>
+//   rudp padre rx=<datos> tx=<0> close=<0> rebind=<0>
+//   rudp padre close2=<0> bind2=<-98>
+//   rudp hijo2 rx=<datos> tx=<0> close=<0>
+//   rudp padre wait2=<pid> code=<0> rebind2=<0>
+//
+// El kernel imprime `udp block <puerto>` cuando una recv se duerme: la prueba
+// manda cada datagrama al verla. E/S en 0x410000 (AXE2): el origen en
+// + 0x80, lo recibido en + 0x100 y la respuesta en + 0x600.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn kv(k: *u8, v: i64) {
+    say(k);
+    put_num(v);
+}
+
+fn b(a: i64) -> i64 {
+    let v: i64 = (*((a) as *u8)) as i64;
+    return v & 255;
+}
+
+fn setb(a: i64, v: i64) {
+    *((a) as *u8) = v as u8;
+}
+
+// Recibe un datagrama en fd (hasta 30 s) y lo devuelve a su origen con el
+// prefijo tag (de largo tl). Imprime `rx=<datos> tx=<código>`. Devuelve el
+// largo recibido o el código de recv.
+fn echo(fd: i64, tag: *u8, tl: i64) -> i64 {
+    let r: i64 = syscall(14, fd, 0x410100, 200, 0x410080, 3000);
+    if (r < 0) {
+        kv(" recv=", r);
+        return r;
+    }
+    let k: i64 = 0;
+    while (k < tl) {
+        setb(0x410600 + k, tag[k] & 255);
+        k = k + 1;
+    }
+    let j: i64 = 0;
+    while (j < r) {
+        setb(0x410600 + k, b(0x410100 + j));
+        k = k + 1;
+        j = j + 1;
+    }
+    let src: i64 = *((0x410080) as *i64);
+    let s: i64 = syscall(13, fd, 0x410600, k, src);
+    say(" rx=");
+    j = 0;
+    while (j < r) {
+        let c: i64 = b(0x410100 + j);
+        if (c < 33 || c > 126) { c = '.'; }
+        emit(c);
+        j = j + 1;
+    }
+    kv(" tx=", s);
+    return r;
+}
+
+fn rudp_main() {
+    let fd: i64 = syscall(12, 7310);
+    kv("rudp bind=", fd);
+    emit(10);
+    if (fd < 0) { return; }
+    let pid: i64 = syscall(29);
+    if (pid == 0) {
+        say("rudp hijo");
+        echo(fd, "hijo:", 5);
+        kv(" close=", syscall(15, fd));
+        emit(10);
+        syscall(5, 0);
+    }
+    if (pid < 0) {
+        kv("rudp fork=", pid);
+        emit(10);
+        return;
+    }
+    let (w, code) = syscall2(31, pid, 0);
+    say("rudp padre");
+    kv(" wait=", w);
+    kv(" code=", code);
+    emit(10);
+    say("rudp padre");
+    echo(fd, "padre:", 6);
+    kv(" close=", syscall(15, fd));
+    let rb: i64 = syscall(12, 7310);
+    kv(" rebind=", rb);
+    emit(10);
+    if (rb >= 0) { syscall(15, rb); }
+    // Fase 2: el padre cierra primero.
+    let fd2: i64 = syscall(12, 7311);
+    let pid2: i64 = syscall(29);
+    if (pid2 == 0) {
+        say("rudp hijo2");
+        echo(fd2, "hijo2:", 6);
+        kv(" close=", syscall(15, fd2));
+        emit(10);
+        syscall(5, 0);
+    }
+    if (pid2 < 0) {
+        kv("rudp fork2=", pid2);
+        emit(10);
+        return;
+    }
+    let c2: i64 = syscall(15, fd2);
+    let b2: i64 = syscall(12, 7311);
+    if (b2 >= 0) { syscall(15, b2); }
+    say("rudp padre");
+    kv(" close2=", c2);
+    kv(" bind2=", b2);
+    emit(10);
+    let (w2, code2) = syscall2(31, pid2, 0);
+    let rb2: i64 = syscall(12, 7311);
+    if (rb2 >= 0) { syscall(15, rb2); }
+    say("rudp padre");
+    kv(" wait2=", w2);
+    kv(" code=", code2);
+    kv(" rebind2=", rb2);
+    emit(10);
+}
+
+naked fn _start() {
+    rudp_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

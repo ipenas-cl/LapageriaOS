@@ -36,6 +36,43 @@ errores con v0.45.47; no hizo falta cambiar código del kernel.
   `5237a0a` con v0.45.44. `kernel.bin` sigue en 1015723 B, `.bss` 1137345 B y
   fin de imagen `0x60da6c`.
 
+RED-05, sockets heredados en fork() con conteo de referencias, desde `5237a0a`
+(PR 94, ZONA-NET-01; pin de Copihue v0.45.44, sin cambiarlo). docs/red.md
+«Sockets heredados en fork (RED-05)».
+
+- `udp_ref[8]` (`udp.lap`) y `tc_ref[8]` (`tcp.lap`): cuántos fd (de
+  `udp_fdmap` / `tcp_fdmap`, las tablas por proceso que ya había) apuntan a cada
+  socket. `bind`, `listen`, `accept` y `connect` dejan 1 (`tcp_attach`).
+- `sys_fork` (`fork.lap`): el hijo hereda cada fd UDP y TCP del padre con el
+  mismo número y el mismo socket, y suma una referencia (`udp_fork_dup`,
+  `tcp_fork_dup`; un connect a medias no se hereda). Antes el hijo nacía sin
+  sockets.
+- `close` (15, 22) y `release_proc` (exit, fallo, `proc_kill`, `zone halt`,
+  tope de CPU) quitan solo la referencia de ese proceso; el socket se cierra de
+  verdad (puerto libre y cola al pool; FIN, RST o el escuchador con su cola) con
+  la última. `exec` no toca los fd.
+- Tope `SOCK_REFMAX` = 6 por socket (`net.lap`): fork da -45 (`FORK_E_SOCK`,
+  nuevo) y deshace lo que había sumado; `release_proc` del hijo cubre una falla
+  posterior. Ningún socket queda con una referencia de más.
+- Despertar: un datagrama o un evento de TCB pasa a listos a todos los dueños
+  dormidos de ese socket (antes solo a `udp_owner` / `tc_own`).
+- Zonas: la entrega exige que todos los dueños sean de la zona de la IP del
+  socket (`udp_zone_ok`, `tcp_zone_ok`, sobre `net_sock_zone_ok`); `recv` (14,
+  21) y `accept` (18) dan -99 si la IP del socket no es la de la zona del que
+  llama, como `send`.
+- `fork` (29) toma también `LK_NET` (`lk_sys_mask`).
+- `net socks`: `udp used refs fds bad`, `tcp held refs fds orphan bad`, `max`,
+  `dup`, `unref`, `forkfail` (también con zonas en segundo plano). `net plant`
+  escribe los programas de la prueba (`LK_FS`).
+- `udp test` y `tcp test` (`tcp test ref ok`): referencias sin dispositivo.
+- Programas `rsrv`, `rudp`, `rciclo`, `rzona` y `rsalta` (`src/user/`, AXE2, en
+  `user_imgs.lap`).
+- `tests/qemu_red05_test.sh` (`make qemu-red05-test`, también en `make
+  qemu-test`): servidor accept + fork con clientes seguidos y a la vez, UDP
+  compartido, 24 ciclos sin fugas (close, salida, #PF, exec), el tope con
+  reversión, accept + fork en una zona con IP exclusiva, un socket heredado que
+  no cruza de zona y el origen en el pcap. Contra `5237a0a` falla.
+
 SMF-01, supervisión y reinicio automático de zonas al estilo de Solaris SMF,
 desde `a2e7f80` (PR 92, FS-04). Pin de Copihue sin cambios (v0.45.44).
 `kernel.lap` sigue con 62 `import` (63 archivos fuente, tope 64): ningún

@@ -1,0 +1,154 @@
+// rsalta: un socket heredado no cruza de zona (RED-05). Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o rsalta.axe rsalta.lap
+//
+// `net plant` lo escribe y tests/qemu_red05_test.sh lo corre con `exec rsalta`
+// en la zona global, con una zona viva con IP exclusiva y `zone net`. El padre
+// abre el UDP 7360 en la IP de la global (10.0.2.15) y hace fork. El hijo pasa
+// a esa zona con la syscall 9 (la primera viva) llevándose el fd heredado:
+// desde ahí recv y send por ese socket dan -99 (la IP no es la de su zona).
+// Mientras el hijo lo tenga, nada se entrega al socket (lo de 10.0.2.15:7360
+// se descarta y suma `net ip drop`): no puede quedar en una cola que se lea
+// desde otra zona. El hijo abre su propio 7361 (en la IP de su zona), espera
+// ahí `fin` y sale. Después el padre recibe por el 7360 lo que llega, y no lo
+// que se mandó mientras el hijo lo tenía.
+//
+//   rsalta bind=<fd>
+//   rsalta hijo zona=<id> recv=<-99> send=<-99> bind=<fd> rx=<n> fin=<1>
+//   rsalta padre wait=<pid> code=<0> rx=<datos> tx=<0> resto=<-11>
+//
+// E/S en 0x410000 (AXE2): el origen en + 0x80, lo recibido en + 0x100 y la
+// respuesta en + 0x600.
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn kv(k: *u8, v: i64) {
+    say(k);
+    put_num(v);
+}
+
+fn b(a: i64) -> i64 {
+    let v: i64 = (*((a) as *u8)) as i64;
+    return v & 255;
+}
+
+fn setb(a: i64, v: i64) {
+    *((a) as *u8) = v as u8;
+}
+
+fn at(a: i64, b2: i64, c: i64, d: i64, port: i64) -> i64 {
+    return (((a << 24) | (b2 << 16) | (c << 8) | d) << 16) | port;
+}
+
+fn kid(fd: i64) {
+    let z: i64 = 1;
+    while (z < 8) {
+        if (syscall(9, z) == 0) { break; }
+        z = z + 1;
+    }
+    say("rsalta hijo");
+    kv(" zona=", z);
+    kv(" recv=", syscall(14, fd, 0x410100, 200, 0x410080, 0));
+    setb(0x410600, 'x');
+    kv(" send=", syscall(13, fd, 0x410600, 1, at(10, 0, 2, 2, 9)));
+    let own: i64 = syscall(12, 7361);
+    kv(" bind=", own);
+    let r: i64 = syscall(14, own, 0x410100, 200, 0x410080, 3000);
+    kv(" rx=", r);
+    let fin: i64 = 0;
+    if (r == 3 && b(0x410100) == 'f' && b(0x410101) == 'i' && b(0x410102) == 'n') { fin = 1; }
+    kv(" fin=", fin);
+    emit(10);
+    syscall(15, own);
+    syscall(15, fd);
+    syscall(5, 0);
+}
+
+fn rsalta_main() {
+    let fd: i64 = syscall(12, 7360);
+    kv("rsalta bind=", fd);
+    emit(10);
+    if (fd < 0) { return; }
+    let pid: i64 = syscall(29);
+    if (pid == 0) { kid(fd); }
+    if (pid < 0) {
+        kv("rsalta fork=", pid);
+        emit(10);
+        return;
+    }
+    let (w, code) = syscall2(31, pid, 0);
+    say("rsalta padre");
+    kv(" wait=", w);
+    kv(" code=", code);
+    let r: i64 = syscall(14, fd, 0x410100, 200, 0x410080, 3000);
+    if (r < 0) {
+        kv(" recv=", r);
+        emit(10);
+        return;
+    }
+    setb(0x410600, 'p');
+    setb(0x410601, 'a');
+    setb(0x410602, 'd');
+    setb(0x410603, 'r');
+    setb(0x410604, 'e');
+    setb(0x410605, ':');
+    let k: i64 = 6;
+    let j: i64 = 0;
+    say(" rx=");
+    while (j < r) {
+        let c: i64 = b(0x410100 + j);
+        setb(0x410600 + k, c);
+        if (c < 33 || c > 126) { c = '.'; }
+        emit(c);
+        k = k + 1;
+        j = j + 1;
+    }
+    let src: i64 = *((0x410080) as *i64);
+    kv(" tx=", syscall(13, fd, 0x410600, k, src));
+    kv(" resto=", syscall(14, fd, 0x410100, 200, 0x410080, 0));
+    kv(" close=", syscall(15, fd));
+    emit(10);
+}
+
+naked fn _start() {
+    rsalta_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

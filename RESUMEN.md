@@ -124,6 +124,128 @@ Ninguno. No apareció ningún bug ni hizo falta ninguna característica.
 - Una CPU con PCID activo (CR3 con bits bajos de PCID): ni QEMU aquí ni el
   kernel lo usan; `cr3_root` igual los borra con `<< 12`.
 
+# RED-05: sockets heredados en fork() con conteo de referencias
+
+Rama `red-05`, desde `5237a0a` (main, PR 94: ZONA-NET-01). Sin push ni PR. Pin
+de Copihue sin cambios (v0.45.44). Detalle en `docs/red.md`, «Sockets
+heredados en fork (RED-05)».
+
+## Paso 0: cómo estaba en `5237a0a`
+
+- **fork** (`fork.lap`, `sys_fork`): el hijo copiaba páginas (COW), zona y
+  regiones, pero llamaba a `udp_release(ci)` y `tcp_release(ci)` y nacía **sin
+  sockets** («No hereda sockets»). `exec` (30) no tocaba los fd.
+- **Muerte** (`sched.lap`, `release_proc`): exit, fallo de anillo 3
+  (`user_kill_now` → `exit_current`, `doom_reap`), `proc_kill` (26), `zone
+  halt` y el tope de CPU terminan en `release_proc`, que cierra los fd UDP y TCP
+  del proceso.
+- **UDP** (`udp.lap`): 8 sockets, `udp_fdmap[(NPROC + 2) * 4]` (fd → socket +
+  1) por dueño, un solo dueño por socket (`udp_owner`). `close` soltaba el
+  puerto y la cola; `udp_rx` despertaba solo a `udp_owner`.
+- **TCP** (`tcp.lap`): 8 TCB, `tcp_fdmap` igual, `tc_own` (dueño o -1 si
+  huérfano). `close` mandaba FIN (o RST con datos sin leer, o liberaba el
+  escuchador con RST a sus hijos); `tcp_event` despertaba solo a `tc_own`.
+- **Zonas** (`net.lap`, ZONA-NET-01): `net_sock_zone_ok(dueño, ip)` en la
+  entrega (con el único dueño) y en `send`; recv y accept no lo miraban.
+- **Candados** (`lock.lap`): 12..22 con `LK_NET`; fork (29) con `LK_ZONE |
+  LK_CON`.
+
+## Qué se hizo
+
+1. **Referencias** `udp_ref[8]` y `tc_ref[8]`: número de entradas de fd que
+   apuntan al socket. `bind`/`listen`/`accept`/`connect` dejan 1
+   (`tcp_attach`).
+2. **fork** (`udp_fork_dup`, `tcp_fork_dup`, llamadas desde `sys_fork` después
+   de `proc_tables` y antes de `fork_space`): cada fd del padre pasa al hijo con
+   el mismo número, +1 referencia. Un connect a medias no se hereda.
+3. **close / muerte**: quitan solo la referencia de ese fd; el cierre de verdad
+   (puerto y cola; FIN, RST, escuchador y su cola) solo con la última. El dueño
+   (`udp_owner`, `tc_own`) pasa a otro si era el que cerró.
+4. **Tope** `SOCK_REFMAX` = 6: fork da **-45** `FORK_E_SOCK` (nuevo; los
+   -40..-44 no cambian) y deshace lo sumado; si falla algo después,
+   `release_proc` del hijo suelta sus referencias.
+5. **Despertar** a todos los dueños dormidos del socket (UDP y TCP).
+6. **Zonas**: la entrega exige que todos los dueños sean de la zona de la IP
+   del socket (`udp_zone_ok`, `tcp_zone_ok`); `recv` (14, 21) y `accept` (18)
+   dan -99 desde otra zona, como `send`. El hijo hereda la zona del padre.
+7. **Candado**: fork toma también `LK_NET`.
+8. **Observabilidad**: `net socks` (`used/held refs fds orphan bad max dup unref
+   forkfail`); `net plant`. Pruebas sin dispositivo en `udp test` (110..127) y
+   `tcp test` (210..230, `tcp test ref ok`).
+9. **Prueba**: `src/user/rsrv.lap`, `rudp.lap`, `rciclo.lap`, `rzona.lap`,
+   `rsalta.lap` y `tests/qemu_red05_test.sh` (`make qemu-red05-test`, en `make
+   qemu-test`).
+
+## Decisiones
+
+- Las tablas de fd por proceso ya existían (4 UDP + 4 TCP por ranura): se
+  reusan, con el mismo número de fd en el hijo. La cuenta vive en el socket y
+  `net socks` comprueba que siempre sea igual al número de fd que lo apuntan
+  (`bad=0`).
+- Con varios dueños, la entrega se niega si **cualquiera** está en otra zona:
+  así un dato que va a la IP de una zona nunca queda en una cola que se pueda
+  leer desde otra. Es más estricto que «basta uno»; con un solo dueño es lo
+  mismo que ZONA-NET-01.
+- El tope es por socket y fijo (6, con 8 ranuras): el hijo recibe una tabla de
+  fd nueva del mismo tamaño que la del padre, así que esa tabla no se agota en
+  fork; el tope da un fallo concreto, con su código, que la prueba ejercita con
+  la reversión parcial.
+- -45 es nuevo y no se usaba (los de fork son -40..-44, exec -50..-58, wait
+  -60..-65).
+- `exec` conserva los fd (sin `close-on-exec`), como antes.
+
+## Tamaños
+
+Copihue v0.45.44, `make all`.
+
+| | `5237a0a` | RED-05 |
+|---|---|---|
+| `stage2.bin` | 2521 B | 2521 B (tope 4096) |
+| `kernel.bin` | 1015723 B, 1984 sectores | 1118347 B, 2185 sectores (tope 8192) |
+| `.bss` | 1137345 B | 1137473 B (+128: `udp_ref` y `tc_ref`) |
+| fin de imagen | `0x60da6c` | `0x626bcc` (tope `0x800000`) |
+| `lapageriaos.img` | 4198912 B | 4198912 B |
+| programas (AXE2) | — | `rsrv` 4316 B, `rudp` 4353, `rciclo` 4341, `rzona` 4292, `rsalta` 4265 (texto 4096, 2 páginas cada uno) |
+
+Casi todo lo que crece el kernel son las cinco imágenes nuevas en
+`user_imgs.lap` (`mkaxe.sh` escribe de a 4 bytes: 639 a 836 escrituras por
+programa).
+
+## Verificación contra la base
+
+`tests/qemu_red05_test.sh` contra la imagen de `5237a0a` compilada en un
+worktree temporal (`/tmp/red05-base-check`, borrado después): **falla**, salida
+1 (`net plant` y `net socks` dan `net fail arg`, `tcp test` sin `ref ok`, `exec
+rsrv` da `exec fail 7`). Log: `docs/red05-vs-base-5237a0a.log`. Aparte, con los
+programas plantados por la imagen de RED-05 en el mismo disco y la base
+arrancada encima, falla por comportamiento (99 comprobaciones): los hijos
+reciben -9 en todo fd heredado, el `close` del padre corta la conexión (los
+clientes no reciben nada) y el fork del tope sale bien (`forklim=46`; log:
+`docs/red05-base-comportamiento.log`). En `red-05`: **pasa**,
+7 `ok` y `ok   qemu_red05_test` (`docs/red05-vs-red-05.log`).
+
+## Batería
+
+`make qemu-test` completo (BIOS y UEFI, con OVMF): **426 `ok`, 0 `FAIL`, 0 `SKIP`**,
+salida 0 (`MAKE_EXIT=0`). Las 4 apariciones de «FAIL» están dentro de líneas `ok`
+(las que la prueba de UEFI espera a propósito). `qemu_red04_test`,
+`qemu_zonanet01_test`, `qemu_fork_test`, `qemu_cow_test`, `qemu_tcp_test`,
+`qemu_udp_test` y las demás pasan sin cambios; la nueva,
+`ok   qemu_red05_test` (`docs/red05-vs-red-05.log`).
+
+## Fuera de alcance, visto en la prueba
+
+La syscall 9 (cambio de zona desde la global) no pasa la cuenta de procesos de
+la global a la zona; al terminar, `release_proc` descuenta en la zona nueva y
+la global queda con uno de más hasta el próximo arranque. Es el comportamiento
+documentado de la 9 («no toca el tope»); no se cambió. `rsalta` es lo último
+que corre en su arranque.
+
+## Pedidos a Copihue
+
+Ninguno: v0.45.44 compiló todo sin cambios; `docs/PEDIDOS_COPIHUE.md` sin
+cambios.
+
 # SMF-01: supervisión y reinicio automático de zonas (estilo Solaris SMF)
 
 Rama `smf-01`, empezada desde `a2e7f80` (main, PR 92: FS-04). Sin push ni PR.

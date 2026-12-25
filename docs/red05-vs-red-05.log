@@ -1,0 +1,10 @@
+# tests/qemu_red05_test.sh en red-05 (dentro de make qemu-test, Copihue v0.45.44)
+# resultado: exit=0
+ok   (a) udp test y tcp test con las referencias (fork_dup, close parcial, tope FORK_E_SOCK, release); net socks en cero, max=6
+ok   (b) rsrv accept()+fork(): 3 clientes seguidos y 3 a la vez (contestados en orden inverso con los otros hijos vivos); padre close=0 recv=-9, hijo close=0 accept=-9, cada hijo contesta y cierra, códigos 1..6; relisten=0; net socks sin fugas (dup=12 unref=12)
+ok   (c) rudp: el hijo cierra y el padre sigue recibiendo y contestando; el padre cierra primero (bind -98) y el hijo sigue; libre (rebind=0) solo cuando cierran los dos
+ok   (d) rciclo: 24 fork con UDP+TCP abiertos (close, salida, #PF, exec), cada ciclo reabre los puertos con fd 0; 4+4 fd; tope: fork -45 deshace la referencia ya sumada (rollback=0); net socks sin fugas, forkfail=1
+ok   (e) rzona en zr (10.0.2.25): accept()+fork() en la zona, el hijo hereda zona e IP (global -99, bind 0), contesta por la conexión heredada; el 7350 de la global no contesta; sin fugas
+ok   (f) rsalta: el hijo en zr con el socket de la global: recv -99, send -99, lo que llega se descarta (drop +3); el padre recibe después lo nuevo y no lo descartado; sin fugas
+ok   (g) captura: las respuestas del 7350 (zr) salen de 10.0.2.25 y desde 10.0.2.15:7350 solo un RST; los del 7300 y el 7360 de 10.0.2.15
+ok   qemu_red05_test: sockets heredados en fork con conteo de referencias
