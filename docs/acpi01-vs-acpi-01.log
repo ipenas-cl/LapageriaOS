@@ -1,0 +1,34 @@
+# tests/qemu_acpi01_test.sh en la rama acpi-01 (684836e + la prueba)
+$ make qemu-acpi01-test
+ok   [bios-smp1] arranque: acpi: ok src=bios rev=0 cpus=1 ioapics=1 isos=5
+ok   [bios-smp1] RSDP 0x000f52e0 (alineado a 16, rom) rev=0 oem=BOCHS
+ok   [bios-smp1] raíz rsdt (rsdt=0x07fe2329 xsdt=0x00000000) con 4 entradas, checksum válido
+ok   [bios-smp1] MADT len=120 lapic=0xfee00000 (= base de apic) flags=0x00000001 (PCAT_COMPAT)
+ok   [bios-smp1] 1 CPU(s) en la MADT, apic_id 0..0, todas enabled
+ok   [bios-smp1] I/O APIC: acpi ioapic id=0 addr=0xfec00000 gsi_base=0
+ok   [bios-smp1] 5 ISO, entre ellos IRQ 0 -> GSI 2: bus=0 irq=0 -> gsi=2 flags=0x00000000;bus=0 irq=5 -> gsi=5 flags=0x0000000d;bus=0 irq=9 -> gsi=9 flags=0x0000000d;bus=0 irq=10 -> gsi=10 flags=0x0000000d;bus=0 irq=11 -> gsi=11 flags=0x0000000d;
+ok   [bios-smp1] 'acpi foo' y 'acpi 1 2' dan 'acpi fail 1 args' sin estado; 'acpi   ' no es un argumento
+ok   [bios-smp1] acpitest: 27 casos (checksum, firma, length, subentradas, RSDP 1.0/2.0, RSDT, mapeo), cada uno con su estado
+ok   [bios-smp1] tras acpitest el re-parseo da el mismo 'acpi' que al arrancar
+ok   [bios-smp2] arranque: acpi: ok src=bios rev=0 cpus=2 ioapics=1 isos=5
+ok   [bios-smp2] RSDP 0x000f52e0 (alineado a 16, rom) rev=0 oem=BOCHS
+ok   [bios-smp2] raíz rsdt (rsdt=0x07fe2384 xsdt=0x00000000) con 4 entradas, checksum válido
+ok   [bios-smp2] MADT len=128 lapic=0xfee00000 (= base de apic) flags=0x00000001 (PCAT_COMPAT)
+ok   [bios-smp2] 2 CPU(s) en la MADT, apic_id 0..1, todas enabled
+ok   [bios-smp2] I/O APIC: acpi ioapic id=0 addr=0xfec00000 gsi_base=0
+ok   [bios-smp2] 5 ISO, entre ellos IRQ 0 -> GSI 2: bus=0 irq=0 -> gsi=2 flags=0x00000000;bus=0 irq=5 -> gsi=5 flags=0x0000000d;bus=0 irq=9 -> gsi=9 flags=0x0000000d;bus=0 irq=10 -> gsi=10 flags=0x0000000d;bus=0 irq=11 -> gsi=11 flags=0x0000000d;
+ok   [bios-smp2] 'acpi foo' y 'acpi 1 2' dan 'acpi fail 1 args' sin estado; 'acpi   ' no es un argumento
+ok   [bios-smp2] acpitest: 27 casos (checksum, firma, length, subentradas, RSDP 1.0/2.0, RSDT, mapeo), cada uno con su estado
+ok   [bios-smp2] tras acpitest el re-parseo da el mismo 'acpi' que al arrancar
+ok   [uefi-smp2] arranque: acpi: ok src=uefi rev=2 cpus=2 ioapics=1 isos=5
+ok   [uefi-smp2] RSDP 0x0f77e014 recibido del cargador por el bootinfo (GUID ACPI 2.0), rev=2 oem=BOCHS
+ok   [uefi-smp2] raíz xsdt (rsdt=0x0f77d074 xsdt=0x0f77d0e8) con 6 entradas, checksum válido
+ok   [uefi-smp2] MADT len=128 lapic=0xfee00000 (= base de apic) flags=0x00000001 (PCAT_COMPAT)
+ok   [uefi-smp2] 2 CPU(s) en la MADT, apic_id 0..1, todas enabled
+ok   [uefi-smp2] I/O APIC: acpi ioapic id=0 addr=0xfec00000 gsi_base=0
+ok   [uefi-smp2] 5 ISO, entre ellos IRQ 0 -> GSI 2: bus=0 irq=0 -> gsi=2 flags=0x00000000;bus=0 irq=5 -> gsi=5 flags=0x0000000d;bus=0 irq=9 -> gsi=9 flags=0x0000000d;bus=0 irq=10 -> gsi=10 flags=0x0000000d;bus=0 irq=11 -> gsi=11 flags=0x0000000d;
+ok   [uefi-smp2] 'acpi foo' y 'acpi 1 2' dan 'acpi fail 1 args' sin estado; 'acpi   ' no es un argumento
+ok   [uefi-smp2] acpitest: 27 casos (checksum, firma, length, subentradas, RSDP 1.0/2.0, RSDT, mapeo), cada uno con su estado
+ok   [uefi-smp2] tras acpitest el re-parseo da el mismo 'acpi' que al arrancar
+PASS qemu_acpi01_test (BIOS -smp 1, BIOS -smp 2 y UEFI -smp 2)
+exit=0
