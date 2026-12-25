@@ -1,3 +1,105 @@
+# ZONA-SVC-01: manifiestos multiprograma por zona
+
+Rama `zona-svc-01`, desde `ac40323` (main, PR 95: SMF-01). Sin push ni PR.
+Pin de Copihue sin cambios (`COPIHUE_COMMIT ?= v0.45.44`). Sin Python: kernel
+en Copihue, prueba en bash. Ningún archivo fuente nuevo (29 `.lap` en
+`src/kernel/copihue`, como en la base), ningún `import`, `*_img.lap` ni
+programa de usuario nuevo. El código va en `zman.lap`, `zone.lap`,
+`zpersist.lap` y `shell.lap`. Detalle en `docs/zonas.md` («Varios servicios
+por zona (ZONA-SVC-01)»).
+
+## Qué hay
+
+- **Hasta 4 servicios por zona** (`ZONE_MAX_SVC`): el 0 es el `program=` de
+  siempre (`zone_prog`); los extra en `zone_sx`, el total en `zone_nsvc` y los
+  pids del último arranque en `zone_spid`.
+- **Declaración**: `service=<prog>` repetible en el manifiesto de `zone
+  create`; `zone svc add|del|list <zona> [prog]` en el shell. Cada nombre con
+  las reglas de `program=`.
+- **Arranque** (`zm_svc_build`): primer plano, `bg`, `autoboot`, syscall 32 y
+  reinicio de SMF-01 lanzan todos los servicios en la misma zona, con sus
+  cuotas e IP. Si uno no se arma, se retiran los demás (sin fugas) y la zona
+  queda como estaba.
+- **Fin, alto y reinicio**: la zona sigue `running` mientras tenga procesos;
+  `zone halt` retira todos; el reinicio de SMF-01 relanza todos.
+- **Observabilidad**: `zone svc list` (pid y `running`/`stopped` de cada
+  uno), `zone stat ... svcs=<n> vivos=<m>` y `zone show` con `service=`, solo
+  con más de un servicio.
+- **Persistencia**: `service=` al final de `/etc/zonas/<n>`, dentro del CRC,
+  solo con más de un servicio; lectura estricta en `zp_parse`.
+
+## Errores (regla `sshhole`)
+
+| Código | Causa |
+|---|---|
+| 30 `zona-inexistente` | sin nombre o la zona no existe |
+| 50 `zona-sin-manifiesto` | zona de `zone create <nombre> <páginas>` |
+| 47 `programa-invalido` | nombre de programa vacío, largo, con `/` u otro byte |
+| 90 `servicios-de-la-global` | `zone svc` sobre la global |
+| 91 `servicios-en-marcha` | `add`/`del` con la zona running o con procesos |
+| 92 `servicios-llenos` | un quinto programa |
+| 93 `servicio-duplicado` | el programa ya es servicio (o se repite en el manifiesto) |
+| 94 `servicio-inexistente` | `del` de un programa que no es servicio |
+| 95 `servicio-unico` | `del` del único servicio |
+| 96 `servicios-sobre-procs` | al arrancar, más servicios que `procs=` (-96 en la syscall 32) |
+| 97 `svc-subcomando-invalido` | subcomando desconocido o palabras de más |
+
+## `tests/qemu_zonasvc01_test.sh`
+
+`make qemu-zonasvc01-test`, también en `make qemu-test`. **10 `ok` y
+`PASS: qemu_zonasvc01_test`.**
+
+1. (f) u (un programa): `zone svc list`, `zone boot`, `zone stat`, `zone show`
+   y `/etc/zonas/u` byte a byte como antes (104 bytes, CRC calculado en el
+   anfitrión).
+2. (m) `zone create` con `service=`: 93, 47, 92; m = gasta + gastb.
+3. (a) `zone svc add/list/del`.
+4. (b) 30, 90, 50, 93, 92, 94, 95, 47, 97.
+5. (c) m en segundo plano: gasta y gastb a la vez (`ps` pid=1 y pid=2 en la
+   zona de m, `zone svc list` running, `zone stat` `proc=2 svcs=2 vivos=2`,
+   `zone ls` `proc=2/3`); `add`/`del` en marcha 91.
+6. (e) `zone halt m`: `zone bg end m estado=halted pag=0`, `zone bg fin` sin
+   fuga, `fork free` igual antes y después, sin procesos de m.
+7. (q) `cputot=40` retira a los dos servicios de c; `procs=1` 96; segundo
+   programa inexistente 51; `mem=` para uno solo 55: sin procesos ni marcos.
+8. (s) r (hola + zpget) en primer plano; f2 (falla + fallb, on-failure 1) se
+   reinicia una vez relanzando los dos y queda en `maintenance`.
+9. (d) `zone save m` con `service=gastb` byte a byte; a mano 93, 92, 47, 73.
+10. (g) Segundo arranque de QEMU: m vuelve sola (autoboot) con sus dos
+    servicios; u igual; sg (a mano) corre sus dos servicios; `zone halt m` sin
+    fuga.
+
+**Contra la base `ac40323`** (worktree en `/tmp/zonasvc01-base`, compilado
+con el mismo Copihue v0.45.44, borrado después) **falla** con salida 1:
+
+```
+FAIL: 'zone svc list u' debía dar 'zone svc u 0 hola pid=- estado=stopped': zone fail 11|
+```
+
+## Batería
+
+`make all && make qemu-test` (OVMF de Homebrew, UEFI incluido): **446 `ok`,
+13 `PASS:`, 0 `FAIL`, 0 `SKIP`**, salida 0; 10 `ok` y el `PASS:` son de
+`qemu_zonasvc01_test.sh`. Las únicas apariciones de «FAIL» están dentro de
+líneas `ok` (las `uefi: FAIL step=...` esperadas y «sin FAIL»). Cuenta:
+`grep -c '^ok'`, `grep -c 'PASS:'`, `grep -c '^FAIL'`, `grep -c SKIP`.
+`scripts/chksizes.sh` (pag2, atk2) y `tests/stage2_big_test.sh` pasan.
+
+La corrida anterior se cortó en `qemu_shellpreempt_test` (b) (`fs cat
+/s/k2 durante (b)`, con el host cargado, load ~10-12), la misma falla de
+temporización que ya aparecía en la base de SMF-01. Sola pasó 3 de 3 (9
+`ok` cada vez) y la batería completa, repetida sobre los commits, pasó.
+
+## Tamaños
+
+| | base `ac40323` | `zona-svc-01` |
+|---|---|---|
+| `boot.bin` | 512 B | 512 B |
+| `stage2.bin` | 2521 B | 2521 B |
+| `kernel.bin` | 1033505 B (2019 sectores) | 1038052 B (2028 sectores) |
+| `.bss` | 1140456 B en `0x4fd000` | 1141240 B en `0x4fe000` |
+| fin de imagen | `0x6136e8` | `0x6149f8` (tope `0x800000`) |
+
 # HTTP-03: httpd concurrente con accept() + fork()
 
 Rama `http-03`, desde `8707278` (main, PR 97: RED-05). Sin push ni PR. Pin de

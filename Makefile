@@ -30,6 +30,7 @@
 #   qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh).
 #   qemu-zonanet01-test  Solo la IP exclusiva por zona (zone ip) y el aislamiento de red, con reinicio (tests/qemu_zonanet01_test.sh).
 #   qemu-smf01-test  Solo la supervisión y el reinicio automático de zonas (SMF-01), con reinicio (tests/qemu_smf01_test.sh).
+#   qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh, ZONA-SVC-01).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
@@ -875,6 +876,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zquota_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_smf01_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zonasvc01_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zonanet01_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
@@ -948,6 +950,13 @@ qemu-zonanet01-test: $(OS_IMAGE)
 .PHONY: qemu-smf01-test
 qemu-smf01-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_smf01_test.sh $(OS_IMAGE)
+
+# ZONA-SVC-01: varios servicios (programas) por zona con manifiesto (`zone svc
+# add|del|list`, service=), dos arranques sobre el mismo disco
+# (tests/qemu_zonasvc01_test.sh).
+.PHONY: qemu-zonasvc01-test
+qemu-zonasvc01-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zonasvc01_test.sh $(OS_IMAGE)
 
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
@@ -1162,6 +1171,7 @@ help:
 	@echo "  make qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh)."
 	@echo "  make qemu-zonanet01-test  Solo la IP exclusiva por zona (zone ip) y el aislamiento de red, con reinicio (tests/qemu_zonanet01_test.sh)."
 	@echo "  make qemu-smf01-test  Solo la supervisión y el reinicio automático de zonas (SMF-01), con reinicio (tests/qemu_smf01_test.sh)."
+	@echo "  make qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh)."

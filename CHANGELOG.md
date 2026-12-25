@@ -6,6 +6,55 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+ZONA-SVC-01, manifiestos multiprograma por zona (hasta 4 servicios), desde
+`ac40323` (PR 95, SMF-01). Pin de Copihue sin cambios (v0.45.44). Ningún
+archivo fuente nuevo (los mismos 29 `.lap` en `src/kernel/copihue`), ningún
+`import` ni programa de usuario nuevo; el código va en `zman.lap`, `zone.lap`,
+`zpersist.lap` y `shell.lap`. docs/zonas.md («Varios servicios por zona
+(ZONA-SVC-01)»).
+
+- Por zona (`zone.lap`): `zone_nsvc` (servicios declarados: 1 en una zona de
+  un programa, 0 sin manifiesto), `zone_sx` (los extra 1..3, `ZoneStr`) y
+  `zone_spid` (pid de cada servicio en el último arranque). El servicio 0
+  sigue siendo `zone_prog` (`program=`). `ZONE_MAX_SVC` = 4.
+- Manifiesto de `zone create`: `service=<prog>`, la única clave repetible
+  (`zm_sx_add`), con las reglas de `program=` (`zm_prog_ok`, 47); repetido o
+  igual al `program=` (antes o después en el archivo) 93; un cuarto extra 92.
+- `zone svc add|del|list <zona> [prog]` (`zm_svc_cmd`, solo la global,
+  permitido con zonas en segundo plano bajo `LK_ZONE`). Códigos nuevos, uno
+  por hecho: 90 `servicios-de-la-global`, 91 `servicios-en-marcha` (running o
+  con procesos: no se muta en caliente), 92 `servicios-llenos`, 93
+  `servicio-duplicado`, 94 `servicio-inexistente`, 95 `servicio-unico` (no se
+  deja una zona sin programa), 96 `servicios-sobre-procs`, 97
+  `svc-subcomando-invalido`; además 30, 50 y 47 de siempre. -90..-97 no
+  chocan con ningún otro centinela (-98, -99 y -101 son de la red).
+- Arranque (`zm_svc_build`): `zone boot` en primer plano (servicio 0 en la
+  ranura 0) y `bg`, `autoboot`, la syscall 32 op 1 y el reinicio de SMF-01
+  arman todos los servicios, cada uno en su ranura, leyendo y armando uno por
+  uno; con zonas en segundo plano o desde la syscall, con IF en 0 hasta tener
+  todos. 96 si son más que `procs=` (antes de armar nada), 66 sin ranuras; si
+  falla uno (51..55) se retiran los ya armados y la zona queda como estaba
+  (`last_exit` incluido). Con más de un servicio, `zone boot bg <z> pid=<p0>
+  svcs=<n> pids=...` y, en primer plano, `zone boot <z> svcs=<n> pids=...`;
+  con uno, las líneas de siempre. `zone halt`, el fin de la zona y el
+  reinicio ya trataban a todos los procesos de la zona.
+- `zone stat` agrega ` svcs=<n> vivos=<m>` y `zone show`/`zone save` las
+  líneas `service=`, solo con más de un servicio.
+- Persistencia: `service=<prog>` opcional y repetible al final de
+  `/etc/zonas/<n>` (después de `max_restarts`), dentro del CRC, solo con más
+  de un servicio: un manifiesto de un programa sale byte a byte igual.
+  `zp_parse` lee estricto: 47, 93, 92 y 73 (fuera de orden).
+- Prueba: `tests/qemu_zonasvc01_test.sh` (`make qemu-zonasvc01-test`, en
+  `make qemu-test`), 10 `ok` y `PASS:`, dos arranques sobre el mismo disco,
+  con gasta, hola, zpget, falla y copias con `fs cp`. Contra una imagen de
+  `ac40323` falla (salida 1) en el primer `zone svc` (`zone fail 11`).
+  `make qemu-test` completo con UEFI: **446 `ok`**, 13 `PASS:`, 0 `FAIL`, 0
+  `SKIP`, salida 0 (una corrida anterior se cortó en
+  `qemu_shellpreempt_test` (b), de temporización; sola pasó 3 de 3).
+  `kernel.bin` 1038052 B (antes 1033505), `.bss` 1141240 B (antes
+  1140456), fin de imagen `0x6149f8` (antes `0x6136e8`), `stage2.bin` 2521 B,
+  `boot.bin` 512 B.
+
 HTTP-03, httpd concurrente con `accept()` + `fork()`, desde `8707278` (PR 97,
 RED-05; pin de Copihue v0.45.44, sin cambiarlo). docs/red.md «HTTP-03: httpd
 concurrente con `accept()` + `fork()`».
@@ -679,7 +728,6 @@ Copihue ...`. `make qemu-test` completo: **300 `ok`**, ningún `FAIL`, UEFI
 incluido. `kernel.bin` 715405 B, `.bss` 468648 B, fin de imagen `0x521135`,
 `stage2.bin` 2521 B: iguales a `171a717`.
 
-
 SCHED, planificador apropiativo, desde `171a717` (PR 79, pin de Copihue
 v0.45.28), rebasada sobre `0c9636e` (PR 80, pin de Copihue v0.45.29). docs/zonas.md «Planificador apropiativo» y
 «Ranuras y pilas»; docs/exec.md.
@@ -892,7 +940,6 @@ Rebasada sobre `main` `adea930` (etapa 4, Copihue v0.45.19): `kernel.bin` 656800
 `GET /` lleva el lema exacto `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.`
 (`text/html; charset=utf-8`, `Content-Length` igual al cuerpo). La prueba lo exige
 (`FAIL: GET /: cuerpo sin el lema` contra el cuerpo anterior). El CI instala `curl`.
-
 
 Etapa 4, procesos: fork con copia (syscall 29, sin COW), exec desde anillo 3
 (30), wait (31) y exit con código (5 guarda `rdi & 255`; muerto por excepción,

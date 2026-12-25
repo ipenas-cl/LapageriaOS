@@ -130,6 +130,27 @@ const ZE_POLBAD = 86;
 const ZE_RMAXBAD = 87;
 const ZE_MAINT = 88;
 const ZE_NOTMAINT = 89;
+// ZONA-SVC-01 (zman.lap, docs/zonas.md «Varios servicios por zona»): hasta
+// ZONE_MAX_SVC programas por zona con manifiesto. 90: `zone svc` sobre la
+// global; 91: la zona está en marcha (running, o con procesos vivos o zombis):
+// la lista no se cambia en caliente; 92: ya tiene ZONE_MAX_SVC servicios; 93:
+// el programa ya es un servicio de la zona (o se repite en el manifiesto); 94:
+// `zone svc del` de un programa que no es servicio de la zona; 95: `zone svc
+// del` del único servicio (una zona con manifiesto nunca queda sin
+// programa); 96: la zona declara más servicios que su tope de procesos
+// (procs=), al arrancar; 97: subcomando de `zone svc` desconocido o palabras
+// de más. Zona inexistente sigue siendo 30, sin manifiesto 50 y un nombre de
+// programa inválido 47. -90 a -97 no los usa ningún otro centinela del kernel
+// (-98, -99 y -101 son de la red).
+const ZE_SVCGLOBAL = 90;
+const ZE_SVCBUSY = 91;
+const ZE_SVCFULL = 92;
+const ZE_SVCDUP = 93;
+const ZE_SVCNOENT = 94;
+const ZE_SVCLAST = 95;
+const ZE_SVCPROCS = 96;
+const ZE_SVCSUB = 97;
+const ZONE_MAX_SVC = 4;
 // Tope de max_restarts (y valor por defecto: 3).
 const ZONE_RMAX_TOP = 64;
 const ZONE_RMAX_DEF = 3;
@@ -204,6 +225,14 @@ let zone_lastx: [i64; 8];
 let zone_hreq: [i64; 8];
 let zone_rpend: [i64; 8];
 let zone_rel_code: i64 = 0;
+// ZONA-SVC-01: servicios de una zona con manifiesto. El 0 es zone_prog (el
+// program= de siempre); los extra 1..ZONE_MAX_SVC-1 van en zone_sx[z * 3 + k
+// - 1]. zone_nsvc: cuántos declara (1 en una zona de un solo programa, 0 sin
+// manifiesto). zone_spid[z * 4 + k]: pid del servicio k en el último arranque
+// (0 si nunca arrancó).
+let zone_sx: [ZoneStr; 24];
+let zone_nsvc: [i64; 8];
+let zone_spid: [i64; 32];
 
 
 fn zone_fail(n: i64) -> i64 {
@@ -1610,5 +1639,7 @@ fn cmd_zone() -> i64 {
     if (fs_is("policy")) { return zm_policy_cmd(pos); }
     if (fs_is("clear")) { return zm_clear_cmd(pos); }
     if (fs_is("stat")) { return zm_stat_cmd(pos); }
+    // ZONA-SVC-01 (zman.lap): varios servicios por zona.
+    if (fs_is("svc")) { return zm_svc_cmd(pos); }
     return zone_fail(11);
 }

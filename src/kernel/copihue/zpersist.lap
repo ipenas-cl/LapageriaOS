@@ -37,6 +37,12 @@
 //   max_restarts=<0..64>   SMF-01, opcional: se escribe solo si no es 3. Otro
 //                          valor: 87. Sin estas dos líneas (un manifiesto de
 //                          antes de SMF-01) la zona carga con never y 3.
+//   service=<archivo AXE>  ZONA-SVC-01, opcional y repetible (hasta 3 líneas):
+//                          los servicios 1..n-1 de la zona, en orden. Se
+//                          escriben solo si la zona tiene más de un servicio:
+//                          uno de un solo programa sigue byte a byte igual.
+//                          Valor como program= (47), repetido (93), un cuarto
+//                          extra (92).
 //   crc=<8 hex>           CRC-32 (el de blk.lap, en minúsculas) de todos los
 //                          bytes anteriores a esta línea
 //
@@ -214,6 +220,15 @@ fn zp_body(z: i64) -> i64 {
         zp_putn(zone_rmax[z]);
         zp_putc(10);
     }
+    // ZONA-SVC-01: los servicios 1..n-1, uno por línea y en orden, solo si la
+    // zona tiene más de uno: un manifiesto de un programa sigue byte a byte.
+    let k = 1;
+    while (k < zone_nsvc[z]) {
+        zp_puts("service=");
+        zp_putz(zm_svc_ptr(z, k));
+        zp_putc(10);
+        k = k + 1;
+    }
     return 0;
 }
 
@@ -299,6 +314,8 @@ fn zp_parse(path: *u8) -> i64 {
     zm_dquota = 0;
     zm_rpol = 0;
     zm_rmax = ZONE_RMAX_DEF;
+    zm_nsx = 0;
+    fs_zero(zm_sx, 48);
     fs_zero(zm_name, 16);
     fs_zero(zm_prog, 16);
     fs_zero(zm_base, 64);
@@ -414,6 +431,16 @@ fn zp_parse(path: *u8) -> i64 {
         r = zp_field("max_restarts");
         if (r != 0) { return r; }
         r = zm_rmax_value();
+        if (r != 0) { return r; }
+    }
+    // ZONA-SVC-01: service=, opcional y repetible, al final (después de
+    // max_restarts). Cada valor con las reglas de program= (47), sin repetir
+    // el program= ni otro service= (93) y a lo más 3 (92). Una línea service=
+    // vacía es 47; una clave cualquiera después, 73.
+    while (zp_at("service") != 0) {
+        r = zp_field("service");
+        if (r != 0) { return r; }
+        r = zm_sx_add();
         if (r != 0) { return r; }
     }
     if (zp_pos != zp_end) { return ZE_PCORRUPT; }

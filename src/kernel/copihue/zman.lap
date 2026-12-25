@@ -22,6 +22,12 @@
 //                                        reinicio automático
 //   max_restarts=<0..64>                 3 si falta (SMF-01): reinicios antes de
 //                                        pasar a maintenance
+//   service=<archivo AXE de la raíz>     opcional y repetible (ZONA-SVC-01): un
+//                                        servicio más de la zona, con las reglas
+//                                        de program= (47 si no); hasta 3 (con
+//                                        program=, ZONE_MAX_SVC = 4: 92 si
+//                                        pasa) y sin repetir uno ya declarado
+//                                        ni el program= (93)
 //
 // Estados (zone_st): defined (creada, nunca arrancada), running (con
 // procesos), exited (el programa terminó solo, o murió por un fallo), halted
@@ -63,6 +69,12 @@ let zm_dquota: i64 = 0;
 let zm_rpol: i64 = 0;
 let zm_rmax: i64 = 3;
 let zm_auto: i64 = 0;
+// ZONA-SVC-01: servicios extra (service=) del manifiesto que se lee, 16 bytes
+// cada uno, y cuántos son (0..ZONE_MAX_SVC-1).
+let zm_sx: [u8; 48];
+let zm_nsx: i64 = 0;
+// Ranuras de proceso de los servicios que zm_svc_build ya armó.
+let zm_bslot: [i64; 4];
 // Alguna zona tiene un reinicio automático pendiente (zone_rpend).
 let volatile zm_rpend: i64 = 0;
 // Alguna zona tiene un retiro por tope total pendiente (zone_kpend).
@@ -123,6 +135,14 @@ fn zm_slug(c: i64) -> *u8 {
     if (c == ZE_RMAXBAD) { return "max-restarts-invalido"; }
     if (c == ZE_MAINT) { return "zona-en-mantenimiento"; }
     if (c == ZE_NOTMAINT) { return "zona-no-en-mantenimiento"; }
+    if (c == ZE_SVCGLOBAL) { return "servicios-de-la-global"; }
+    if (c == ZE_SVCBUSY) { return "servicios-en-marcha"; }
+    if (c == ZE_SVCFULL) { return "servicios-llenos"; }
+    if (c == ZE_SVCDUP) { return "servicio-duplicado"; }
+    if (c == ZE_SVCNOENT) { return "servicio-inexistente"; }
+    if (c == ZE_SVCLAST) { return "servicio-unico"; }
+    if (c == ZE_SVCPROCS) { return "servicios-sobre-procs"; }
+    if (c == ZE_SVCSUB) { return "svc-subcomando-invalido"; }
     return "?";
 }
 
@@ -175,6 +195,298 @@ fn zm_clear(z: i64) -> i64 {
         zone_prog[z].b[i] = 0;
         i = i + 1;
     }
+    zm_svc_clear(z);
+    return 0;
+}
+
+// ---- ZONA-SVC-01: servicios de una zona ----
+// El servicio 0 es zone_prog[z] (program=); los demás, zone_sx (zone.lap).
+
+// Nombre (16 bytes) del servicio k de la zona z.
+fn zm_svc_ptr(z: i64, k: i64) -> *u8 {
+    if (k == 0) { return (zone_prog as i64 + z * 16) as *u8; }
+    return (zone_sx as i64 + (z * 3 + k - 1) * 16) as *u8;
+}
+
+// La zona z sin servicios extra ni pids (zm_clear; zm_fill vuelve a poner los
+// del manifiesto).
+fn zm_svc_clear(z: i64) -> i64 {
+    zone_nsvc[z] = 0;
+    let k = 0;
+    while (k < ZONE_MAX_SVC) {
+        if (k > 0) { fs_zero(zm_svc_ptr(z, k), 16); }
+        zone_spid[z * 4 + k] = 0;
+        k = k + 1;
+    }
+    return 0;
+}
+
+// 0 si zm_val / zm_vlen sirve como nombre de programa (program= o service=):
+// 1 a 15 bytes entre 33 y 126, sin '/'. Si no, ZE_PROG.
+fn zm_prog_ok() -> i64 {
+    if (zm_vlen < 1 || zm_vlen > 15) { return ZE_PROG; }
+    let i = 0;
+    while (i < zm_vlen) {
+        let c = zm_val[i] & 255;
+        if (c < 33 || c > 126 || c == 47) { return ZE_PROG; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// service=<programa> (manifiesto de `zone create` o guardado): zm_val pasa a
+// ser un servicio extra más en zm_sx. 0, ZE_PROG, ZE_SVCDUP (es el program= ya
+// leído o un service= anterior) o ZE_SVCFULL (ya hay ZONE_MAX_SVC - 1 extra).
+// En un manifiesto de `zone create` program= puede venir después: zm_parse
+// vuelve a comparar al final.
+fn zm_sx_add() -> i64 {
+    let r = zm_prog_ok();
+    if (r != 0) { return r; }
+    if (zp_name_eq(zm_prog, zm_val) != 0) { return ZE_SVCDUP; }
+    let k = 0;
+    while (k < zm_nsx) {
+        if (zp_name_eq((zm_sx as i64 + k * 16) as *u8, zm_val) != 0) { return ZE_SVCDUP; }
+        k = k + 1;
+    }
+    if (zm_nsx >= ZONE_MAX_SVC - 1) { return ZE_SVCFULL; }
+    fs_copy((zm_sx as i64 + zm_nsx * 16) as *u8, zm_val, 16);
+    zm_nsx = zm_nsx + 1;
+    return 0;
+}
+
+// Índice del servicio de z con el nombre s, o -1.
+fn zm_svc_find(z: i64, s: *u8) -> i64 {
+    let k = 0;
+    while (k < zone_nsvc[z]) {
+        if (zp_name_eq(zm_svc_ptr(z, k), s) != 0) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// 1 si el servicio k de z tiene un proceso vivo (listo, corriendo, dormido o
+// esperando un hijo; un zombi ya no): el pid de su último arranque, en su
+// ranura (pid = ranura + 1, proc_begin) y en la zona z.
+fn zm_svc_alive(z: i64, k: i64) -> i64 {
+    let p = zone_spid[z * 4 + k];
+    if (p < 1 || p > NPROC) { return 0; }
+    let i = p - 1;
+    if (proc_pid[i] != p || proc_zone[i] != z) { return 0; }
+    let st = proc_state[i];
+    if (st == 1 || st == 2 || st == 4 || st == 6 || st == PS_DOOMED) { return 1; }
+    return 0;
+}
+
+// Servicios de z con proceso vivo.
+fn zm_svc_nalive(z: i64) -> i64 {
+    let n = 0;
+    let k = 0;
+    while (k < zone_nsvc[z]) {
+        n = n + zm_svc_alive(z, k);
+        k = k + 1;
+    }
+    return n;
+}
+
+// Arma los servicios 0..n-1 de la zona z, cada uno en su ranura de proceso:
+// el 0 en s0 si s0 >= 0 (el primer plano de zm_fg_run corre desde la ranura
+// 0), los demás en las libres, en orden. El programa del servicio 0 ya está
+// en la ranura 0 de exec (zm_load_prog); los otros los lee aquí, uno por uno,
+// antes de armarlos (exec_build copia la imagen a las páginas del proceso).
+// Quien llama tiene IF en 0 si hay otros procesos corriendo (zonas en segundo
+// plano o la syscall 32): un servicio armado no corre antes que los demás. 0,
+// o el código: ZE_SVCPROCS (más servicios que procs=), ZE_PTFULL (no hay
+// ranuras para todos), 51..53 (programa), 54 o 55 (exec_build). Si falla, los
+// procesos que ya armó se retiran (sus páginas, tablas y cupo vuelven) y la
+// zona queda como estaba (last_exit incluido). Deja CR3 en 0x1000.
+fn zm_svc_build(z: i64, s0: i64) -> i64 {
+    let n = zone_nsvc[z];
+    if (n < 1) { n = 1; }
+    if (n > zone_maxproc[z]) { return ZE_SVCPROCS; }
+    let need = n;
+    if (s0 >= 0) { need = n - 1; }
+    let fr = 0;
+    let i = 0;
+    while (i < NPROC) {
+        if (i != s0 && proc_state[i] == 0) { fr = fr + 1; }
+        i = i + 1;
+    }
+    if (fr < need) { return ZE_PTFULL; }
+    let lx = zone_lastx[z];
+    let c = 0;
+    let k = 0;
+    while (k < n && c == 0) {
+        let s = s0;
+        if (k > 0 || s0 < 0) {
+            s = 0 - 1;
+            i = 0;
+            while (i < NPROC) {
+                if (s < 0 && i != s0 && proc_state[i] == 0) { s = i; }
+                i = i + 1;
+            }
+        }
+        if (k > 0) { c = zm_load_prog_k(z, k); }
+        if (c == 0) {
+            let fl: u64 = irq_save();
+            zone_errno = 0;
+            build_zone = z;
+            let ok = exec_build(s, 0);
+            build_zone = 0;
+            write_cr3(0x1000);
+            if (ok == 0) {
+                release_proc(s);
+                c = zm_build_err();
+            }
+            irq_restore(fl);
+            if (c == 0) {
+                zm_bslot[k] = s;
+                k = k + 1;
+            }
+        }
+    }
+    if (c != 0) {
+        let fl2: u64 = irq_save();
+        let j = 0;
+        while (j < k) {
+            release_proc(zm_bslot[j]);
+            j = j + 1;
+        }
+        irq_restore(fl2);
+        zone_lastx[z] = lx;
+        return c;
+    }
+    k = 0;
+    while (k < ZONE_MAX_SVC) {
+        zone_spid[z * 4 + k] = 0;
+        if (k < n) { zone_spid[z * 4 + k] = proc_pid[zm_bslot[k]]; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ` svcs=<n> pids=<p0>,<p1>,...` del arranque de una zona con más de un
+// servicio (nada con uno solo: la línea de siempre).
+fn zm_put_pids(z: i64) -> i64 {
+    let n = zone_nsvc[z];
+    if (n <= 1) { return 0; }
+    puts(" svcs=");
+    put_int(n);
+    puts(" pids=");
+    let k = 0;
+    while (k < n) {
+        if (k > 0) { putc(','); }
+        put_int(zone_spid[z * 4 + k]);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// zone svc add|del|list <nombre> [programa] (solo el shell: la zona global).
+//   zone svc add <nombre> <prog>   zone svc add <nombre> <prog> ok total=<n>
+//   zone svc del <nombre> <prog>   zone svc del <nombre> <prog> ok total=<n>
+//   zone svc list <nombre>         una línea por servicio, en orden:
+//     zone svc <nombre> <k> <prog> pid=<pid o -> estado=<running|stopped>
+//   y al final
+//     zone svc <nombre> total=<n>/4 vivos=<servicios con proceso vivo>
+// add agrega al final; del quita y corre los siguientes (si se quita el 0, el
+// 1 pasa a ser el program= de la zona). La lista es de la zona en memoria:
+// `zone save` la guarda (service=). Códigos, en este orden: 97 subcomando
+// desconocido, 30 sin nombre o zona inexistente, 90 la global, 50 sin
+// manifiesto; add y del: 91 zona en marcha, 47 programa inválido (falta,
+// largo, '/', otro byte), 97 algo más después; add: 93 ya es servicio, 92 ya
+// hay 4; del: 94 no es servicio de la zona, 95 es el único.
+fn zm_svc_cmd(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_sub);
+    if (p < 0) { return zm_fail(ZE_SVCSUB); }
+    let op = 0;
+    if (fs_is("add")) { op = 1; }
+    if (fs_is("del")) { op = 2; }
+    if (fs_is("list")) { op = 3; }
+    if (op == 0) { return zm_fail(ZE_SVCSUB); }
+    p = fs_scan(p, fs_name);
+    if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
+    let z = zone_by_name(fs_name);
+    if (z < 0) { return zm_fail(ZE_NOZONE); }
+    if (z == 0) { return zm_fail(ZE_SVCGLOBAL); }
+    if (zone_st[z] == 0) { return zm_fail(ZE_NOMAN); }
+    if (op == 3) {
+        let q = fs_scan(p, fs_name2);
+        if (q < 0 || fs_name2[0] != 0) { return zm_fail(ZE_SVCSUB); }
+        // La IRQ del PIT (y un exit en segundo plano) cambia proc_state: se
+        // toma una foto con IF en 0 y se imprime después.
+        let al: [i64; 4];
+        let fl: u64 = irq_save();
+        let k = 0;
+        let n = zone_nsvc[z];
+        let nv = 0;
+        while (k < n) {
+            al[k] = zm_svc_alive(z, k);
+            nv = nv + al[k];
+            k = k + 1;
+        }
+        irq_restore(fl);
+        k = 0;
+        while (k < n) {
+            puts("zone svc ");
+            zone_puts_name(z);
+            putc(' ');
+            put_int(k);
+            putc(' ');
+            puts(zm_svc_ptr(z, k));
+            puts(" pid=");
+            if (al[k] != 0) { put_int(zone_spid[z * 4 + k]); } else { putc('-'); }
+            if (al[k] != 0) { puts(" estado=running\n"); } else { puts(" estado=stopped\n"); }
+            k = k + 1;
+        }
+        puts("zone svc ");
+        zone_puts_name(z);
+        puts(" total=");
+        put_int(n);
+        putc('/');
+        put_int(ZONE_MAX_SVC);
+        puts(" vivos=");
+        put_int(nv);
+        putc('\n');
+        return 0;
+    }
+    if (zone_busy(z) != 0) { return zm_fail(ZE_SVCBUSY); }
+    let r = fs_scanp(p, fs_path);
+    if (r < 0) { return zm_fail(ZE_PROG); }
+    zm_setval(fs_path);
+    if (zm_prog_ok() != 0) { return zm_fail(ZE_PROG); }
+    let q2 = fs_scan(r, fs_name2);
+    if (q2 < 0 || fs_name2[0] != 0) { return zm_fail(ZE_SVCSUB); }
+    let n2 = zone_nsvc[z];
+    let at = zm_svc_find(z, zm_val);
+    if (op == 1) {
+        if (at >= 0) { return zm_fail(ZE_SVCDUP); }
+        if (n2 >= ZONE_MAX_SVC) { return zm_fail(ZE_SVCFULL); }
+        let d = zm_svc_ptr(z, n2);
+        fs_zero(d, 16);
+        fs_copy(d, zm_val, zm_vlen);
+        zone_spid[z * 4 + n2] = 0;
+        zone_nsvc[z] = n2 + 1;
+        puts("zone svc add ");
+    } else {
+        if (at < 0) { return zm_fail(ZE_SVCNOENT); }
+        if (n2 <= 1) { return zm_fail(ZE_SVCLAST); }
+        let j = at;
+        while (j < n2 - 1) {
+            fs_copy(zm_svc_ptr(z, j), zm_svc_ptr(z, j + 1), 16);
+            zone_spid[z * 4 + j] = zone_spid[z * 4 + j + 1];
+            j = j + 1;
+        }
+        fs_zero(zm_svc_ptr(z, n2 - 1), 16);
+        zone_spid[z * 4 + n2 - 1] = 0;
+        zone_nsvc[z] = n2 - 1;
+        puts("zone svc del ");
+    }
+    zone_puts_name(z);
+    putc(' ');
+    puts(zm_val);
+    puts(" ok total=");
+    put_int(zone_nsvc[z]);
+    putc('\n');
     return 0;
 }
 
@@ -295,6 +607,8 @@ fn zm_key_bit() -> i64 {
     if (zm_key_is("dquota")) { return 512; }
     if (zm_key_is("restart")) { return 1024; }
     if (zm_key_is("max_restarts")) { return 2048; }
+    // ZONA-SVC-01: la única clave repetible (zm_line).
+    if (zm_key_is("service")) { return 4096; }
     return 0;
 }
 
@@ -492,13 +806,7 @@ fn zm_value(bit: i64) -> i64 {
         return 0;
     }
     if (bit == 2) {
-        if (zm_vlen < 1 || zm_vlen > 15) { return ZE_PROG; }
-        let i = 0;
-        while (i < zm_vlen) {
-            let c = zm_val[i] & 255;
-            if (c < 33 || c > 126 || c == 47) { return ZE_PROG; }
-            i = i + 1;
-        }
+        if (zm_prog_ok() != 0) { return ZE_PROG; }
         fs_zero(zm_prog, 16);
         fs_copy(zm_prog, zm_val, zm_vlen);
         return 0;
@@ -563,6 +871,7 @@ fn zm_line(s: i64, e: i64) -> i64 {
     fs_copy(zm_val, (zm_buf as i64 + k + 1) as *u8, zm_vlen);
     let bit = zm_key_bit();
     if (bit == 0) { return ZE_KEY; }
+    if (bit == 4096) { return zm_sx_add(); }
     if ((zm_have & bit) != 0) { return ZE_DUPKEY; }
     zm_have = zm_have | bit;
     return zm_value(bit);
@@ -580,6 +889,8 @@ fn zm_parse(path: *u8) -> i64 {
     zm_rpol = 0;
     zm_rmax = ZONE_RMAX_DEF;
     zm_ipv = 0;
+    zm_nsx = 0;
+    fs_zero(zm_sx, 48);
     fs_zero(zm_name, 16);
     fs_zero(zm_prog, 16);
     fs_zero(zm_base, 64);
@@ -603,6 +914,12 @@ fn zm_parse(path: *u8) -> i64 {
     }
     if ((zm_have & 1) == 0) { return ZE_NONAME; }
     if ((zm_have & 2) == 0) { return ZE_NOPROG; }
+    // ZONA-SVC-01: un service= antes de program= con el mismo programa.
+    let k = 0;
+    while (k < zm_nsx) {
+        if (zp_name_eq((zm_sx as i64 + k * 16) as *u8, zm_prog) != 0) { return ZE_SVCDUP; }
+        k = k + 1;
+    }
     return 0;
 }
 
@@ -708,6 +1025,14 @@ fn zm_fill(slot: i64) -> i64 {
         zone_prog[slot].b[i] = zm_prog[i];
         i = i + 1;
     }
+    // ZONA-SVC-01: el program= es el servicio 0; los service= los siguientes.
+    zm_svc_clear(slot);
+    zone_nsvc[slot] = 1 + zm_nsx;
+    let k = 0;
+    while (k < zm_nsx) {
+        fs_copy(zm_svc_ptr(slot, k + 1), (zm_sx as i64 + k * 16) as *u8, 16);
+        k = k + 1;
+    }
     zm_set_st(slot, ZS_DEFINED, trace_cur_pid());
     return 0;
 }
@@ -727,11 +1052,12 @@ fn zm_boot_check(z: i64) -> i64 {
 // Lee el programa del manifiesto de z (raíz global, como `zone exec`) y lo
 // deja en la ranura 0 de exec (exec_take). 0 o un código. No imprime.
 fn zm_load_prog(z: i64) -> i64 {
-    let i = 0;
-    while (i < 16) {
-        fs_name[i] = zone_prog[z].b[i];
-        i = i + 1;
-    }
+    return zm_load_prog_k(z, 0);
+}
+
+// ZONA-SVC-01: lo mismo con el servicio k de la zona z.
+fn zm_load_prog_k(z: i64, k: i64) -> i64 {
+    fs_copy(fs_name, zm_svc_ptr(z, k), 16);
     let n = fs_read(fs_name, exec_buf, 65568);
     if (n == 0 - 7) { return ZE_PROGNOENT; }
     if (n < 0) { return ZE_PROGIO; }
@@ -787,19 +1113,15 @@ fn zm_boot_bg_r(z: i64) -> i64 {
     let si = shared_init();
     irq_restore(iflags0);
     if (si == 0) { return ZE_NOMEM; }
+    // ZONA-SVC-01: todos los servicios con IF en 0, de una vez: ninguno corre
+    // (el PIT ya reparte entre otras zonas) antes de que estén todos.
     let iflags: u64 = irq_save();
     if (bg_on == 0) { bg_before = pmm_free; }
-    zone_errno = 0;
-    build_zone = z;
-    if (exec_build(s, 0) == 0) {
-        write_cr3(0x1000);
-        release_proc(s);
+    c = zm_svc_build(z, 0 - 1);
+    if (c != 0) {
         irq_restore(iflags);
-        build_zone = 0;
-        return zm_build_err();
+        return c;
     }
-    build_zone = 0;
-    write_cr3(0x1000);
     zm_start(z);
     zone_bg[z] = 1;
     if (bg_on == 0) {
@@ -810,7 +1132,8 @@ fn zm_boot_bg_r(z: i64) -> i64 {
     puts("zone boot bg ");
     zone_puts_name(z);
     puts(" pid=");
-    put_int(proc_pid[s]);
+    put_int(zone_spid[z * 4]);
+    zm_put_pids(z);
     putc('\n');
     return 0;
 }
@@ -835,18 +1158,21 @@ fn zm_fg_run(z: i64) -> i64 {
     irq_restore(iflags0);
     if (si == 0) { return ZE_NOMEM; }
     let before = pmm_free;
-    zone_errno = 0;
     let iflags: u64 = irq_save();
-    build_zone = z;
-    if (exec_build(0, 0) == 0) {
-        write_cr3(0x1000);
-        release_proc(0);
+    // ZONA-SVC-01: el servicio 0 en la ranura 0 (sched_go empieza ahí) y los
+    // demás en las siguientes; corren todos a la vez hasta que salen.
+    c = zm_svc_build(z, 0);
+    if (c != 0) {
         irq_restore(iflags);
-        build_zone = 0;
-        return zm_build_err();
+        return c;
     }
-    build_zone = 0;
     zm_start(z);
+    if (zone_nsvc[z] > 1) {
+        puts("zone boot ");
+        zone_puts_name(z);
+        zm_put_pids(z);
+        putc('\n');
+    }
     zcpu_window_start();
     sched_go();
     irq_restore(iflags);
@@ -1267,6 +1593,17 @@ fn zm_stat_cmd(pos: i64) -> i64 {
     put_int(zone_rpend[z]);
     puts(" proc=");
     put_int(zone_nproc[z]);
+    // ZONA-SVC-01: solo con más de un servicio (la línea de una zona de un
+    // programa sigue igual): declarados y con proceso vivo.
+    if (zone_nsvc[z] > 1) {
+        let fl: u64 = irq_save();
+        let nv = zm_svc_nalive(z);
+        irq_restore(fl);
+        puts(" svcs=");
+        put_int(zone_nsvc[z]);
+        puts(" vivos=");
+        put_int(nv);
+    }
     putc('\n');
     return 0;
 }
@@ -1295,17 +1632,13 @@ fn zm_sys_boot(z: i64) -> i64 {
     if (s < 0) { return 0 - ZE_PTFULL; }
     c = zm_load_prog(z);
     if (c != 0) { return 0 - c; }
-    zone_errno = 0;
-    build_zone = z;
-    let ok = exec_build(s, 0);
-    build_zone = 0;
-    if (ok == 0) {
-        release_proc(s);
-        write_cr3(proc_pml4[cur_i]);
-        return 0 - zm_build_err();
-    }
-    // exec_build deja CR3 en 0x1000: vuelve el del proceso que llamó.
+    // ZONA-SVC-01: todos los servicios (la syscall corre con IF en 0); si uno
+    // falla, ninguno queda (-96 más servicios que procs=, -66 sin ranuras,
+    // o el código del programa que no se armó).
+    c = zm_svc_build(z, 0 - 1);
+    // zm_svc_build deja CR3 en 0x1000: vuelve el del proceso que llamó.
     write_cr3(proc_pml4[cur_i]);
+    if (c != 0) { return 0 - c; }
     zm_start(z);
     return 0;
 }

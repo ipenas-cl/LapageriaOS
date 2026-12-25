@@ -501,6 +501,7 @@ clave de hasta 15 bytes.
 | `dquota` | cuota de bloques en disco de `/zonas/<nombre>`, 1..1024 (ZONA-QUOTA-01, ver «Cuota de disco»); otro valor: 80 | sin tope |
 | `restart` | política de reinicio automático: `never`, `on-failure` o `always` (SMF-01, ver «Supervisión y reinicio»); otro valor: 86 | `never` |
 | `max_restarts` | reinicios automáticos seguidos antes de `maintenance`, 0..64 (SMF-01); otro valor: 87 | 3 |
+| `service` | otro programa de la zona, con las reglas de `program` (47 si no); **repetible**, hasta 3 líneas (con `program`, 4 servicios: 92 si pasa), sin repetir `program` ni otro `service` (93), en cualquier lugar del archivo (ZONA-SVC-01, ver «Varios servicios por zona») | un solo programa |
 
 `syscalls` admite 1, 3..8, 12..22, 25, 26 y 28..31. No admite las que son de
 la global o de las demos: 0, 2 (`user leak`), 9 (cambiar de zona), 10, 11, 23
@@ -1279,7 +1280,7 @@ Una zona tampoco ve su propio manifiesto: ni leerlo ni cambiarlo.
 
 ### Formato (versión 1)
 
-Texto, una clave por línea, **todas obligatorias (salvo `dquota`, y desde ZONA-NET-01 `ip`, `restart` y `max_restarts`) y en este orden**, sin
+Texto, una clave por línea, **todas obligatorias (salvo `dquota`, y desde ZONA-NET-01 `ip`, `restart`, `max_restarts` y, desde ZONA-SVC-01, `service`) y en este orden**, sin
 comentarios ni líneas vacías, y `\n` al final:
 
 ```
@@ -1311,6 +1312,7 @@ crc=390a49de
 | `dquota` | opcional (ZONA-QUOTA-01): cuota de bloques en disco, 1..1024. Se escribe solo si la zona tiene cuota; un manifiesto sin ella (también los de antes) carga sin cuota. Un valor malo (`abc`, `0`, `-`, `2000`) es 80 |
 | `restart` | opcional (SMF-01), después de `dquota`: `on-failure` o `always`. Se escribe solo si la política no es `never`; sin la línea, `never`. Otro valor: 86 |
 | `max_restarts` | opcional (SMF-01), después de `restart`: 0..64. Se escribe solo si no es 3; sin la línea, 3. Otro valor: 87 |
+| `service` | opcional y repetible (ZONA-SVC-01), al final, después de `max_restarts`: los servicios 1..n-1 de la zona en orden, uno por línea, con las reglas de `program` (47). Se escriben solo si la zona tiene más de un servicio: uno de un solo programa queda byte a byte igual. Repetido (también el `program`): 93; más de 3: 92; fuera de lugar: 73 |
 | `crc` | CRC-32 de blk.lap (el de gzip y Ethernet), 8 hex en minúsculas, de todos los bytes anteriores a esta línea |
 
 No se guarda `base=`: solo sirve al crear la raíz, y la raíz ya está en
@@ -1627,3 +1629,137 @@ termina).
   `zone clear`; no se olvida con el tiempo (una zona que corre horas y falla
   sigue sumando).
 - Una zona con varios procesos se evalúa con el código del último que se va.
+  Con varios servicios (ZONA-SVC-01) es igual: la zona sigue `running`
+  mientras le quede un proceso, y la decisión se toma con el código del
+  último que se va.
+
+## Varios servicios por zona (ZONA-SVC-01)
+
+Una zona con manifiesto puede correr **hasta 4 programas** a la vez
+(`ZONE_MAX_SVC`), sus *servicios*, todos dentro de la misma zona: la misma
+raíz, la misma máscara de syscalls, las mismas cuotas (`mem=`, `procs=`,
+`cpu=`, `cputot=`, `dquota=`) y la misma IP exclusiva (`ip=`). El servicio 0
+es el `program=` de siempre; los demás se declaran con `service=` o con `zone
+svc add`. Una zona de un solo programa no cambia en nada: ni sus salidas ni
+su manifiesto guardado, byte a byte.
+
+### Declarar servicios
+
+En el manifiesto de `zone create`, `service=<programa>` es la única clave
+**repetible**: cada línea agrega un servicio, en el orden en que aparecen
+(después del `program=`, venga antes o después en el archivo). El nombre sigue
+las reglas de `program=` (1 a 15 bytes de 33..126, sin `/`).
+
+```
+name=m
+program=gasta
+service=gastb
+mem=32
+procs=3
+```
+
+| Error | Código |
+|---|---|
+| nombre vacío, largo, con `/` u otro byte | 47 `programa-invalido` |
+| un `service=` igual al `program=` o a otro `service=` | 93 `servicio-duplicado` |
+| un cuarto `service=` (5 programas) | 92 `servicios-llenos` |
+
+### Comandos
+
+Solo desde el shell (la zona global; fuera de ella, `zone denied` como todo
+`zone`). Se permiten con zonas en segundo plano (`LK_ZONE`). La lista es la de
+la zona en memoria: `zone save` la guarda.
+
+| Comando | Salida |
+|---|---|
+| `zone svc add <zona> <prog>` | `zone svc add <zona> <prog> ok total=<n>` (al final de la lista) |
+| `zone svc del <zona> <prog>` | `zone svc del <zona> <prog> ok total=<n>` (los siguientes se corren; si se quita el 0, el 1 pasa a ser el `program=`) |
+| `zone svc list <zona>` | una línea `zone svc <zona> <k> <prog> pid=<pid\|-> estado=<running\|stopped>` por servicio y al final `zone svc <zona> total=<n>/4 vivos=<m>` |
+
+`pid` es el del proceso del servicio en el último arranque, si sigue vivo
+(listo, corriendo, dormido o esperando un hijo; un zombi ya no); si no, `-` y
+`stopped`.
+
+Errores, uno por hecho (regla `sshhole`), en este orden:
+
+| Código | Cuándo |
+|---|---|
+| 97 `svc-subcomando-invalido` | subcomando que no es `add`, `del` ni `list`, o palabras de más |
+| 30 `zona-inexistente` | sin nombre, o la zona no existe |
+| 90 `servicios-de-la-global` | la zona es la global |
+| 50 `zona-sin-manifiesto` | zona de `zone create <nombre> <páginas>` |
+| 91 `servicios-en-marcha` | `add` o `del` con la zona `running`, o con procesos vivos o zombis: la lista no se cambia en caliente |
+| 47 `programa-invalido` | falta el programa, o no cumple las reglas de `program=` |
+| 93 `servicio-duplicado` | `add` de un programa que ya es servicio de la zona |
+| 92 `servicios-llenos` | `add` con 4 servicios |
+| 94 `servicio-inexistente` | `del` de un programa que no es servicio de la zona |
+| 95 `servicio-unico` | `del` del único servicio: una zona con manifiesto nunca queda sin programa |
+
+`zone stat <zona>` agrega ` svcs=<n> vivos=<m>` al final, y `zone show`
+(`zone save`) las líneas `service=`, **solo si la zona tiene más de un
+servicio**; con uno, las dos líneas son las de antes.
+
+### Arranque y alto
+
+`zone boot` (primer plano o `bg`), `autoboot`, la syscall 32 (op 1) y el
+reinicio automático de SMF-01 arrancan **todos** los servicios
+(`zm_svc_build`, `zman.lap`): cada uno en una ranura de proceso (pid = ranura
++ 1), en orden; en primer plano el servicio 0 en la ranura 0, donde empieza
+`sched_go`. Los programas se leen y se arman uno por uno (`exec_build` copia
+la imagen a las páginas del proceso). Con zonas en segundo plano o
+desde la syscall 32 todo pasa con IF en 0: ningún servicio corre antes de que
+estén todos armados. Con más de un servicio, el arranque dice
+
+```
+zone boot bg <zona> pid=<p0> svcs=<n> pids=<p0>,<p1>,...
+zone boot <zona> svcs=<n> pids=<p0>,<p1>,...      (primer plano)
+```
+
+Si no se pueden armar todos, se retiran los que ya estaban (páginas, tablas y
+cupo de la zona vuelven: sin fugas de procesos ni de marcos), la zona queda
+como estaba (estado y `last_exit`) y sale el código: 96
+`servicios-sobre-procs` si la zona declara más servicios que su `procs=` (se
+mira antes de armar nada; -96 en la syscall 32), 66 `tabla-llena` si no hay
+ranuras de proceso para todos, 51/52/53 si un programa no existe, no se lee o
+no es un AXE, y 54/55 si no cabe en el tope de procesos o de páginas de la
+zona. Las cuotas son de la zona, no de cada servicio: `cputot=` cuenta los
+ticks de todos y, al llegar, retira a todos (`cpu-stopped`).
+
+La zona sigue `running` mientras le quede algún proceso; cuando se va el
+último se evalúa su fin y, si su política lo pide, el reinicio (SMF-01), que
+vuelve a lanzar todos los servicios. `zone halt` retira todos los procesos de
+la zona (como siempre: sus páginas, tablas, cupo y sockets).
+
+### Persistencia
+
+`zone save` escribe los servicios 1..n-1 como líneas `service=<prog>`, en
+orden, al final (después de `max_restarts`) y dentro del CRC, **solo si hay
+más de uno**. `zp_parse` los lee estrictamente: cada valor con las reglas de
+`program=` (47), sin repetir (93), a lo más 3 (92), y cualquier otra línea
+después, o un `service=` antes de `max_restarts`, es 73. Una zona cargada
+arranca, también por `autoboot`, con todos sus servicios.
+
+### Prueba
+
+`tests/qemu_zonasvc01_test.sh` (`make qemu-zonasvc01-test`, también en `make
+qemu-test`), dos arranques de QEMU sobre el mismo disco, sin programas nuevos:
+gasta (no termina), hola y zpget (`exit(0)`), falla (#PF de anillo 3) y dos
+copias hechas con `fs cp` (gastb, fallb).
+
+| Arranque | Qué mira |
+|---|---|
+| 1 | u (solo `program=hola`): `zone svc list`, `zone boot`, `zone stat` y `zone show` como antes y `/etc/zonas/u` byte a byte con su CRC; manifiestos de `zone create` con `service=` repetido o igual al `program=` (93), con `/` o vacío (47) y con cuatro (92); `zone svc add/list/del`; los códigos 30, 90, 50, 93, 92, 94, 95, 47, 97 y, en marcha, 91; m (gasta + gastb) en segundo plano: los dos en `ps` con la zona de m, `running` en `zone svc list`, `proc=2 svcs=2 vivos=2` en `zone stat`, `proc=2/3` en `zone ls`; `zone halt m` los retira sin fuga (`zone bg fin`, `fork free` igual); `cputot=40` retira a los dos servicios de c; `procs=1` da 96, un segundo programa inexistente 51 y un `mem=` que alcanza para uno solo 55, sin procesos ni marcos; r (hola + zpget) en primer plano corre los dos; f2 (falla + fallb, on-failure 1) se reinicia una vez relanzando los dos y queda en `maintenance`; `zone save m` escribe `service=gastb` (byte a byte); a mano: repetido 93, cuatro 92, `/` 47, fuera de orden 73 |
+| 2 | `zone autoload ok cargadas=3 ya=0 rechazadas=4`; m (autoboot) arranca sola con sus dos servicios (`svcs=2 pids=1,2`, `zone svc list`, `ps`, `zone stat`, `zone show` con `service=gastb`); u igual que antes; sg (escrito a mano) corre sus dos servicios; `zone halt m` sin fuga |
+
+Contra una imagen de la base (`ac40323`) falla en el primer `zone svc` (`zone
+fail 11`: el subcomando no existe).
+
+### Lo que queda fuera
+
+- El mismo programa no puede ser dos servicios de una zona: para dos copias,
+  dos nombres (`fs cp`).
+- No hay orden ni dependencias de arranque entre servicios, ni reinicio de un
+  servicio solo: la política de SMF-01 es de la zona entera (un servicio que
+  termina no se relanza mientras otros sigan vivos).
+- `zone list` y `zone ls` no muestran los servicios (`zone svc list`, `zone
+  stat` y `zone show` sí).
