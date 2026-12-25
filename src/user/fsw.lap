@@ -12,6 +12,11 @@
 //        fsw fin rondas=300 mal=<rondas con algún byte distinto o un error>
 //   w  lo mismo sin fin (lo retira `zone halt`); cada 50 rondas
 //        fsw ronda=<r> mal=<m>
+//   q  ZONA-QUOTA-01 (tests/qemu_zquota_test.sh): `modo` es q<s><nombre> (s un
+//      byte cualquiera, nombre de 1 a 15 bytes). Escribe <nombre> con 48 bytes
+//      (syscall 6), byte j = 'a' + (s + j) % 26, lo relee (syscall 7) y sale
+//      con 0:
+//        fsw q <nombre> w=<syscall 6> r=<syscall 7> ok=<1 si releyó igual>
 //   otro, o sin `modo`: `fsw modo=<lo que dio la syscall 7>` y sale con 1.
 //
 // Contenido: byte j de f<k> en la ronda r = 'a' + (r*7 + k*5 + j) % 26; byte j
@@ -136,6 +141,59 @@ fn fin_files() {
     }
 }
 
+let qn: [u8; 16];
+
+// Modo q: un archivo de 48 bytes; s es la semilla del contenido.
+fn modo_q() {
+    let d: *u8 = IO_DATA as *u8;
+    set_name("modo", 0 - 1);
+    let k: i64 = syscall(7, 17);
+    if (k < 3) {
+        say("fsw modo=");
+        say_num(k);
+        emit(10);
+        syscall(5, 1);
+    }
+    let s: i64 = d[1] & 255;
+    let i: i64 = 0;
+    while (i < 16) {
+        qn[i] = 0;
+        if (i < k - 2) { qn[i] = d[i + 2]; }
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while (j < NB) {
+        d[j] = (97 + (s + j) % 26) as u8;
+        j = j + 1;
+    }
+    set_name(qn, 0 - 1);
+    let w: i64 = syscall(6, NB);
+    j = 0;
+    while (j < 64) {
+        d[j] = 0;
+        j = j + 1;
+    }
+    set_name(qn, 0 - 1);
+    let r: i64 = syscall(7, 64);
+    let ok: i64 = 1;
+    if (r != NB) { ok = 0; }
+    j = 0;
+    while (j < NB && ok != 0) {
+        if ((d[j] & 255) != 97 + (s + j) % 26) { ok = 0; }
+        j = j + 1;
+    }
+    say("fsw q ");
+    say(qn);
+    say(" w=");
+    say_num(w);
+    say(" r=");
+    say_num(r);
+    say(" ok=");
+    say_num(ok);
+    emit(10);
+    syscall(5, 0);
+}
+
 fn fsw_main() {
     mal = 0;
     set_name("modo", 0 - 1);
@@ -155,6 +213,7 @@ fn fsw_main() {
         emit(10);
         syscall(5, 0);
     }
+    if (m == 113) { modo_q(); }
     if (m == 119) {
         let r2: i64 = 0;
         while (1) {

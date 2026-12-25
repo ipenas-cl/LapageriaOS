@@ -305,6 +305,7 @@ medio del recorrido, las líneas ya impresas quedan y no sale la línea `ok`.
 fs stat total=T usados=U libres=L snaps=S
 fs stat vivo=V solo_snaps=X sistema=Y huerfanos=H
 fs stat zona <nombre> bloques=N
+fs stat zona <nombre> bloques=N cuota=Q
 ```
 
 - `total`: bloques del disco (`limit`, tope 1024). `usados`: bits en 1 del
@@ -319,12 +320,39 @@ fs stat zona <nombre> bloques=N
   del directorio: lo alcanzable desde `/zonas/<nombre>`, con su inodo. Dos
   zonas que comparten bloques (un clon con `base=`) los cuentan las dos, así
   que la suma puede pasar de `vivo`.
+  Con `cuota=Q` si la zona viva de ese nombre tiene cuota de disco (ver
+  «Cuota de disco por zona»).
 - Borrar un snapshot sube `libres` y baja `solo_snaps` en lo mismo: los
   bloques que solo ese snapshot sostenía.
 - `fs fail 8` si el barrido encuentra algo roto o un bloque alcanzable que el
   bitmap da por libre; `fs scrub` dice cuál. No imprime cuentas a medias.
 
 `fs stat <ruta>` sigue igual; `fs stat /` sigue siendo 11.
+
+## Cuota de disco por zona (ZONA-QUOTA-01)
+
+Una zona puede tener un tope de bloques para su árbol `/zonas/<nombre>`
+(`zone dquota <nombre> <bloques>`, `dquota=` en el manifiesto; docs/zonas.md,
+«Cuota de disco»). El formato del disco no cambia: la cuota es un dato de la
+zona, no del fs.
+
+El fs pone dos cuentas que solo leen (`fs.lap`):
+
+- `fs_tree_blocks(dir)`: los bloques alcanzables desde `dir` con su inodo,
+  lo mismo que la línea `fs stat zona`;
+- `fs_write_delta(ruta, largo)`: cuánto cambiaría ese número si
+  `fs_write(ruta, largo)` saliera bien: `1 + ceil(largo / 512)` (inodo y
+  datos, más el indirecto si pasa de 16 bloques), menos los bloques del
+  archivo que reemplaza, más uno si el directorio padre pasa a necesitar otro
+  bloque (cada 16 entradas). Los directorios de la cadena hasta la raíz se
+  reescriben con el mismo tamaño y no suman.
+
+La syscall 6 de una zona con cuota llama a las dos **antes** de
+`fs_write`: si no cabe devuelve -122 (`ZONE_E_DQUOTA`) sin haber asignado
+nada, así que el archivo de antes sigue igual y `fs scrub` sale limpio. Si la
+cuenta misma falla da el código de fs que daría la escritura (-7 sin el
+directorio, -8 algo roto, -5 E/S...), nunca -122. Los snapshots no cuentan
+para la cuota.
 
 ## Qué no hace
 

@@ -24,6 +24,7 @@
 #   qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh).
 #   qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh).
 #   qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh).
+#   qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
@@ -465,7 +466,8 @@ $(WBLK_IMG): src/user/wblk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 	scripts/mkaxe.sh -a $(WBLK_AXE) $@ wblk_fill
 
 # SHELL-PREEMPT: fsw (el fs desde una zona mientras el shell también lo usa),
-# AXE2 del compilador. `fork plant` lo escribe; tests/qemu_shellpreempt_test.sh.
+# AXE2 del compilador. `fork plant` lo escribe; tests/qemu_shellpreempt_test.sh
+# (ZONA-QUOTA-01: el modo q, tests/qemu_zquota_test.sh).
 FSW_AXE = $(BUILD_DIR)/fsw.axe
 FSW_IMG = $(KERNEL_SRC)/copihue/fsw_img.lap
 
@@ -799,6 +801,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fork_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zones_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zquota_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zoneip_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
@@ -851,6 +854,12 @@ qemu-zoneip-test: $(OS_IMAGE)
 .PHONY: qemu-zpersist-test
 qemu-zpersist-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_zpersist_test.sh $(OS_IMAGE)
+
+# ZONA-QUOTA-01: cuota de bloques en disco por zona (`zone dquota`), dos
+# arranques sobre el mismo disco (tests/qemu_zquota_test.sh).
+.PHONY: qemu-zquota-test
+qemu-zquota-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_zquota_test.sh $(OS_IMAGE)
 
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
@@ -1023,6 +1032,7 @@ help:
 	@echo "  make qemu-iso-test  Solo el aislamiento entre zonas (tests/qemu_iso_test.sh)."
 	@echo "  make qemu-zoneip-test  Solo la IP por zona y las zonas en segundo plano (tests/qemu_zoneip_test.sh)."
 	@echo "  make qemu-zpersist-test  Solo los manifiestos guardados en /etc/zonas entre reinicios (tests/qemu_zpersist_test.sh)."
+	@echo "  make qemu-zquota-test  Solo la cuota de disco por zona (zone dquota), con reinicio (tests/qemu_zquota_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh)."

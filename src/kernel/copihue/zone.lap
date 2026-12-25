@@ -11,6 +11,13 @@
 // zona (el mismo valor que FORK_E_QUOTA: es el mismo hecho).
 const ZONE_E_ESCAPE = -13;
 const ZONE_E_QUOTA = -42;
+// ZONA-QUOTA-01: la escritura (syscall 6) haría pasar el árbol /zonas/<nombre>
+// de su cuota de bloques en disco (zone_dquota). Código propio: no es la cuota
+// de páginas (-42), ni una ruta negada (-13), ni un archivo que no existe
+// (-7), ni un error de E/S o del disco (los de fs con signo menos, como -5 o
+// -8); ningún otro código del kernel vale -122. Suma `niega` y deja zone-deny
+// con a = 6, b = 6.
+const ZONE_E_DQUOTA = -122;
 
 // ZONAS-01 (zman.lap, docs/zonas.md «Zonas con manifiesto»). Estado de una
 // zona con manifiesto. 0 = sin manifiesto: la global, las de
@@ -92,6 +99,12 @@ const ZE_PWRITE = 76;
 const ZE_BASECFG = 77;
 const ZE_NOFS = 78;
 const ZE_PAUTO = 79;
+// ZONA-QUOTA-01: valor de cuota de disco mal formado (`zone dquota <nombre>
+// <bloques>` fuera de 0..1024 o sin cifras; `dquota=` de un manifiesto, sea de
+// `zone create` o guardado en /etc/zonas, fuera de 1..1024).
+const ZE_DQBAD = 80;
+// Tope de una cuota: el FS v2 no pasa de 1024 bloques (fs_limit).
+const ZONE_DQ_MAX = 1024;
 
 // Código de salida de un proceso retirado por el tope total de CPU de su
 // zona (EXIT_KILLED + vector va de 256 a 287).
@@ -135,6 +148,10 @@ let zone_ip: [i64; 8];
 let zone_bg: [i64; 8];
 // ZONA-PERSIST-01: autoboot del manifiesto guardado (0 o 1; zpersist.lap).
 let zone_auto: [i64; 8];
+// ZONA-QUOTA-01: cuota de bloques en disco del árbol /zonas/<nombre>; 0 = sin
+// tope. Se fija con `zone dquota`, viaja en el manifiesto (`dquota=`) y se
+// aplica en la syscall 6 (zone_dq_check).
+let zone_dquota: [i64; 8];
 
 fn zone_fail(n: i64) -> i64 {
     puts("zone fail ");
@@ -479,6 +496,33 @@ fn zone_estado(z: i64, m: i64) -> i64 {
     return 16;
 }
 
+// ZONA-QUOTA-01: 0 si la zona z puede escribir len bytes en zone_path sin
+// pasar de su cuota de disco. Si no, suma `niega`, deja zone-deny (sonda 19)
+// con a = 6 (la syscall) y b = 6 (cuota de disco) y devuelve ZONE_E_DQUOTA,
+// sin haber tocado el disco: el archivo de antes sigue igual y no queda ningún
+// bloque asignado. Uso = fs_tree_blocks(/zonas/<nombre>), lo mismo que `fs
+// stat`; la escritura suma fs_delta (fs_write_delta). Una escritura que no
+// hace crecer el árbol (delta <= 0) siempre pasa, aunque la zona ya esté sobre
+// la cuota (una cuota bajada después): así puede achicarse. Si la cuenta no se
+// puede hacer, el código de fs con signo menos (el mismo que daría fs_write:
+// -7 sin el directorio, -8 disco roto...), nunca -122.
+fn zone_dq_check(z: i64, len: i64) -> i64 {
+    let r = fs_write_delta(zone_path, len);
+    if (r != 0) { return 0 - r; }
+    let d = fs_delta;
+    if (d <= 0) { return 0; }
+    // La raíz /zonas/<nombre> en zone_path para contar, y después la ruta del
+    // archivo de vuelta (zone_resolve ya la aceptó una vez: no falla).
+    zone_root_path(z);
+    let u = fs_tree_blocks(zone_path);
+    zone_resolve(z);
+    if (u < 0) { return u; }
+    if (u + d <= zone_dquota[z]) { return 0; }
+    zone_niega[z] = zone_niega[z] + 1;
+    if (tr_en[19] != 0) { trace_hit(19, proc_pid[cur_i], 6, 6); }
+    return ZONE_E_DQUOTA;
+}
+
 fn zone_sys_write(len: i64) -> i64 {
     if (len < 1 || len > 64) { return 0 - 9; }
     let z = 0;
@@ -494,6 +538,11 @@ fn zone_sys_write(len: i64) -> i64 {
     let g = zone_resolve(z);
     if (g != 0) { return g; }
     if (zone_read_data(len) != 0) { return 0 - 9; }
+    // ZONA-QUOTA-01: antes de asignar un solo bloque.
+    if (z > 0 && zone_dquota[z] > 0) {
+        let q = zone_dq_check(z, len);
+        if (q != 0) { return q; }
+    }
     let r = fs_write(zone_path, zone_io, len);
     if (r != 0) { return 0 - r; }
     return 0;
@@ -667,6 +716,12 @@ fn zone_show(z: i64) -> i64 {
     put_int(zcpu_q[z]);
     puts("/20 tot=");
     put_int(zcpu_tot[z]);
+    // ZONA-QUOTA-01: solo si la zona tiene cuota de disco (el uso, en `fs stat`
+    // y en `zone dquota <nombre>`: zone ls no lee el disco).
+    if (z > 0 && zone_dquota[z] > 0) {
+        puts(" dquota=");
+        put_int(zone_dquota[z]);
+    }
     putc('\n');
     return 0;
 }
@@ -726,6 +781,7 @@ fn zone_create(pos: i64) -> i64 {
     zone_nproc[slot] = 0;
     zone_maxproc[slot] = 2;
     zone_niega[slot] = 0;
+    zone_dquota[slot] = 0;
     zcpu_reset(slot);
     zone_fuga[slot] = 0;
     puts("zone created ");
@@ -1104,6 +1160,57 @@ fn zone_cpu_cmd(pos: i64) -> i64 {
     return 0;
 }
 
+// ZONA-QUOTA-01: cuota de bloques en disco del árbol /zonas/<nombre> (estilo
+// `zfs set quota`). Solo desde el shell (la zona global: cmd_zone niega a las
+// demás). La cuota es de la zona en memoria; `zone save` la guarda en el
+// manifiesto (dquota=).
+//   zone dquota <nombre> <bloques>   0..1024 (0 = sin tope)
+//     zone dquota <nombre> <bloques> ok
+//   zone dquota <nombre>             uso y cuota (lee el disco)
+//     zone dquota <nombre> usados=<n> cuota=<bloques o ->
+// Códigos: 30 zona inexistente, 50 la global (no tiene cuota), 80 valor mal
+// formado (sin cifras, más de 1024 o algo más después), 58 si no se pudo
+// contar la raíz.
+fn zone_dquota_cmd(pos: i64) -> i64 {
+    let p = fs_scan(pos, fs_name);
+    if (p < 0 || fs_name[0] == 0) { return zm_fail(ZE_NOZONE); }
+    let z = zone_by_name(fs_name);
+    if (z < 0) { return zm_fail(ZE_NOZONE); }
+    if (z == 0) { return zm_fail(ZE_NOMAN); }
+    while (p < line_len && (line[p] & 255) == 32) { p = p + 1; }
+    if (p >= line_len) {
+        zone_root_path(z);
+        let u = fs_tree_blocks(zone_path);
+        if (u < 0) { return zm_fail(ZE_ROOTFS); }
+        puts("zone dquota ");
+        zone_puts_name(z);
+        puts(" usados=");
+        put_int(u);
+        puts(" cuota=");
+        if (zone_dquota[z] > 0) { put_int(zone_dquota[z]); } else { putc(45); }
+        putc(10);
+        return 0;
+    }
+    let v = 0;
+    let k = 0;
+    while (p < line_len && (line[p] & 255) != 32) {
+        let c = line[p] & 255;
+        if (c < 48 || c > 57 || k >= 5) { return zm_fail(ZE_DQBAD); }
+        v = v * 10 + (c - 48);
+        k = k + 1;
+        p = p + 1;
+    }
+    while (p < line_len && (line[p] & 255) == 32) { p = p + 1; }
+    if (p < line_len || v > ZONE_DQ_MAX) { return zm_fail(ZE_DQBAD); }
+    zone_dquota[z] = v;
+    puts("zone dquota ");
+    zone_puts_name(z);
+    putc(32);
+    put_int(v);
+    puts(" ok\n");
+    return 0;
+}
+
 fn cmd_zone() -> i64 {
     if (zone_shell() == 0) {
         puts("zone denied\n");
@@ -1139,5 +1246,7 @@ fn cmd_zone() -> i64 {
     if (fs_is("disk")) { return zp_disk_cmd(); }
     if (fs_is("show")) { return zp_show_cmd(pos); }
     if (fs_is("pget")) { return zp_plant_pget(); }
+    // ZONA-QUOTA-01: cuota de disco.
+    if (fs_is("dquota")) { return zone_dquota_cmd(pos); }
     return zone_fail(11);
 }

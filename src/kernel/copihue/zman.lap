@@ -16,6 +16,8 @@
 //                                        ella la zona no tiene red
 //   procs=<procesos, 1..NPROC>           2 si falta (SCHED): tope de procesos
 //                                        vivos o zombis de la zona
+//   dquota=<bloques, 1..1024>            sin tope si falta (ZONA-QUOTA-01): cuota
+//                                        de bloques en disco de /zonas/<nombre>
 //
 // Estados (zone_st): defined (creada, nunca arrancada), running (con
 // procesos), exited (el programa terminó solo, o murió por un fallo), halted
@@ -47,6 +49,8 @@ let zm_ipv: i64 = 0;
 // ZONA-PERSIST-01: ranura que zm_ip no cuenta al buscar una IP repetida (la
 // zona misma, al releer su manifiesto guardado), más 1; 0 = ninguna.
 let zm_ipskip: i64 = 0;
+// ZONA-QUOTA-01: cuota de disco de la clave `dquota` (0 si falta).
+let zm_dquota: i64 = 0;
 // Alguna zona tiene un retiro por tope total pendiente (zone_kpend).
 let volatile zm_pend: i64 = 0;
 
@@ -98,6 +102,7 @@ fn zm_slug(c: i64) -> *u8 {
     if (c == ZE_BASECFG) { return "base-protegida"; }
     if (c == ZE_NOFS) { return "sin-fs-v2"; }
     if (c == ZE_PAUTO) { return "autoboot-invalido"; }
+    if (c == ZE_DQBAD) { return "dquota-invalida"; }
     return "?";
 }
 
@@ -142,6 +147,7 @@ fn zm_clear(z: i64) -> i64 {
     zone_ip[z] = 0;
     zone_auto[z] = 0;
     zone_bg[z] = 0;
+    zone_dquota[z] = 0;
     let i = 0;
     while (i < 16) {
         zone_prog[z].b[i] = 0;
@@ -197,6 +203,7 @@ fn zm_key_bit() -> i64 {
     if (zm_key_is("ip")) { return 64; }
     if (zm_key_is("base")) { return 128; }
     if (zm_key_is("procs")) { return 256; }
+    if (zm_key_is("dquota")) { return 512; }
     return 0;
 }
 
@@ -318,6 +325,23 @@ fn zm_ip() -> i64 {
     return 0;
 }
 
+// ZONA-QUOTA-01: el valor de `dquota` en zm_val / zm_vlen a zm_dquota. 0 o
+// ZE_DQBAD.
+fn zm_dq_value() -> i64 {
+    if (zm_vlen < 1 || zm_vlen > 4) { return ZE_DQBAD; }
+    let v = 0;
+    let i = 0;
+    while (i < zm_vlen) {
+        let c = zm_val[i] & 255;
+        if (c < 48 || c > 57) { return ZE_DQBAD; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    if (v < 1 || v > ZONE_DQ_MAX) { return ZE_DQBAD; }
+    zm_dquota = v;
+    return 0;
+}
+
 fn zm_value(bit: i64) -> i64 {
     if (bit == 1) {
         if (zm_vlen > 8 || zone_ident_ok(zm_val) == 0) { return ZE_NAME; }
@@ -364,6 +388,10 @@ fn zm_value(bit: i64) -> i64 {
         zm_procs = v;
         return 0;
     }
+    // ZONA-QUOTA-01: dquota=<1..1024>. Cualquier otra cosa (sin cifras, un '-',
+    // 0, más de 1024, más de 4 cifras) es ZE_DQBAD: un solo código para el valor
+    // malo de esta clave, distinto de los de los demás campos.
+    if (bit == 512) { return zm_dq_value(); }
     // base: una ruta de 1 a 63 bytes; que sea un directorio lo ve zm_mkroot.
     if (zm_vlen < 1 || zm_vlen > 63) { return ZE_BASE; }
     fs_zero(zm_base, 64);
@@ -401,6 +429,7 @@ fn zm_parse(path: *u8) -> i64 {
     zm_cputot = 0;
     zm_procs = 2;
     zm_mask = zone_user_mask();
+    zm_dquota = 0;
     zm_ipv = 0;
     fs_zero(zm_name, 16);
     fs_zero(zm_prog, 16);
@@ -523,6 +552,7 @@ fn zm_fill(slot: i64) -> i64 {
     zone_ip[slot] = zm_ipv;
     zone_bg[slot] = 0;
     zone_auto[slot] = 0;
+    zone_dquota[slot] = zm_dquota;
     let i = 0;
     while (i < 16) {
         zone_prog[slot].b[i] = zm_prog[i];

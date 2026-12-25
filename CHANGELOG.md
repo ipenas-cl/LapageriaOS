@@ -26,6 +26,40 @@ incluido. `kernel.bin` 744613 B, `.bss` 997753 B, fin de imagen `0x5a961e`,
 `stage2.bin` 2521 B: iguales a `a718acf`.
 
 ## 0.8
+ZONA-QUOTA-01, cuota de bloques en disco por zona (estilo `zfs set quota`),
+desde `44cfa71` (PR 88, FS-03 con ZONA-PERSIST-01). Pin de Copihue sin cambios
+(v0.45.34). Formato del disco de FS v2 sin cambios; `kernel.lap` sigue con 62
+`import` (ningún `*_img.lap` nuevo). docs/zonas.md («Cuota de disco»),
+docs/fs.md («Cuota de disco por zona»).
+
+- `zone_dquota` en la tabla de zonas (0 = sin tope). `zone dquota <nombre>
+  <bloques>` (0..1024) y `zone dquota <nombre>` (`usados=<u> cuota=<q|->`),
+  solo desde la zona global. Códigos: 30, 50 (la global), 80
+  `dquota-invalida` (nuevo), 58.
+- Syscall 6 de una zona con cuota: antes de asignar un bloque calcula el uso
+  de `/zonas/<nombre>` (`fs_tree_blocks`, la cuenta de `fs stat`) y el
+  crecimiento de la escritura (`fs_write_delta`: archivo nuevo menos el que
+  reemplaza, más un bloque si el directorio crece). Si pasa: **-122
+  `ZONE_E_DQUOTA`** (código nuevo, distinto de -42 páginas, -13 ruta, -7
+  inexistente y los de E/S del fs), suma `niega` y deja `zone-deny` con `a` =
+  6 y **`b` = 6**; el archivo anterior y el disco no cambian. Una escritura que
+  no crece pasa siempre. La zona global no está sujeta.
+- Manifiestos: clave `dquota=<1..1024>` en `zone create`; en `/etc/zonas`,
+  línea opcional `dquota=` después de `autoboot` (dentro del CRC), escrita
+  solo si hay cuota: un manifiesto de antes carga sin cuota y uno sin cuota se
+  guarda byte a byte igual que antes. Valor malo: 80; una clave extra o
+  repetida sigue siendo 73.
+- Visibilidad: ` dquota=<q>` al final de `zone ls` y ` cuota=<q>` en `fs stat
+  zona <nombre> bloques=<n>` (solo con cuota); `zone show` y `zone save` con
+  `dquota=<q>`.
+- `src/user/fsw.lap` gana el modo `q` (`modo` = `q<s><nombre>`: escribe y
+  relee un archivo de 48 bytes); los modos `n` y `w` no cambian.
+- Prueba: `tests/qemu_zquota_test.sh` (`make qemu-zquota-test`, en `make
+  qemu-test`), 11 `ok`, dos arranques de QEMU sobre el mismo disco.
+  `make qemu-test` completo con UEFI: **373 `ok`**, 0 `FAIL`, 0 `SKIP`.
+  `kernel.bin` 891172 B, `.bss` 1071297 B, fin de imagen `0x5df1e5`,
+  `stage2.bin` 2521 B.
+
 RED-04, candado fino durmiente `LK_NET` para la red concurrente, desde
 `1e23eeb` (PR 87, ZONA-PERSIST-01). Pin de Copihue sin cambios (v0.45.34).
 Sin syscalls nuevas. docs/red.md, «Candado LK_NET», y docs/zonas.md,

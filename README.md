@@ -101,6 +101,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - `zone`: después de soltar `malo`, `gordo` y `hola`, planta `ztest` y crea las zonas `a` (prefijo `za`, 12 páginas) y `b` (prefijo `zb`). `zone exec a ztest` imprime `zone fs ok`, `zone fs denied`, `zone fs denied create`, `zone syscall denied`, `zone syscall flood denied`, `zone quota ok`, `zone quota hold` y `zone escape denied`. El archivo queda como `zan`. Las dos líneas `zone mem` coinciden. `niega=64`, `fuga=5` y `max=12`. Además `zone create` inválidos y una zona de 1 página (`zone fail 6`) sin filtrar memoria (SG-01 parte 1). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-01 (`tests/qemu_zones_test.sh`, en `make qemu-test`): manifiesto, `zone create`/`boot`/`halt`/`list`, tope total de CPU (`cputot`), syscall 32 (`zctl`), códigos 30–59, -13 (ruta fuera de la raíz) y -42 (cuota), y `fs append`. 13 `ok` más (285 en total sobre PIN24). Ver [docs/zonas.md](docs/zonas.md);
 - ZONA-PERSIST-01 (`tests/qemu_zpersist_test.sh`, `make qemu-zpersist-test`, en `make qemu-test`): tres arranques de QEMU sobre el mismo disco. El primero crea pz (cuota, procs, cpu, cputot, máscara, IP, programa), escribe un archivo en su raíz, `zone save` y `zone autoboot pz on`; el segundo la carga sola, la arranca en segundo plano y lee ese archivo, con `zone show` igual al de antes; el tercero, con autoboot en 0, no la arranca. Una zona no lee ni escribe `/etc/zonas` (-13, -7), `base=/etc/zonas` da 77, y cada manifiesto malo da su código (69 a 75, 79, 49 con syscall 23 o 24) sin crear la zona. `zone unsave` con `fs rollback`. Ver [docs/zonas.md](docs/zonas.md);
+- ZONA-QUOTA-01 (`tests/qemu_zquota_test.sh`, `make qemu-zquota-test`, en `make qemu-test`): cuota de bloques en disco por zona (`zone dquota <nombre> <bloques>`, 0 = sin tope). Con cuota 6, fsw (modo `q`) escribe un archivo que entra justo y el siguiente da -122 (`ZONE_E_DQUOTA`) con `niega` y un `zone-deny` `b` = 6, sin tocar el archivo anterior ni el disco (`fs scrub` limpio). `zone save` guarda `dquota=6`; tras reiniciar QEMU sobre el mismo disco la cuota vuelve (`zone ls`, `fs stat`) y se sigue aplicando; subirla o ponerla en 0 deja pasar la escritura. Manifiestos sin `dquota` (los de antes) cargan sin cuota; un valor malo da 80. Ver [docs/zonas.md](docs/zonas.md);
 - SHELL-PREEMPT (`tests/qemu_shellpreempt_test.sh`, en `make qemu-test`): httpd contesta 200 durante `rep` de comandos reales (fs, zone list, ps, disk rd; no spin); dos zonas y el shell escriben el fs a la vez sin corrupción (byte a byte y `fs scrub`); `regs` en 0 tras esperar un candado; `cputot` con el shell ocupado; bordes con un candado tomado (cputot, fallo de anillo 3, `zone halt` de un proceso que espera). Ver [docs/zonas.md](docs/zonas.md);
 - RED-04 (`tests/qemu_red04_test.sh`, `make qemu-red04-test`, en `make qemu-test`): dos zonas con httpd en segundo plano y tráfico del host mientras el shell corre `net ping`, `net arp`, `net|udp|tcp stat`, `udp plant` y un `rep` de red sin `shell busy`; `net`, `net up/down/hold`, `udp|tcp test` y `tcp fault` siguen exclusivos; `lock hold net` hace esperar a las syscalls de red; `zone halt` de una zona que espera `LK_NET` y un zred que lo espera y sale con exit lo dejan libre (`bug=0`, `viejos=0`, `desorden=0`); `net live`, `trace count` y el pcap cuadran. Ver [docs/red.md](docs/red.md);
 - SCHED (`tests/qemu_sched_test.sh`, en `make qemu-test`): httpd en una zona en segundo plano contesta 200 durante `spin 600`; dos procesos CPU-bound avanzan los dos; `cputot` detiene una zona durante `spin`; tabla de procesos llena (-41, 66, -66, 67) y `procs=`; wait bloqueante sin otro proceso listo (y sus bordes). Ver [docs/zonas.md](docs/zonas.md);
@@ -219,6 +220,7 @@ scripts/chksizes.sh           compara la salida de copihue --sizes con lo espera
 tests/mkaxe_test.sh           scripts/mkaxe.sh en el anfitrión (make mkaxe-test)
 tests/qemu_ahci_test.sh       AHCI (CRC de lectura contra gzip, escritura verificada en el anfitrión), nvme none/found y ATA intacto (make qemu-ahci-test)
 tests/qemu_fs03_test.sh       fs diff (+ - M T), fs snap del y fs stat de uso por vivo, snapshots y zonas (make qemu-fs03-test, FS-03)
+tests/qemu_zquota_test.sh     cuota de disco por zona (zone dquota), -122, persistencia y reinicio (make qemu-zquota-test, ZONA-QUOTA-01)
 tests/qemu_ahci_fs_test.sh    disk y fs sobre el disco SATA por blk, elección de backend y fallo limpio (make qemu-ahci-fs-test, HR-03)
 tests/qemu_uefi_blk_test.sh   bajo UEFI (q35, sin IDE) disk y fs por AHCI; exige OVMF (make qemu-uefi-blk-test, HR-03)
 tests/uefi_pe_test.sh         comprobación estática del PE32+ del cargador UEFI (make uefi-pe-test)
@@ -351,6 +353,17 @@ distinto 74, directorio 75, syscall prohibida (23, 24...) 49, sin FS v2 78.
 Prueba: `tests/qemu_zpersist_test.sh` (tres arranques sobre el mismo disco).
 Detalle en `docs/zonas.md` («Persistencia de manifiestos»).
 
+ZONA-QUOTA-01: cuota de bloques en disco por zona, al estilo de `zfs set
+quota`. `zone dquota <nombre> <bloques>` (0 = sin tope; solo la zona global)
+fija el tope del árbol `/zonas/<nombre>`, contado como en `fs stat`. La
+syscall 6 de la zona calcula antes de asignar nada cuánto crecería el árbol y,
+si pasa, devuelve -122 (`ZONE_E_DQUOTA`), suma `niega` y deja `zone-deny` con
+`b` = 6, sin tocar el archivo anterior. La cuota se ve en `zone ls`, `zone
+dquota <nombre>` y `fs stat`, y viaja en el manifiesto (`dquota=`, opcional:
+los de antes cargan sin cuota; un valor malo es 80). Prueba:
+`tests/qemu_zquota_test.sh` (dos arranques sobre el mismo disco). Detalle en
+`docs/zonas.md` («Cuota de disco»).
+
 RED-04: la red tiene su propio candado durmiente, `LK_NET`, y los comandos de
 red ya no son exclusivos con zonas en segundo plano: `net ping`, `net arp`
 (nuevos), `net|udp|tcp stat` y `udp|tcp plant` corren mientras las zonas
@@ -363,7 +376,7 @@ Siguen exclusivos `net`, `net up`, `net down`, `net hold`, `udp test`,
 
 Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en la imagen):
 
-- Cuotas por zona solo de páginas, procesos y CPU. No hay de disco (bloques, E/S), de red (ancho de banda, sockets) ni de sondas de traza.
+- Cuotas por zona de páginas, procesos, CPU y, desde ZONA-QUOTA-01, bloques en disco (solo en la syscall 6; no hay cuota de E/S). No hay de red (ancho de banda, sockets) ni de sondas de traza.
 - La CPU se mide con a lo sumo dos procesos (`zone pair`) y el corte ocurre en el tick del PIT solo en anillo 3: un proceso dentro de una syscall puede pasarse un tick.
 - La tabla de zonas vive en RAM; desde ZONA-PERSIST-01 los manifiestos guardados con `zone save` vuelven al reiniciar (`/etc/zonas`), pero el estado y los contadores no.
 - Hasta 8 zonas, sin zonas anidadas ni migración de procesos entre zonas.
