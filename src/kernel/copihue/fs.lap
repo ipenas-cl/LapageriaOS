@@ -746,10 +746,11 @@ fn fs_gc() -> i64 {
 
 // ---- escritura: sube la cadena de directorios hasta la raíz ----
 
-// fs_dt es el directorio padre (fs_depth) ya modificado. Lo guarda, sube
-// reescribiendo cada ancestro con el hijo nuevo, publica la raíz, libera y
-// cierra con el superbloque.
-fn fs_publish() -> i64 {
+// fs_dt es el directorio padre (fs_depth) ya modificado. Lo guarda y sube
+// reescribiendo cada ancestro con el hijo nuevo hasta una raíz nueva, que
+// queda en s.root (en memoria): todavía no se publica nada. FS-04: `fs mv`
+// sube dos veces (sacar el origen, poner el destino) antes de un solo commit.
+fn fs_climb() -> i64 {
     let s: *FsSuper = fs_sb(fs_super);
     let ino = fs_dir_store();
     if (ino < 0) { return 0 - ino; }
@@ -766,6 +767,13 @@ fn fs_publish() -> i64 {
         d = d - 1;
     }
     s.root = ino as u32;
+    return 0;
+}
+
+// Sube (fs_climb), libera lo que quedó sin dueño y cierra con el superbloque.
+fn fs_publish() -> i64 {
+    let r = fs_climb();
+    if (r != 0) { return r; }
     fs_gc();
     return fs_commit();
 }
@@ -2023,4 +2031,310 @@ fn fs_write_delta(path: *u8, len: i64) -> i64 {
     if (fs_reach_one(e.ino) != 0) { return 8; }
     fs_delta = add - fs_nreach;
     return 0;
+}
+
+// ---- FS-04: fs cp, fs mv ----
+// docs/fs.md «Copiar y mover (FS-04)». Las dos operaciones validan todo en
+// el árbol vivo sin escribir nada y recién después asignan bloques. Un error
+// a mitad de camino (disco lleno) no publica: el superbloque en el disco no
+// cambia, los bloques escritos siguen libres en su bitmap y la próxima
+// operación vuelve a montar. Un código por causa (regla sshhole):
+//   21 22 23  el origen es "/", /zonas o /zonas/<nombre>, o trae "", "." o ".."
+//   31 32 33  lo mismo para el destino
+//   30 / 40   origen / destino con un nombre que el fs no acepta (byte raro,
+//             más de 15 bytes, más de 8 niveles)
+//   7         el origen no existe (o falta un directorio de su camino)
+//   41 / 42   el padre del destino no existe / el camino del destino pasa
+//             por un archivo
+//   34 / 35   cp: el origen es un directorio / el destino es un directorio
+//   36 / 37   mv: archivo sobre un directorio / directorio sobre un archivo
+//   14        mv: el destino es un directorio que no está vacío
+//   38        mv: un directorio dentro de sí mismo o de su propio subárbol
+//   43        el directorio del destino ya tiene 64 entradas
+//   44        no cabe en la cuota de disco de la zona del destino
+//   6         el disco no tiene bloques libres
+//   1..5, 8, 12  disco, CRC, estructura rota, disco v1 (los de siempre)
+
+let fs_cm_kind: i64;
+let fs_cm_ino: i64;
+let fs_cm_size: i64;
+let fs_cm_didx: i64;
+let fs_cm_dkind: i64;
+let fs_cm_dino: i64;
+let fs_cm_a: [u8; 64];
+let fs_cm_b: [u8; 64];
+let fs_zqn: [u8; 16];
+let fs_zqn2: [u8; 16];
+let fs_zqp: [u8; 80];
+
+// Rutas protegidas del origen (21..23) y del destino (31..33), antes de
+// mirar el disco. Las mismas que rechaza `fs rm -r` (fs_rm_guard).
+fn fs_cm_guard(src: *u8, dst: *u8) -> i64 {
+    let g = fs_rm_guard(src);
+    if (g != 0) { return 20 + g; }
+    g = fs_rm_guard(dst);
+    if (g != 0) { return 30 + g; }
+    return 0;
+}
+
+// Busca `src` desde fs_rootsel: 0 y deja tipo, inodo y tamaño en fs_cm_*,
+// o 30, 7 o el código de leer.
+fn fs_cm_src(src: *u8) -> i64 {
+    let r = fs_walk(src);
+    if (r == 11) { return 30; }
+    if (r == 7 || r == 13) { return 7; }
+    if (r != 0) { return r; }
+    let idx = fs_dt_find(fs_leaf);
+    if (idx < 0) { return 7; }
+    let e: *FsDe = fs_de(fs_dt, idx);
+    fs_cm_kind = e.kind;
+    fs_cm_ino = e.ino;
+    fs_cm_size = e.size;
+    return 0;
+}
+
+// Recorre hasta el padre de `dst` desde fs_rootsel: deja el padre en fs_dt,
+// el nombre en fs_leaf y, si ya existe, su índice, tipo e inodo (fs_cm_didx
+// -1 si no). 0, 40, 41, 42 o el código de leer.
+fn fs_cm_dst(dst: *u8) -> i64 {
+    let r = fs_walk(dst);
+    if (r == 11) { return 40; }
+    if (r == 7) { return 41; }
+    if (r == 13) { return 42; }
+    if (r != 0) { return r; }
+    fs_cm_didx = fs_dt_find(fs_leaf);
+    fs_cm_dkind = 0;
+    fs_cm_dino = 0;
+    if (fs_cm_didx >= 0) {
+        let e: *FsDe = fs_de(fs_dt, fs_cm_didx);
+        fs_cm_dkind = e.kind;
+        fs_cm_dino = e.ino;
+    }
+    return 0;
+}
+
+// Copia `path` a out sin la '/' inicial ni la final. Devuelve el largo.
+fn fs_cm_norm(path: *u8, out: *u8) -> i64 {
+    fs_zero(out, 64);
+    let p = 0;
+    if ((path[0] & 255) == 47) { p = 1; }
+    let n = 0;
+    while ((path[p] & 255) != 0 && n < 63) {
+        out[n] = path[p];
+        n = n + 1;
+        p = p + 1;
+    }
+    if (n > 0 && (out[n - 1] & 255) == 47) {
+        n = n - 1;
+        out[n] = 0;
+    }
+    return n;
+}
+
+// Cómo se relacionan dos rutas ya aceptadas por fs_cm_guard: 1 son la misma,
+// 2 `dst` está dentro de `src` (src es un prefijo seguido de '/'), 3 tienen
+// el mismo padre, 0 nada de eso. Por nombre, no por inodo: con
+// copy-on-write un clon (fs_clone_dir) no arma ciclos.
+fn fs_cm_rel(src: *u8, dst: *u8) -> i64 {
+    let na = fs_cm_norm(src, fs_cm_a);
+    let nb = fs_cm_norm(dst, fs_cm_b);
+    let i = 0;
+    while (i < na && i < nb && (fs_cm_a[i] & 255) == (fs_cm_b[i] & 255)) { i = i + 1; }
+    if (i == na && i == nb) { return 1; }
+    if (i == na && (fs_cm_b[na] & 255) == 47) { return 2; }
+    // Mismo padre: lo que sigue al prefijo común no trae '/' en ninguna de
+    // las dos, y el prefijo termina en '/' (o es vacío).
+    if (i > 0 && (fs_cm_a[i - 1] & 255) != 47) {
+        while (i > 0 && (fs_cm_a[i - 1] & 255) != 47) { i = i - 1; }
+    }
+    let j = i;
+    while (j < na) {
+        if ((fs_cm_a[j] & 255) == 47) { return 0; }
+        j = j + 1;
+    }
+    j = i;
+    while (j < nb) {
+        if ((fs_cm_b[j] & 255) == 47) { return 0; }
+        j = j + 1;
+    }
+    return 3;
+}
+
+// 1 si `path` cae dentro del árbol de una zona (/zonas/<nombre>/...: tres
+// componentes o más) y deja <nombre> en out; 0 si no.
+fn fs_zone_of(path: *u8, out: *u8) -> i64 {
+    fs_zero(out, 16);
+    if (fs_path_kind(path) != 0) { return 0; }
+    if (fs_pk_z == 0 || fs_pk_n < 3) { return 0; }
+    let p = 6;
+    if ((path[0] & 255) == 47) { p = 7; }
+    let n = 0;
+    while ((path[p] & 255) != 0 && (path[p] & 255) != 47) {
+        if (n >= 15) { return 0; }
+        out[n] = path[p];
+        n = n + 1;
+        p = p + 1;
+    }
+    return 1;
+}
+
+// La zona viva con cuota de disco llamada `name`, o 0.
+fn fs_zq_idx(name: *u8) -> i64 {
+    let z = zone_by_name(name);
+    if (z > 0 && zone_dquota[z] > 0) { return z; }
+    return 0;
+}
+
+// Bloques del árbol /zonas/<name> (fs_tree_blocks), o -(código).
+fn fs_zq_used(name: *u8) -> i64 {
+    fs_zero(fs_zqp, 80);
+    fs_copy(fs_zqp, "/zonas/", 7);
+    let i = 0;
+    while (i < 15 && (name[i] & 255) != 0) {
+        fs_zqp[7 + i] = name[i];
+        i = i + 1;
+    }
+    return fs_tree_blocks(fs_zqp);
+}
+
+// `fs cp <origen> <destino>`: copia un archivo (con bloques directos o con
+// indirecto) leyendo cada bloque con su CRC y escribiendo bloques nuevos; el
+// origen, sus bloques y los snapshots no se tocan. Un `destino` que ya es un
+// archivo se reemplaza en el mismo commit (copy-on-write: la entrada pasa al
+// inodo nuevo y fs_gc libera el viejo si nadie más lo usa). Cambiar después
+// la copia o el origen no afecta al otro: no comparten ni un bloque.
+fn fs_cp(src: *u8, dst: *u8) -> i64 {
+    let r = fs_cm_guard(src, dst);
+    if (r != 0) { return r; }
+    r = fs_open();
+    if (r != 0) { return r; }
+    r = fs_cm_src(src);
+    if (r != 0) { return r; }
+    if (fs_cm_kind != 1) { return 34; }
+    let len = fs_read_ino(fs_cm_ino, fs_big, 73728);
+    if (len < 0) { return 0 - len; }
+    r = fs_cm_dst(dst);
+    if (r != 0) { return r; }
+    if (fs_cm_didx >= 0 && fs_cm_dkind != 1) { return 35; }
+    if (fs_cm_didx < 0 && fs_dn >= 64) { return 43; }
+    // Cuota de la zona del destino (ZONA-QUOTA-01), con la misma cuenta que
+    // la syscall 6: antes de asignar un solo bloque.
+    if (fs_zone_of(dst, fs_zqn) != 0) {
+        let z = fs_zq_idx(fs_zqn);
+        if (z > 0) {
+            r = fs_write_delta(dst, len);
+            if (r != 0) { return r; }
+            let d = fs_delta;
+            if (d > 0) {
+                let u = fs_zq_used(fs_zqn);
+                if (u < 0) { return 0 - u; }
+                if (u + d > zone_dquota[z]) { return 44; }
+            }
+            r = fs_open();
+            if (r != 0) { return r; }
+            r = fs_cm_dst(dst);
+            if (r != 0) { return r; }
+        }
+    }
+    let ino = fs_file_store(fs_big, len);
+    if (ino < 0) { return 0 - ino; }
+    if (fs_cm_didx >= 0) {
+        let e: *FsDe = fs_de(fs_dt, fs_cm_didx);
+        e.ino = ino as u32;
+        e.size = len as u32;
+    } else {
+        fs_dt_add(fs_leaf, 1, ino, len);
+    }
+    return fs_publish();
+}
+
+// `fs mv <origen> <destino>`: mueve o renombra un archivo o un directorio
+// (con todo lo de abajo), también entre directorios distintos, sin copiar
+// datos: la entrada nueva apunta al mismo inodo. Dos subidas (fs_climb):
+// sacar el origen de su padre y, en ese árbol intermedio, poner la entrada en
+// el padre del destino; después un solo fs_gc y un solo commit del
+// superbloque. Hasta ese commit el disco sigue con el árbol de antes: o se ve
+// el movimiento entero o nada. Un destino que existe se pisa solo si es del
+// mismo tipo, y si es un directorio, vacío. Mover algo sobre sí mismo no hace
+// nada (0).
+fn fs_mv(src: *u8, dst: *u8) -> i64 {
+    let r = fs_cm_guard(src, dst);
+    if (r != 0) { return r; }
+    r = fs_open();
+    if (r != 0) { return r; }
+    r = fs_cm_src(src);
+    if (r != 0) { return r; }
+    let sk = fs_cm_kind;
+    let si = fs_cm_ino;
+    let ss = fs_cm_size;
+    let rel = fs_cm_rel(src, dst);
+    if (rel == 1) { return 0; }
+    if (rel == 2 && sk == 2) { return 38; }
+    r = fs_cm_dst(dst);
+    if (r != 0) { return r; }
+    let didx = fs_cm_didx;
+    let ddn = fs_dn;
+    if (didx >= 0) {
+        if (sk == 1 && fs_cm_dkind == 2) { return 36; }
+        if (sk == 2 && fs_cm_dkind == 1) { return 37; }
+        if (sk == 2) {
+            r = fs_ino_load(fs_cm_dino);
+            if (r != 0) { return r; }
+            let h: *FsIno = fs_ip(fs_ib);
+            if (h.size != 0) { return 14; }
+        }
+    } else {
+        // En el mismo directorio sacar el origen deja el lugar.
+        if (ddn >= 64 && rel != 3) { return 43; }
+    }
+    // Cuota de la zona del destino si el origen viene de afuera de esa zona:
+    // suma todo lo que alcanza el origen (una cota: lo que ya comparte con la
+    // zona se cuenta igual), más un bloque si el directorio crece, menos lo
+    // del destino que se pisa. Dentro de la misma zona no se cuenta.
+    if (fs_zone_of(dst, fs_zqn) != 0) {
+        let z = fs_zq_idx(fs_zqn);
+        let same = 0;
+        if (fs_zone_of(src, fs_zqn2) != 0 && fs_name_eq(fs_zqn2, fs_zqn, 16) != 0) { same = 1; }
+        if (z > 0 && same == 0) {
+            if (fs_reach_one(si) != 0) { return 8; }
+            let d = fs_nreach;
+            if (didx >= 0) {
+                if (fs_reach_one(fs_cm_dino) != 0) { return 8; }
+                d = d - fs_nreach;
+            } else {
+                if ((ddn * 32) % 512 == 0) { d = d + 1; }
+            }
+            if (d > 0) {
+                let u = fs_zq_used(fs_zqn);
+                if (u < 0) { return 0 - u; }
+                if (u + d > zone_dquota[z]) { return 44; }
+            }
+        }
+    }
+    // 1. Saca el origen de su padre y sube hasta una raíz intermedia.
+    r = fs_open();
+    if (r != 0) { return r; }
+    r = fs_walk(src);
+    if (r != 0) { return r; }
+    let idx = fs_dt_find(fs_leaf);
+    if (idx < 0) { return 7; }
+    fs_dt_del(idx);
+    r = fs_climb();
+    if (r != 0) { return r; }
+    let s: *FsSuper = fs_sb(fs_super);
+    fs_rootsel = s.root;
+    // 2. Pone la entrada en el padre del destino, en el árbol intermedio.
+    r = fs_cm_dst(dst);
+    if (r != 0) { return r; }
+    if (fs_cm_didx >= 0) {
+        let e: *FsDe = fs_de(fs_dt, fs_cm_didx);
+        e.kind = sk as u32;
+        e.ino = si as u32;
+        e.size = ss as u32;
+    } else {
+        if (fs_dn >= 64) { return 43; }
+        fs_dt_add(fs_leaf, sk, si, ss);
+    }
+    // 3. Un solo commit.
+    return fs_publish();
 }

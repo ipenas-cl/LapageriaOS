@@ -140,6 +140,9 @@ superbloque, y solo cuando ya hay una copia más nueva.
 | `fs_diff(a, b)` | imprime las diferencias entre dos raíces (snapshot o `live`; ver [Diff](#diff-fs-diff)) |
 | `fs_usage()` | imprime el uso del disco (`fs stat` sin ruta; ver [Uso](#uso-fs-stat-sin-ruta)) |
 | `fs_remove_tree(ruta)` | saca un archivo o un directorio con todo lo de abajo |
+| `fs_cp(origen, destino)` | FS-04: copia un archivo (bloques nuevos, un commit); reemplaza un destino archivo. Ver [Copiar y mover](#copiar-y-mover-fs-04) |
+| `fs_mv(origen, destino)` | FS-04: mueve o renombra un archivo o un directorio en un solo commit, sin copiar datos |
+| `fs_climb()` | la mitad de `fs_publish`: reescribe la cadena de directorios hasta una raíz nueva en memoria, sin `fs_gc` ni commit |
 | `fs_clone_dir(origen, destino)` | `destino` (que no existe) nace como entrada nueva que apunta al inodo del directorio `origen`: un clon sin copiar datos. Vale por el copy-on-write de arriba (cambiar uno arma bloques nuevos; el otro ve los viejos) y porque `fs_remove`/`fs_remove_tree` solo desenlazan y `fs_gc` libera por alcanzabilidad. 0, 7, 13 si `origen` no es directorio, 11 si es la raíz o `destino` existe, 6. Raíz de una zona con `base=` (ZONAS-01, [zonas.md](zonas.md)) |
 | `fs_migrate` | pasa un disco versión 1 a versión 2 en el sitio |
 | `fs_scrub` | recorre todo y verifica cada CRC (abajo) |
@@ -152,7 +155,8 @@ entradas, o 8 snapshots), 7 no está (o falta un directorio intermedio),
 11 nombre malo o repetido, 12 disco versión vieja (`fs old version`),
 13 es un directorio cuando se esperaba un archivo o al revés,
 14 directorio no vacío, 16 y 17 el snapshot A o B de `fs diff` no existe, 18 árbol de más de 32
-niveles para `fs diff`.
+niveles para `fs diff`. `fs cp` y `fs mv` tienen su propia tabla, un código por
+causa (21 a 23, 30 a 38, 40 a 44; ver [Copiar y mover](#copiar-y-mover-fs-04)).
 
 ## Shell
 
@@ -169,6 +173,8 @@ Las rutas van con `/`; `fs write /a/b/f hola`.
 | `fs ls [ruta]` | `fs file <nombre>` o `fs dir <nombre>`, uno por línea, en el orden de creación. Sin ruta: la raíz |
 | `fs rm <ruta>` | archivo o directorio vacío. `fs rm ok`. Igual que con `-r`, se niega a borrar `/`, `/zonas` y `/zonas/<nombre>` aunque estén vacías (`fs rm refused: raiz del sistema`, `raiz de zona`) |
 | `fs rm -r <ruta>` | borrado recursivo: la carpeta con sus subcarpetas y archivos (o un archivo). `fs rm -r ok`. Libera lo que nadie más usa; lo que un snapshot todavía apunta se queda. `-r` solo es la opción si le sigue una ruta; `/`, `/zonas`, `/zonas/<nombre>` y rutas con `.`, `..` o componentes vacíos se rechazan sin tocar el disco (`fs rm -r refused: raiz del sistema`, `raiz de zona`, `ruta con componente vacio, . o ..`) |
+| `fs cp <origen> <destino>` | FS-04: copia un archivo (también con indirecto). `fs cp ok`; reemplaza un destino archivo; `fs cp fail <código> <motivo>` (ver [Copiar y mover](#copiar-y-mover-fs-04)) |
+| `fs mv <origen> <destino>` | FS-04: mueve o renombra un archivo o un directorio, también entre directorios, en un solo commit. `fs mv ok`; `fs mv fail <código> <motivo>` |
 | `fs snap rm <nombre>` | borra el snapshot y libera los bloques que solo él usaba. `fs snap rm ok`; 7 si no existe. `rm`, `del` y `live` están reservados: no se puede crear un snapshot con esos nombres (11) |
 | `fs snap del <nombre>` | lo mismo que `fs snap rm`: `fs snap del ok`; 7 si no existe; 11 sin nombre o con algo más después (`fs snap rm` sin nombre sigue dando 7) |
 | `fs diff <A> [B]` | diferencias entre el snapshot A y el B (o el árbol vivo si falta B o es `live`). Ver [Diff](#diff-fs-diff) |
@@ -347,12 +353,110 @@ El fs pone dos cuentas que solo leen (`fs.lap`):
   bloque (cada 16 entradas). Los directorios de la cadena hasta la raíz se
   reescriben con el mismo tamaño y no suman.
 
+Desde FS-04, `fs cp` y `fs mv` del shell hacia `/zonas/<nombre>/...` también
+miran la cuota de esa zona antes de asignar nada (código 44; ver [Copiar y
+mover](#copiar-y-mover-fs-04)). `fs write` y `fs append` del shell siguen sin
+mirarla.
+
 La syscall 6 de una zona con cuota llama a las dos **antes** de
 `fs_write`: si no cabe devuelve -122 (`ZONE_E_DQUOTA`) sin haber asignado
 nada, así que el archivo de antes sigue igual y `fs scrub` sale limpio. Si la
 cuenta misma falla da el código de fs que daría la escritura (-7 sin el
 directorio, -8 algo roto, -5 E/S...), nunca -122. Los snapshots no cuentan
 para la cuota.
+
+## Copiar y mover (FS-04)
+
+`fs cp <origen> <destino>` y `fs mv <origen> <destino>` (`fs_cp`, `fs_mv`
+en `fs.lap`). Las dos validan todo en el árbol vivo **sin escribir nada** y
+recién después asignan bloques; el disco cambia en **un solo commit** del
+superbloque (la generación sube exactamente 1). Si algo falla a mitad de
+camino (disco lleno), no se publica: el superbloque del disco queda igual,
+los bloques que se alcanzaron a escribir siguen libres en su bitmap y la
+operación siguiente vuelve a montar. No queda árbol a medias ni bloques
+filtrados (`fs scrub` da la misma cuenta y `huerfanos=0`).
+
+**`fs cp`** copia un archivo regular, con bloques directos o con indirecto
+(hasta 72 KiB): lee cada bloque del origen con su CRC (`fs_read_ino`) y escribe
+bloques nuevos con un inodo nuevo (`fs_file_store`), como `fs write`. El
+origen, sus bloques y los snapshots no se tocan, y la copia no comparte ni
+un bloque con el origen: cambiar uno no cambia al otro. Si `destino` ya es un
+archivo, la entrada pasa al inodo nuevo en el mismo commit y `fs_gc` libera el
+viejo si nadie más lo usa (un snapshot lo sigue viendo). No copia directorios.
+
+**`fs mv`** mueve o renombra un archivo o un directorio con todo lo de abajo,
+también entre directorios distintos, **sin copiar datos**: la entrada nueva
+apunta al mismo inodo. Hace dos subidas con `fs_climb` (la mitad de
+`fs_publish` que reescribe la cadena de directorios hasta una raíz nueva sin
+publicarla): primero saca el origen de su padre; después, en ese árbol
+intermedio, pone la entrada en el padre del destino. Recién ahí corre un solo
+`fs_gc` (que suelta los directorios intermedios) y un solo `fs_commit`. Hasta
+ese commit el disco tiene el árbol de antes: se ve el movimiento entero o
+nada. Un destino que existe se pisa solo si es del mismo tipo (archivo sobre
+archivo; directorio sobre directorio **vacío**). Mover algo sobre sí mismo
+(`fs mv /a /a`, también `/a/`) no hace nada y da ok. Mover un directorio
+dentro de sí mismo o de su subárbol (`fs mv /a /a/b`) se rechaza mirando los
+nombres: con copy-on-write un clon (`fs_clone_dir`) apunta a un inodo que no
+cambia, así que no hay ciclos que buscar por inodo. Renombrar dentro de un
+directorio lleno (64 entradas) entra, porque sacar el origen deja el lugar.
+La entrada movida va al final del directorio destino.
+
+**Cuota de zona.** Si el destino cae en `/zonas/<nombre>/...` y la zona viva
+de ese nombre tiene `dquota`, se cuenta antes de asignar nada (como la syscall
+6): `fs cp` con `fs_write_delta`; `fs mv` desde afuera de esa zona suma todo
+lo que alcanza el origen (una cota: lo que ya comparte con la zona se cuenta
+igual), más un bloque si el directorio crece, menos lo del destino que se
+pisa. Un `fs mv` dentro de la misma zona no se cuenta. Si no cabe: 44, sin
+publicar.
+
+Salida: `fs cp ok`, `fs mv ok`; un error, `fs cp fail <código> <motivo>` (o
+`fs mv fail ...`), con un código y un motivo por causa (regla `sshhole`); el
+12 sale como `fs old version`. Las rutas protegidas son las mismas que
+rechaza `fs rm -r` (`fs_rm_guard`), y se miran antes de tocar el disco.
+
+| Código | Motivo | Causa |
+|---|---|---|
+| 11 | `argumentos` | falta el origen o el destino, sobra un argumento, o una ruta de más de 63 bytes |
+| 21 | `origen-raiz` | el origen es `/` |
+| 22 | `origen-zona` | el origen es `/zonas` o `/zonas/<nombre>` |
+| 23 | `origen-componente` | el origen trae un componente vacío (`a//b`), `.` o `..` |
+| 30 | `origen-nombre` | el origen tiene un nombre que el fs no acepta (más de 15 bytes, bytes raros, más de 8 niveles) |
+| 7 | `origen-inexistente` | el origen no existe (o falta un directorio de su camino, o su camino pasa por un archivo) |
+| 31 | `destino-raiz` | el destino es `/` |
+| 32 | `destino-zona` | el destino es `/zonas` o `/zonas/<nombre>` |
+| 33 | `destino-componente` | el destino trae un componente vacío, `.` o `..` |
+| 40 | `destino-nombre` | el destino tiene un nombre que el fs no acepta |
+| 41 | `destino-sin-padre` | el directorio padre del destino no existe |
+| 42 | `destino-padre-archivo` | el camino del destino pasa por un archivo (`fs cp /a/f /a/f/x`) |
+| 34 | `origen-directorio` | `fs cp`: el origen es un directorio |
+| 35 | `destino-directorio` | `fs cp`: el destino ya existe y es un directorio |
+| 36 | `archivo-sobre-directorio` | `fs mv`: un archivo sobre un directorio que existe |
+| 37 | `directorio-sobre-archivo` | `fs mv`: un directorio sobre un archivo que existe |
+| 14 | `directorio-no-vacio` | `fs mv`: el destino es un directorio que no está vacío |
+| 38 | `dentro-de-si-mismo` | `fs mv`: un directorio dentro de sí mismo o de su propio subárbol |
+| 43 | `directorio-lleno` | el directorio del destino ya tiene 64 entradas |
+| 44 | `cuota-de-zona` | no cabe en la cuota de disco de la zona del destino |
+| 6 | `sin-espacio` | el disco no tiene bloques libres |
+| 5 | `crc` | un bloque con CRC, magic o número malo |
+| 8 | `fs-roto` | superbloque, inodo o directorio malo |
+| 1..4 | `disco` | errores de ATA y de `blk` |
+
+## Borrado recursivo (`fs rm -r`)
+
+`fs_remove_tree` (FS-03, revisado en FS-04 sin cambios de código) primero
+mira la ruta sin tocar el disco (`fs_rm_guard`): `/` o ruta vacía es 21
+(`fs rm -r refused: raiz del sistema`), `/zonas` y `/zonas/<nombre>` 22 (`raiz
+de zona`), un componente vacío, `.` o `..` 23 (`ruta con componente vacio, .
+o ..`); 24 y 25 los usa `zone rm`. Una ruta que no existe es 7 (`fs fail 7`).
+Si pasa, saca la entrada de su padre y publica (`fs_publish`): un solo
+commit. Lo de abajo no se recorre para borrarlo: queda sin dueño y `fs_gc`
+pone en cero el bit de cada bloque que ya no alcanza ni la raíz viva ni
+ningún snapshot. Lo que un snapshot todavía apunta se queda, intacto. El
+barrido de alcanzabilidad (`fs_reach_run`) no asigna memoria: usa el mapa
+`fs_reach` (128 bytes) y la pila fija `fs_stk` de 1100 entradas en `.bss`;
+cada bloque entra a la pila una sola vez (lo marca antes), así que con el
+tope de 1024 bloques no se llena, y si se llenara cuenta un bloque malo y
+`fs_gc` no libera nada. Si el barrido encuentra algo roto no libera nada.
 
 ## Qué no hace
 
@@ -362,6 +466,9 @@ para la cuota.
   que escriban a la vez entran al fs por syscall uno tras otro, sin
   reentrar (un cambio de proceso no ocurre dentro de la syscall).
 - No guarda fechas, permisos ni nombres de más de 15 bytes.
+- `fs cp` no copia directorios (no hay `cp -r`: 34) y `fs mv` no pisa un
+  directorio con contenido (14). La cuota de `fs mv` hacia una zona es una
+  cota: cuenta todo lo que alcanza el origen aunque parte ya esté en la zona.
 - `fs snap rm` (o `del`) y `fs rm -r` liberan por alcanzabilidad (`fs_gc`): si el
   barrido encuentra un bloque malo no libera nada y el espacio se filtra
   hasta que el disco se repare. `fs rm -r` rechaza `/`, `/zonas` y la raíz de
@@ -433,3 +540,35 @@ afuera da `fs fail 5` en `fs diff`, y un bloque en uso marcado libre, `fs fail
 8` en `fs stat`. Cada `fs stat` cuadra con el bitmap y con `fs scrub`.
 `tests/qemu_shellpreempt_test.sh` comprueba además que `fs diff` y `fs stat`
 corren con una zona en segundo plano y `fs snap del` no.
+
+## Prueba FS-04 (cp, mv, rm -r)
+
+`make qemu-fs04-test` (también dentro de `make qemu-test`) corre
+`tests/qemu_fs04_test.sh`. La generación publicada se lee del `data.img`
+desde el host (offset 8 de los LBA 4 y 6) con `dd` y `od`, para comprobar que
+cada operación es un solo commit y que un rechazo no publica nada.
+
+- `fs cp`: un archivo chico (+3 bloques: inodo, dato y el primer bloque de un
+  directorio vacío) y uno de 14 KiB con indirecto (`fs bigw`, +30: 28 datos,
+  indirecto e inodo) con el mismo CRC al leer (`fs bigr`), inodo y primer
+  bloque propios (`fs stat`); cambiar la copia o el origen no toca al otro y
+  los snapshots siguen viendo lo de antes (`fs diff` exacto, `fs snap <n>
+  <ruta>`, `fs rollback`). Un destino archivo se reemplaza y el viejo se
+  libera. Los 14 rechazos (7, 34, 35, 41, 42, 21, 22, 23, 31, 32, 33, 30, 40,
+  11), 43 con un directorio de 64 entradas (renombrar adentro sí entra) y 6
+  con el disco lleno: ninguno publica y el scrub no cambia.
+- `fs mv`: un archivo entre subdirectorios (mismo inodo, +1), un directorio
+  con un archivo de 12 KiB a otro subdirectorio con un snapshot encima (+4: raíz
+  y directorio nuevos; `fs diff` da exactamente los `-` y `+` del movimiento y
+  el snapshot sigue leyendo lo viejo), un renombre y un directorio vacío
+  pisado: un commit cada uno. Rechazos 21, 38 (tres formas), 36, 37, 14, 7, 41,
+  42, 22, 31, 32, 23, 33, 30, 40 y 11 sin publicar; `fs mv /a /a` no hace nada.
+  Todo sigue igual tras reiniciar QEMU.
+- `fs rm -r` con un snapshot tomado antes: libera exactamente los 6 bloques
+  que el árbol vivo no compartía, `solo_snaps` queda en 52 (el árbol de 50 y la
+  raíz del snapshot), el snapshot está intacto (`fs diff`, `fs snap`, `fs
+  rollback` con el patrón de 20 KiB) y, borrado el snapshot, el scrub vuelve a
+  la cuenta de antes. `/`, `/zonas`, `/zonas/<nombre>`, `..` y rutas
+  inexistentes se rechazan sin publicar.
+- Cuota de zona: `fs cp` y `fs mv` hacia una zona con `dquota=4` dan 44 si no
+  caben; dentro de la zona y hacia afuera pasan; con más cuota, entra.
