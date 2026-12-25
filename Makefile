@@ -186,6 +186,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/hh.lap \
                      $(KERNEL_SRC)/copihue/vm.lap \
                      $(KERNEL_SRC)/copihue/idt.lap \
+                     $(KERNEL_SRC)/copihue/apic.lap \
                      $(KERNEL_SRC)/copihue/ata.lap \
                      $(KERNEL_SRC)/copihue/blk.lap \
                      $(KERNEL_SRC)/copihue/fs.lap \

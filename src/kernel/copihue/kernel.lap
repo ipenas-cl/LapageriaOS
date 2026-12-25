@@ -20,6 +20,7 @@ import "nx.lap";
 import "hh.lap";
 import "vm.lap";
 import "idt.lap";
+import "apic.lap";
 import "ata.lap";
 import "blk.lap";
 import "fs.lap";
@@ -80,6 +81,9 @@ fn kmain() -> i64 {
     puts("timer: ticks=");
     put_int(ticks);
     puts("\n");
+    // APIC-01: LAPIC y su timer calibrado contra el PIT (apic.lap). El PIT y
+    // el 8259 siguen igual.
+    apic_init();
     // ZONA-PERSIST-01: zonas guardadas en /etc/zonas (zpersist.lap).
     zp_autoload();
     shell_run();
