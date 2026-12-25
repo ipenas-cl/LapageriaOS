@@ -1,0 +1,611 @@
+// FS-05: `fs send <snap> <ruta>` y `fs recv <ruta> <snap>`, al estilo de
+// `zfs send | zfs recv`, sobre FS v2 (fs.lap). El formato del flujo, el orden
+// de las comprobaciones y la tabla de códigos están en docs/fs.md
+// («Send y recv (FS-05)»).
+//
+// Flujo (little-endian, sin alinear):
+//   0   4  magic "LFS5" (4C 46 53 35)
+//   4   4  versión (1)
+//   8   4  flags (0)
+//   12  4  cantidad de registros (nodos, con la raíz), 1..1024
+//   16  4  largo del payload en bytes
+//   20  4  generación del snapshot de origen
+//   24 12  nombre del snapshot de origen, con ceros al final
+//   36  4  CRC32 IEEE de los bytes 0..35 (la cabecera)
+//   40  .. payload: los registros en preorden
+//   fin 4  CRC32 IEEE de todo lo anterior (cabecera + payload), de punta a punta
+// Registro: tipo (1 byte: 1 archivo, 2 directorio), largo del nombre (1 byte,
+// 0 solo en la raíz), el nombre, y un u32: el tamaño de un archivo (y después
+// sus bytes) o la cantidad de entradas de un directorio (y después sus hijos).
+//
+// Todo pasa por fs_big (72 KiB, el tope de un archivo FS v2): `send` arma ahí
+// el flujo y lo escribe con fs_write (un commit); `recv` lo lee ahí, lo valida
+// entero (cabecera, versión, largo, CRC de punta a punta, estructura y bloques
+// que necesita) sin asignar nada, y recién después escribe el árbol en
+// bloques libres y lo publica como snapshot en un solo fs_commit. Un error a
+// mitad de camino recarga el superbloque (fs_reload): los bloques escritos
+// siguen libres en el bitmap del disco y no queda nada huérfano.
+//
+// Sin arreglos locales indexados (ver put_hex en console.lap): todo en .bss.
+
+const SR_HDR = 40;
+const SR_VER = 1;
+const SR_MAX = 73728;
+const SR_MAXREC = 1024;
+const SR_DEPTH = 32;
+
+let sr_ino: [i64; 33];
+let sr_ix: [i64; 33];
+let sr_start: [i64; 33];
+let sr_left: [i64; 33];
+let sr_nent: [i64; 33];
+let sr_lvname: [u8; 528];
+let sr_e: [u8; 32768];
+let sr_en: i64;
+let sr_len: i64;
+let sr_nrec: i64;
+let sr_need: i64;
+let sr_root: i64;
+let sr_pidx: i64;
+let sr_nm: [u8; 16];
+let sr_rk: i64;
+let sr_rv: i64;
+let sr_rnl: i64;
+let sr_rdata: i64;
+// `fs rvfault <n>`: el próximo `fs recv` simula que el disco se llena en la
+// asignación n de la reconstrucción (fs_fault en fs_alloc). Solo para pruebas.
+let sr_fault: i64;
+
+fn sr_get32(p: *u8, off: i64) -> i64 {
+    let v = p[off] & 255;
+    v = v | ((p[off + 1] & 255) << 8);
+    v = v | ((p[off + 2] & 255) << 16);
+    v = v | ((p[off + 3] & 255) << 24);
+    return v & 0xFFFFFFFF;
+}
+
+fn sr_put32(p: *u8, off: i64, v: i64) -> i64 {
+    p[off] = (v & 255) as u8;
+    p[off + 1] = ((v >> 8) & 255) as u8;
+    p[off + 2] = ((v >> 16) & 255) as u8;
+    p[off + 3] = ((v >> 24) & 255) as u8;
+    return 0;
+}
+
+// Nombre de snapshot: 1 a 11 bytes imprimibles (33..126).
+fn sr_snapname_ok(name: *u8) -> i64 {
+    let i = 0;
+    while (i < 64 && (name[i] & 255) != 0) {
+        let c = name[i] & 255;
+        if (c < 33 || c > 126) { return 0; }
+        i = i + 1;
+    }
+    if (i == 0 || i > 11) { return 0; }
+    return 1;
+}
+
+fn sr_streq(a: *u8, b: *u8) -> i64 {
+    let i = 0;
+    while (1) {
+        let x = a[i] & 255;
+        let y = b[i] & 255;
+        if (x != y) { return 0; }
+        if (x == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// `rm` y `del` (subcomandos de `fs snap`) y `live` (el árbol vivo en `fs diff`).
+fn sr_reserved(name: *u8) -> i64 {
+    if (sr_streq(name, "rm") != 0) { return 1; }
+    if (sr_streq(name, "del") != 0) { return 1; }
+    if (sr_streq(name, "live") != 0) { return 1; }
+    return 0;
+}
+
+// Monta. Sin ningún superbloque v2 válido (disco sin formato): 68.
+fn sr_mount() -> i64 {
+    let r = fs_reload();
+    if (r == 8) { return 68; }
+    return r;
+}
+
+// Recorre `path` en el árbol vivo: 0 y deja el padre en fs_dt, el nombre en
+// fs_leaf y en sr_pidx el índice de la entrada (-1 si no existe). 53 ruta
+// inválida, 54 falta un directorio del camino, 55 es un directorio (o la
+// raíz), 56 el camino pasa por un archivo, o el código de leer.
+fn sr_path(path: *u8) -> i64 {
+    let s: *FsSuper = fs_sb(fs_super);
+    fs_rootsel = s.root;
+    let r = fs_walk(path);
+    if (r == 11) { return 53; }
+    if (r == 7) { return 54; }
+    if (r == 13) { return 56; }
+    if (r != 0) { return r; }
+    if (fs_haveleaf == 0) { return 55; }
+    sr_pidx = fs_dt_find(fs_leaf);
+    if (sr_pidx >= 0) {
+        let e: *FsDe = fs_de(fs_dt, sr_pidx);
+        if (e.kind == 2) { return 55; }
+        if (e.kind != 1) { return 8; }
+    }
+    return 0;
+}
+
+// fs_dt_load: un inodo que una entrada da por directorio y no lo es, 8.
+fn sr_dt(ino: i64) -> i64 {
+    let r = fs_dt_load(ino);
+    if (r == 13) { return 8; }
+    return r;
+}
+
+fn sr_namelen(name: *u8) -> i64 {
+    let n = 0;
+    while (n < 15 && (name[n] & 255) != 0) { n = n + 1; }
+    return n;
+}
+
+// ---- send ----
+
+// Un registro al final de fs_big. 66 si el flujo ya no cabe en un archivo.
+fn sr_emit(kind: i64, name: *u8, val: i64) -> i64 {
+    let nl = sr_namelen(name);
+    let need = 2 + nl + 4;
+    if (sr_len + need + 4 > SR_MAX) { return 66; }
+    sr_nrec = sr_nrec + 1;
+    if (sr_nrec > SR_MAXREC) { return 66; }
+    fs_big[sr_len] = kind as u8;
+    fs_big[sr_len + 1] = nl as u8;
+    let i = 0;
+    while (i < nl) {
+        fs_big[sr_len + 2 + i] = name[i];
+        i = i + 1;
+    }
+    sr_put32(fs_big, sr_len + 2 + nl, val);
+    sr_len = sr_len + need;
+    return 0;
+}
+
+// Arma en fs_big el flujo del árbol con raíz `root`, sin cabecera ni CRC.
+// Preorden, en el orden de cada directorio. Una sola tabla de directorio
+// (fs_dt), la del nivel de arriba de la pila; al volver se recarga la del
+// padre. 0, 66 no cabe, 69 más de SR_DEPTH niveles, o el código de leer.
+fn sr_serialize(root: i64) -> i64 {
+    sr_len = SR_HDR;
+    sr_nrec = 0;
+    let r = sr_dt(root);
+    if (r != 0) { return r; }
+    r = sr_emit(2, "", fs_dn);
+    if (r != 0) { return r; }
+    let d = 0;
+    sr_ino[0] = root;
+    sr_ix[0] = 0;
+    while (d >= 0) {
+        let i = sr_ix[d];
+        if (i >= fs_dn) {
+            d = d - 1;
+            if (d >= 0) {
+                r = sr_dt(sr_ino[d]);
+                if (r != 0) { return r; }
+            }
+        } else {
+            sr_ix[d] = i + 1;
+            let e: *FsDe = fs_de(fs_dt, i);
+            let ek = e.kind;
+            let ei = e.ino;
+            fs_zero(sr_nm, 16);
+            fs_copy(sr_nm, e as *u8, 15);
+            if (ek == 1) {
+                r = fs_ino_load(ei);
+                if (r != 0) { return r; }
+                let h: *FsIno = fs_ip(fs_ib);
+                if (h.kind != 1) { return 8; }
+                let size = h.size;
+                r = sr_emit(1, sr_nm, size);
+                if (r != 0) { return r; }
+                if (sr_len + size + 4 > SR_MAX) { return 66; }
+                let n = fs_read_ino(ei, (fs_big as i64 + sr_len) as *u8, size);
+                if (n < 0) { return 0 - n; }
+                if (n != size) { return 8; }
+                sr_len = sr_len + size;
+            } else {
+                if (ek != 2) { return 8; }
+                if (d + 1 >= SR_DEPTH) { return 69; }
+                r = sr_dt(ei);
+                if (r != 0) { return r; }
+                r = sr_emit(2, sr_nm, fs_dn);
+                if (r != 0) { return r; }
+                d = d + 1;
+                sr_ino[d] = ei;
+                sr_ix[d] = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+// Cabecera y CRC final. Deja el largo total en sr_len.
+fn sr_seal(name: *u8, gen: i64) -> i64 {
+    fs_zero(fs_big, SR_HDR);
+    fs_big[0] = 0x4C;
+    fs_big[1] = 0x46;
+    fs_big[2] = 0x53;
+    fs_big[3] = 0x35;
+    sr_put32(fs_big, 4, SR_VER);
+    sr_put32(fs_big, 8, 0);
+    sr_put32(fs_big, 12, sr_nrec);
+    sr_put32(fs_big, 16, sr_len - SR_HDR);
+    sr_put32(fs_big, 20, gen);
+    let i = 0;
+    while (i < 11 && (name[i] & 255) != 0) {
+        fs_big[24 + i] = name[i];
+        i = i + 1;
+    }
+    sr_put32(fs_big, 36, crc32(fs_big, 36));
+    sr_put32(fs_big, sr_len, crc32(fs_big, sr_len));
+    sr_len = sr_len + 4;
+    return 0;
+}
+
+// `fs send <snap> <ruta>`: el árbol entero del snapshot `snap` como flujo en
+// el archivo `ruta` del árbol vivo (lo crea o lo reemplaza con fs_write: un
+// commit). El snapshot no cambia.
+fn fs_send(snap: *u8, path: *u8) -> i64 {
+    if (sr_snapname_ok(snap) == 0) { return 51; }
+    let r = sr_mount();
+    if (r != 0) { return r; }
+    let si = fs_snap_find(snap);
+    if (si < 0) { return 52; }
+    let shot: *FsSnap = fs_snap(fs_super, si);
+    let root = shot.root;
+    let gen = shot.gen;
+    r = sr_path(path);
+    if (r != 0) { return r; }
+    if (sr_pidx < 0 && fs_dn >= 64) { return 70; }
+    r = sr_serialize(root);
+    if (r != 0) { return r; }
+    sr_seal(snap, gen);
+    let crc = sr_get32(fs_big, sr_len - 4);
+    // Cuota de la zona del destino (ZONA-QUOTA-01), como `fs cp`.
+    if (fs_zone_of(path, fs_zqn) != 0) {
+        let z = fs_zq_idx(fs_zqn);
+        if (z > 0) {
+            r = fs_write_delta(path, sr_len);
+            if (r != 0) { return r; }
+            let dd = fs_delta;
+            if (dd > 0) {
+                let u = fs_zq_used(fs_zqn);
+                if (u < 0) { return 0 - u; }
+                if (u + dd > zone_dquota[z]) { return 71; }
+            }
+        }
+    }
+    r = fs_write(path, fs_big, sr_len);
+    if (r != 0) {
+        fs_reload();
+        if (r == 6) { return 65; }
+        return r;
+    }
+    puts("fs send ok snap=");
+    fs_puts_name(snap);
+    puts(" nodos=");
+    put_int(sr_nrec);
+    puts(" bytes=");
+    put_int(sr_len);
+    puts(" crc=");
+    put_hex(crc);
+    putc('\n');
+    return 0;
+}
+
+// ---- recv ----
+
+// Lee el registro en fs_big[p..end): tipo, nombre (a sr_nm), valor y dónde
+// empiezan sus datos. La posición que sigue al valor, o -1 si no entra.
+fn sr_rec(p: i64, end: i64) -> i64 {
+    if (p + 2 > end) { return 0 - 1; }
+    sr_rk = fs_big[p] & 255;
+    sr_rnl = fs_big[p + 1] & 255;
+    if (sr_rnl > 15) { return 0 - 1; }
+    if (p + 2 + sr_rnl + 4 > end) { return 0 - 1; }
+    fs_zero(sr_nm, 16);
+    let i = 0;
+    while (i < sr_rnl) {
+        sr_nm[i] = fs_big[p + 2 + i];
+        i = i + 1;
+    }
+    sr_rv = sr_get32(fs_big, p + 2 + sr_rnl);
+    sr_rdata = p + 2 + sr_rnl + 4;
+    return sr_rdata;
+}
+
+// El nombre de sr_nm (sr_rnl bytes) sirve en FS v2: 1 a 15 bytes 33..126,
+// sin '/', ni "." ni "..".
+fn sr_rname_ok() -> i64 {
+    if (sr_rnl < 1) { return 0; }
+    let i = 0;
+    while (i < sr_rnl) {
+        let c = sr_nm[i] & 255;
+        if (c < 33 || c > 126 || c == 47) { return 0; }
+        i = i + 1;
+    }
+    if (sr_rnl == 1 && (sr_nm[0] & 255) == 46) { return 0; }
+    if (sr_rnl == 2 && (sr_nm[0] & 255) == 46 && (sr_nm[1] & 255) == 46) { return 0; }
+    return 1;
+}
+
+// Agrega una entrada a sr_e. -1 si no hay lugar.
+fn sr_add(name: *u8, kind: i64, ino: i64, size: i64) -> i64 {
+    if (sr_en >= SR_MAXREC) { return 0 - 1; }
+    let e: *FsDe = fs_de(sr_e, sr_en);
+    fs_zero(e as *u8, 32);
+    fs_name_put(e as *u8, name, 16);
+    e.kind = kind as u32;
+    e.ino = ino as u32;
+    e.size = size as u32;
+    sr_en = sr_en + 1;
+    return sr_en - 1;
+}
+
+// Recorre el payload. build 0: valida la estructura entera (registros,
+// nombres, repetidos, tamaños, entradas por directorio, profundidad, cuenta
+// de registros, que no sobre ni falte un byte) y deja en sr_need los bloques
+// que hacen falta, sin escribir nada. build 1: escribe cada archivo y cada
+// directorio (de abajo hacia arriba) en bloques nuevos y deja la raíz en
+// sr_root. 0, 63 malformado, o (solo build 1) el código de escribir.
+fn sr_walk(build: i64) -> i64 {
+    let end = SR_HDR + sr_get32(fs_big, 16);
+    let nrec = sr_get32(fs_big, 12);
+    sr_en = 0;
+    sr_need = 0;
+    sr_root = 0;
+    let p = sr_rec(SR_HDR, end);
+    if (p < 0) { return 63; }
+    if (sr_rk != 2 || sr_rnl != 0) { return 63; }
+    if (sr_rv > 64) { return 63; }
+    let cnt = 1;
+    let d = 0;
+    sr_start[0] = 0;
+    sr_left[0] = sr_rv;
+    sr_nent[0] = sr_rv;
+    fs_zero(sr_lvname, 16);
+    sr_need = 1 + (sr_rv * 32 + 511) / 512;
+    while (1) {
+        if (sr_left[d] == 0) {
+            let ino = 0;
+            let nent = sr_nent[d];
+            if (sr_en - sr_start[d] != nent) { return 63; }
+            if (build != 0) {
+                fs_zero(fs_dt, 2048);
+                fs_copy(fs_dt, (sr_e as i64 + sr_start[d] * 32) as *u8, nent * 32);
+                fs_dn = nent;
+                ino = fs_dir_store();
+                if (ino < 0) { return 0 - ino; }
+            }
+            sr_en = sr_start[d];
+            if (d == 0) {
+                sr_root = ino;
+                if (p != end) { return 63; }
+                if (cnt != nrec) { return 63; }
+                return 0;
+            }
+            d = d - 1;
+            if (sr_add((sr_lvname as i64 + (d + 1) * 16) as *u8, 2, ino, nent * 32) < 0) { return 63; }
+        } else {
+            if (p >= end) { return 63; }
+            let np = sr_rec(p, end);
+            if (np < 0) { return 63; }
+            cnt = cnt + 1;
+            if (cnt > nrec) { return 63; }
+            sr_left[d] = sr_left[d] - 1;
+            if (sr_rname_ok() == 0) { return 63; }
+            if (df_find((sr_e as i64 + sr_start[d] * 32) as *u8, sr_en - sr_start[d], sr_nm) >= 0) { return 63; }
+            if (sr_rk == 1) {
+                let size = sr_rv;
+                if (size > SR_MAX) { return 63; }
+                if (sr_rdata + size > end) { return 63; }
+                let nb = (size + 511) / 512;
+                sr_need = sr_need + 1 + nb;
+                if (nb > 16) { sr_need = sr_need + 1; }
+                let fino = 0;
+                if (build != 0) {
+                    fino = fs_file_store((fs_big as i64 + sr_rdata) as *u8, size);
+                    if (fino < 0) { return 0 - fino; }
+                }
+                if (sr_add(sr_nm, 1, fino, size) < 0) { return 63; }
+                np = sr_rdata + size;
+            } else {
+                if (sr_rk != 2) { return 63; }
+                if (sr_rv > 64) { return 63; }
+                if (d + 1 >= SR_DEPTH) { return 63; }
+                d = d + 1;
+                sr_start[d] = sr_en;
+                sr_left[d] = sr_rv;
+                sr_nent[d] = sr_rv;
+                fs_copy((sr_lvname as i64 + d * 16) as *u8, sr_nm, 16);
+                sr_need = sr_need + 1 + (sr_rv * 32 + 511) / 512;
+            }
+            p = np;
+        }
+    }
+    return 63;
+}
+
+// Valida el flujo de fs_big[0..sr_len), en este orden: 62 no llega a la
+// cabecera; 60 magic; 64 CRC de la cabecera; 61 versión; 62 más corto que lo
+// que dice la cabecera; 63 más largo; 64 CRC de punta a punta; 63 flags,
+// cuenta de registros, nombre de origen o estructura.
+fn sr_check() -> i64 {
+    if (sr_len < SR_HDR + 4) { return 62; }
+    if ((fs_big[0] & 255) != 0x4C || (fs_big[1] & 255) != 0x46) { return 60; }
+    if ((fs_big[2] & 255) != 0x53 || (fs_big[3] & 255) != 0x35) { return 60; }
+    if (crc32(fs_big, 36) != sr_get32(fs_big, 36)) { return 64; }
+    if (sr_get32(fs_big, 4) != SR_VER) { return 61; }
+    let total = SR_HDR + sr_get32(fs_big, 16) + 4;
+    if (sr_len < total) { return 62; }
+    if (sr_len > total) { return 63; }
+    if (crc32(fs_big, total - 4) != sr_get32(fs_big, total - 4)) { return 64; }
+    if (sr_get32(fs_big, 8) != 0) { return 63; }
+    let nrec = sr_get32(fs_big, 12);
+    if (nrec < 1 || nrec > SR_MAXREC) { return 63; }
+    // Nombre de origen: 1..11 bytes imprimibles y ceros hasta el byte 35.
+    let i = 0;
+    while (i < 12 && (fs_big[24 + i] & 255) != 0) {
+        let c = fs_big[24 + i] & 255;
+        if (c < 33 || c > 126) { return 63; }
+        i = i + 1;
+    }
+    if (i == 0 || i > 11) { return 63; }
+    while (i < 12) {
+        if ((fs_big[24 + i] & 255) != 0) { return 63; }
+        i = i + 1;
+    }
+    return sr_walk(0);
+}
+
+fn sr_free() -> i64 {
+    let lim = fs_limit();
+    let n = 4;
+    let f = 0;
+    while (n < lim) {
+        if (fs_taken(n) == 0) { f = f + 1; }
+        n = n + 1;
+    }
+    return f;
+}
+
+// `fs recv <ruta> <snap>`: lee el flujo del archivo `ruta` (árbol vivo), lo
+// valida entero y arma el árbol en bloques nuevos como snapshot `snap`, en
+// un solo commit. El árbol vivo y los otros snapshots no cambian.
+fn fs_recv(path: *u8, snap: *u8) -> i64 {
+    if (sr_snapname_ok(snap) == 0) { return 59; }
+    if (sr_reserved(snap) != 0) { return 58; }
+    let r = sr_mount();
+    if (r != 0) { return r; }
+    if (fs_snap_find(snap) >= 0) { return 57; }
+    let s: *FsSuper = fs_sb(fs_super);
+    if (s.nsnaps >= 8) { return 67; }
+    r = sr_path(path);
+    if (r != 0) { return r; }
+    if (sr_pidx < 0) { return 54; }
+    let e: *FsDe = fs_de(fs_dt, sr_pidx);
+    let n = fs_read_ino(e.ino, fs_big, SR_MAX);
+    if (n == 0 - 13) { return 8; }
+    if (n < 0) { return 0 - n; }
+    sr_len = n;
+    r = sr_check();
+    if (r != 0) { return r; }
+    if (sr_need > sr_free()) { return 65; }
+    // Reconstrucción: fs_alloc marca solo en el bitmap en memoria.
+    fs_fault = sr_fault;
+    sr_fault = 0;
+    fs_fault_hit = 0;
+    r = sr_walk(1);
+    fs_fault = 0;
+    if (r != 0) {
+        fs_reload();
+        if (fs_fault_hit != 0) { return 72; }
+        if (r == 6) { return 65; }
+        return r;
+    }
+    let k = s.nsnaps;
+    let shot: *FsSnap = fs_snap(fs_super, k);
+    fs_zero(shot as *u8, 24);
+    fs_name_put(shot as *u8, snap, 12);
+    shot.root = sr_root as u32;
+    shot.gen = s.gen;
+    shot.zero = 1;
+    s.nsnaps = (k + 1) as u32;
+    r = fs_commit();
+    if (r != 0) {
+        fs_reload();
+        return r;
+    }
+    puts("fs recv ok snap=");
+    fs_puts_name(snap);
+    puts(" nodos=");
+    put_int(sr_get32(fs_big, 12));
+    puts(" bloques=");
+    put_int(sr_need);
+    puts(" bytes=");
+    put_int(sr_len);
+    putc('\n');
+    return 0;
+}
+
+// `fs snap` sin argumentos: la tabla de snapshots.
+//   fs snap list <nombre> gen=G root=R origen=local|recv
+//   fs snap list n=N
+fn fs_snap_list() -> i64 {
+    let r = fs_reload();
+    if (r != 0) { return r; }
+    let s: *FsSuper = fs_sb(fs_super);
+    let n = s.nsnaps;
+    let i = 0;
+    while (i < n && i < 8) {
+        let shot: *FsSnap = fs_snap(fs_super, i);
+        puts("fs snap list ");
+        fs_puts_name(shot as *u8);
+        puts(" gen=");
+        put_int(shot.gen);
+        puts(" root=");
+        put_int(shot.root);
+        if ((shot.zero & 1) != 0) { puts(" origen=recv\n"); }
+        else { puts(" origen=local\n"); }
+        i = i + 1;
+    }
+    puts("fs snap list n=");
+    put_int(n);
+    putc('\n');
+    return 0;
+}
+
+// ---- herramientas de prueba (mutaciones controladas de un archivo) ----
+// Reescriben el archivo con fs_write (bloques nuevos con su CRC de bloque):
+// lo que cambia es el contenido, no el disco. Así la corrupción la ve el CRC
+// del flujo y no la lectura del fs.
+
+// `fs poke <ruta> <off> <x>`: el byte `off` pasa a byte XOR x (x en 1..255).
+fn fs_poke(path: *u8, off: i64, x: i64) -> i64 {
+    if (x < 1 || x > 255) { return 11; }
+    let n = fs_read(path, fs_big, SR_MAX);
+    if (n < 0) { return 0 - n; }
+    if (off < 0 || off >= n) { return 9; }
+    fs_big[off] = ((fs_big[off] & 255) ^ x) as u8;
+    let r = fs_write(path, fs_big, n);
+    if (r != 0) { return r; }
+    puts("fs poke ok size=");
+    put_int(n);
+    putc('\n');
+    return 0;
+}
+
+// `fs trunc <ruta> <largo>`: se queda con los primeros `largo` bytes.
+fn fs_trunc(path: *u8, len: i64) -> i64 {
+    let n = fs_read(path, fs_big, SR_MAX);
+    if (n < 0) { return 0 - n; }
+    if (len < 0 || len > n) { return 9; }
+    let r = fs_write(path, fs_big, len);
+    if (r != 0) { return r; }
+    puts("fs trunc ok size=");
+    put_int(len);
+    putc('\n');
+    return 0;
+}
+
+// `fs reseal <ruta>`: recalcula el CRC de la cabecera (si la hay) y el final,
+// para armar un flujo con CRC bueno y otro defecto (versión, estructura).
+fn fs_reseal(path: *u8) -> i64 {
+    let n = fs_read(path, fs_big, SR_MAX);
+    if (n < 0) { return 0 - n; }
+    if (n < SR_HDR + 4) { return 9; }
+    sr_put32(fs_big, 36, crc32(fs_big, 36));
+    sr_put32(fs_big, n - 4, crc32(fs_big, n - 4));
+    let r = fs_write(path, fs_big, n);
+    if (r != 0) { return r; }
+    puts("fs reseal ok size=");
+    put_int(n);
+    putc('\n');
+    return 0;
+}
