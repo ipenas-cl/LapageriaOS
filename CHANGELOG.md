@@ -60,6 +60,47 @@ docs/fs.md («Cuota de disco por zona»).
   `kernel.bin` 891172 B, `.bss` 1071297 B, fin de imagen `0x5df1e5`,
   `stage2.bin` 2521 B.
 
+RED-04, candado fino durmiente `LK_NET` para la red concurrente, desde
+`1e23eeb` (PR 87, ZONA-PERSIST-01). Pin de Copihue sin cambios (v0.45.34).
+Sin syscalls nuevas. docs/red.md, «Candado LK_NET», y docs/zonas.md,
+«Candados y shell apropiable».
+
+- `lock.lap`: cuarto candado durmiente `LK_NET` (la tabla de sockets UDP, los
+  TCB de TCP, `net_on`, `net_gw` y los contadores de `net|udp|tcp stat`).
+  Orden estricto documentado: `LK_FS`, `LK_ZONE`, `LK_NET`, `LK_CON` (CON
+  siempre último, por línea en `putc`); tomar uno de menor rango que otro ya
+  tomado suma `desorden` (fuera de `lock hold|run`, que anida a propósito).
+  Ninguna IRQ (e1000, PIT, teclado) lo toma: los anillos RX/TX y el búfer de
+  envío siguen con `irq_save` sin esperar.
+- Syscalls 12..15 y 17..22 toman `LK_NET` al entrar (`lk_sys_mask`); la 14
+  también `LK_CON` (`udp block`); la 16 nada. Las que duermen (recv, accept,
+  connect, send con plazo) lo sueltan al ceder la CPU o al dormir con
+  `sti; hlt` y lo retoman al volver a ejecutar el syscall; un proceso que
+  muere o se retira lo suelta en `release_proc`.
+- Shell: `net`, `udp` y `tcp` toman `LK_NET` (`udp|tcp plant`, `LK_FS`);
+  `zone halt` y `zone destroy`, `LK_ZONE | LK_NET`. Comandos nuevos `net ping`
+  y `net arp` (con el chip prendido; sueltan `LK_NET` mientras esperan la
+  respuesta: `lk_shell_pause`/`lk_shell_unpause`), con `ok ticks=`,
+  `fail off`, `fail tx`, `fail csum` y `fail tmo` distintos. `net stat` suma
+  `net live arp arpok ping pingok`.
+- Con zonas en segundo plano pasan ahora `net ping`, `net arp`, `udp plant` y
+  `tcp plant` (además de los `stat`). Siguen exclusivos (`shell busy`) `net`,
+  `net up`, `net down`, `net hold`, `udp test`, `tcp test` y `tcp fault`:
+  reinician o apagan el e1000 compartido, borran los sockets de todos o
+  pierden segmentos de todas las zonas.
+- `lock` (formato nuevo, en el orden de los candados): `lock fs= zone= net=
+  con= parks fs= zone= net= con= ... bug= desorden= pausas= ...`; `lock
+  hold|run net`. `tests/qemu_shellpreempt_test.sh` sigue el formato nuevo.
+- `tests/qemu_red04_test.sh` (`make qemu-red04-test`, en `make qemu-test`):
+  dos zonas con httpd en segundo plano y tráfico del host; ping, arp, stat y
+  `rep` de red sin `shell busy`; exclusivos; `lock hold net` con esperas;
+  retirar una zona que espera `LK_NET`; un zred que espera `LK_NET` y sale con
+  exit; cierre con todo libre, `net live`, `trace count` y pcap. Falla contra
+  `1e23eeb` (`net ping` da `shell busy`).
+- `make qemu-test` completo con UEFI: **360 `ok`**, 0 `FAIL`, 0 `SKIP`.
+  `kernel.bin` 874677 B, `.bss` 1064865 B, fin de imagen `0x5d9856`,
+  `stage2.bin` 2521 B.
+
 FS-03 (diff, snap del, stat), desde `1c51d93` (PR 85, DTRACE-02; pin de
 Copihue v0.45.34, sin cambiarlo). Sin cambios en el formato del disco (v2,
 `AFS1`, `AINO`, 8 snapshots). docs/fs.md («Diff», «Uso»).

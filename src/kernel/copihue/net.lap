@@ -1103,6 +1103,16 @@ fn net_stat() -> i64 {
     puts(" mpc ");
     put_int(net_mpc);
     putc('\n');
+    // RED-04: `net arp` y `net ping` en vivo: enviados y contestados.
+    puts("net live arp ");
+    put_int(net_arps);
+    puts(" arpok ");
+    put_int(net_arp_ok);
+    puts(" ping ");
+    put_int(net_pings);
+    puts(" pingok ");
+    put_int(net_ping_ok);
+    putc('\n');
     return 0;
 }
 
@@ -1198,6 +1208,74 @@ fn net_down_cmd() -> i64 {
     return 0;
 }
 
+// RED-04: `net arp` y `net ping` con el chip ya prendido (`net up`): una
+// pregunta ARP por la puerta (10.0.2.2) o un eco ICMP a ella, sin armar ni
+// apagar nada, así que también pasan con zonas en segundo plano. El envío va
+// con IF = 0 (irq_net comparte el búfer de envío) y con LK_NET (el comando lo
+// tomó en run_command). La espera de la respuesta no lo tiene: lo suelta
+// (lk_shell_pause) para que las syscalls de red de las zonas sigan, duerme
+// con hlt hasta que irq_net vea la respuesta o pasen 100 ticks, y lo retoma
+// (lk_shell_unpause). Una línea por resultado, cada una distinta:
+//   net <arp|ping> ok ticks=<n>   llegó la respuesta, n ticks después
+//   net <arp|ping> fail off       el chip no está prendido (net up)
+//   net <arp|ping> fail tx        el chip no tomó la trama (DD)
+//   net ping fail csum            el eco armado no da su checksum
+//   net <arp|ping> fail tmo       sin respuesta en 100 ticks
+// net_arps y net_pings cuentan los envíos y net_arp_ok y net_ping_ok las
+// respuestas (`net stat`, línea `net live`).
+let net_arps: i64 = 0;
+let net_pings: i64 = 0;
+let net_arp_ok: i64 = 0;
+let net_ping_ok: i64 = 0;
+
+fn net_live_cmd(which: i64) -> i64 {
+    let name: *u8 = "net arp ";
+    if (which == 2) { name = "net ping "; }
+    if (net_on == 0) {
+        puts(name);
+        puts("fail off\n");
+        return 0;
+    }
+    let r = 0;
+    let iflags: u64 = irq_save();
+    if (which == 1) {
+        net_arp_seen = 0;
+        net_arps = net_arps + 1;
+        r = net_send_arp_request();
+    } else {
+        net_ping_seen = 0;
+        net_pings = net_pings + 1;
+        r = net_send_ping();
+    }
+    irq_restore(iflags);
+    if (r == 2) {
+        puts(name);
+        puts("fail csum\n");
+        return 0;
+    }
+    if (r != 0) {
+        puts(name);
+        puts("fail tx\n");
+        return 0;
+    }
+    let t0 = ticks;
+    let d = lk_shell_pause(LK_NET);
+    let w = net_wait_flag(which);
+    lk_shell_unpause(LK_NET, d);
+    let dt = ticks - t0;
+    if (w != 0) {
+        puts(name);
+        puts("fail tmo\n");
+        return 0;
+    }
+    if (which == 1) { net_arp_ok = net_arp_ok + 1; } else { net_ping_ok = net_ping_ok + 1; }
+    puts(name);
+    puts("ok ticks=");
+    put_int(dt);
+    putc('\n');
+    return 0;
+}
+
 fn net_full() -> i64 {
     net_counters_reset();
     if (net_bringup() != 0) {
@@ -1248,6 +1326,8 @@ fn cmd_net() -> i64 {
     if (fs_is("down")) { return net_down_cmd(); }
     if (fs_is("hold")) { return net_hold_cmd(pos); }
     if (fs_is("stat")) { return net_stat(); }
+    if (fs_is("arp")) { return net_live_cmd(1); }
+    if (fs_is("ping")) { return net_live_cmd(2); }
     puts("net fail arg\n");
     return 0;
 }

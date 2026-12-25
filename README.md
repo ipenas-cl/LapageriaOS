@@ -103,6 +103,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - ZONA-PERSIST-01 (`tests/qemu_zpersist_test.sh`, `make qemu-zpersist-test`, en `make qemu-test`): tres arranques de QEMU sobre el mismo disco. El primero crea pz (cuota, procs, cpu, cputot, máscara, IP, programa), escribe un archivo en su raíz, `zone save` y `zone autoboot pz on`; el segundo la carga sola, la arranca en segundo plano y lee ese archivo, con `zone show` igual al de antes; el tercero, con autoboot en 0, no la arranca. Una zona no lee ni escribe `/etc/zonas` (-13, -7), `base=/etc/zonas` da 77, y cada manifiesto malo da su código (69 a 75, 79, 49 con syscall 23 o 24) sin crear la zona. `zone unsave` con `fs rollback`. Ver [docs/zonas.md](docs/zonas.md);
 - ZONA-QUOTA-01 (`tests/qemu_zquota_test.sh`, `make qemu-zquota-test`, en `make qemu-test`): cuota de bloques en disco por zona (`zone dquota <nombre> <bloques>`, 0 = sin tope). Con cuota 6, fsw (modo `q`) escribe un archivo que entra justo y el siguiente da -122 (`ZONE_E_DQUOTA`) con `niega` y un `zone-deny` `b` = 6, sin tocar el archivo anterior ni el disco (`fs scrub` limpio). `zone save` guarda `dquota=6`; tras reiniciar QEMU sobre el mismo disco la cuota vuelve (`zone ls`, `fs stat`) y se sigue aplicando; subirla o ponerla en 0 deja pasar la escritura. Manifiestos sin `dquota` (los de antes) cargan sin cuota; un valor malo da 80. Ver [docs/zonas.md](docs/zonas.md);
 - SHELL-PREEMPT (`tests/qemu_shellpreempt_test.sh`, en `make qemu-test`): httpd contesta 200 durante `rep` de comandos reales (fs, zone list, ps, disk rd; no spin); dos zonas y el shell escriben el fs a la vez sin corrupción (byte a byte y `fs scrub`); `regs` en 0 tras esperar un candado; `cputot` con el shell ocupado; bordes con un candado tomado (cputot, fallo de anillo 3, `zone halt` de un proceso que espera). Ver [docs/zonas.md](docs/zonas.md);
+- RED-04 (`tests/qemu_red04_test.sh`, `make qemu-red04-test`, en `make qemu-test`): dos zonas con httpd en segundo plano y tráfico del host mientras el shell corre `net ping`, `net arp`, `net|udp|tcp stat`, `udp plant` y un `rep` de red sin `shell busy`; `net`, `net up/down/hold`, `udp|tcp test` y `tcp fault` siguen exclusivos; `lock hold net` hace esperar a las syscalls de red; `zone halt` de una zona que espera `LK_NET` y un zred que lo espera y sale con exit lo dejan libre (`bug=0`, `viejos=0`, `desorden=0`); `net live`, `trace count` y el pcap cuadran. Ver [docs/red.md](docs/red.md);
 - SCHED (`tests/qemu_sched_test.sh`, en `make qemu-test`): httpd en una zona en segundo plano contesta 200 durante `spin 600`; dos procesos CPU-bound avanzan los dos; `cputot` detiene una zona durante `spin`; tabla de procesos llena (-41, 66, -66, 67) y `procs=`; wait bloqueante sin otro proceso listo (y sus bordes). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-IP (`tests/qemu_zoneip_test.sh`, en `make qemu-test`): una IP por zona, dos zonas con httpd en el 80 a la vez (curl a cada IP por `hostfwd`), -99/-101/-1/-100 distintos, bordes de `ip=` (60, 61, 62), códigos 52, 53, 54, 57 y 58, `zone boot <nombre> bg` y `zone halt` desde el shell con la zona en marcha, ARP y origen de cada zona en el pcap. Ver [docs/zonas.md](docs/zonas.md);
 - `net`: con `-nic none -netdev user,id=n0 -device e1000,netdev=n0`, el kernel pide ARP a `10.0.2.2` (`net arp ok`), manda ICMP echo a esa puerta (`net ping ok`) y descarta una trama cuyo largo IP no cabe en el buffer (`net drop ok`). Si QEMU no tiene esa red, el script falla al tiro y no espera el ping. Ver [docs/red.md](docs/red.md);
@@ -332,12 +333,12 @@ SHELL-PREEMPT: el PIT saca al shell en cualquier comando, no solo esperando
 una tecla o en `spin`: httpd contesta y dos zonas escriben y releen el fs
 mientras el shell corre `ls`, `cat`, `fs write`, `zone list`, `ps` o `disk
 rd` en bucle (`rep <n> <cmd>[;...]`). Candados finos con dueño (`lock.lap`:
-fs y disco, tablas de zonas y procesos, la línea de la consola); una syscall
-que necesita uno del shell espera sin girar y le da la CPU al shell, que se la
-devuelve al soltarlo; la red, el PMM y cada carácter de la consola van con
-IF = 0. Un retiro por `cputot` o por un fallo de anillo 3 espera a que se
-suelten los candados. `lock` muestra el estado y los bordes (`lock hold`,
-`lock run`). Prueba: `tests/qemu_shellpreempt_test.sh`. Detalle en
+fs y disco, tablas de zonas y procesos, la línea de la consola y, desde RED-04,
+la red); una syscall que necesita uno del shell espera sin girar y le da la
+CPU al shell, que se la devuelve al soltarlo; los anillos del e1000, el PMM y
+cada carácter de la consola van con IF = 0. Un retiro por `cputot` o por un
+fallo de anillo 3 espera a que se suelten los candados. `lock` muestra el
+estado y los bordes (`lock hold`, `lock run`). Prueba: `tests/qemu_shellpreempt_test.sh`. Detalle en
 `docs/zonas.md` («Candados y shell apropiable»).
 
 ZONA-PERSIST-01: los manifiestos de zona sobreviven al reinicio. `zone save
@@ -362,6 +363,16 @@ dquota <nombre>` y `fs stat`, y viaja en el manifiesto (`dquota=`, opcional:
 los de antes cargan sin cuota; un valor malo es 80). Prueba:
 `tests/qemu_zquota_test.sh` (dos arranques sobre el mismo disco). Detalle en
 `docs/zonas.md` («Cuota de disco»).
+
+RED-04: la red tiene su propio candado durmiente, `LK_NET`, y los comandos de
+red ya no son exclusivos con zonas en segundo plano: `net ping`, `net arp`
+(nuevos), `net|udp|tcp stat` y `udp|tcp plant` corren mientras las zonas
+atienden su tráfico. Las syscalls de red (12..15, 17..22) lo toman al entrar y
+lo sueltan al dormir en recv, accept o connect; ninguna IRQ lo toma. Orden
+estricto `LK_FS` → `LK_ZONE` → `LK_NET` → `LK_CON` (`desorden=0` en `lock`).
+Siguen exclusivos `net`, `net up`, `net down`, `net hold`, `udp test`,
+`tcp test` y `tcp fault`. Prueba: `tests/qemu_red04_test.sh`. Detalle en
+`docs/red.md` («Candado LK_NET»).
 
 Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en la imagen):
 
