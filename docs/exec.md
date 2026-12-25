@@ -391,6 +391,7 @@ se pisa con `-1` (la máscara de una zona lo niega), `-2` (escape) ni los de
 | -42 | `FORK_E_QUOTA` | la zona llegó a su tope de páginas |
 | -43 | `FORK_E_NPROC` | la zona llegó a su tope de procesos |
 | -44 | `FORK_E_MAP` | el mapa del hijo falló por otra cosa (no debería pasar) |
+| -45 | `FORK_E_SOCK` | RED-05: un socket del padre ya tiene `SOCK_REFMAX` (6) referencias y el hijo no puede heredarlo; fork deshace las que ya había sumado |
 | -50 | `EXEC_E_NOENT` | el archivo no está |
 | -51 | `EXEC_E_FORMAT` | cabecera inválida (magic, entrada, tamaños que no cierran) |
 | -52 | `EXEC_E_TOOBIG` | la cabecera pide más de lo que cabe (AXE1 > 4080 B; AXE2 > 64 KiB) |
@@ -442,7 +443,7 @@ el mismo marco, con una referencia más, en la lista `proc_pages` del hijo junto
 con sus tablas. Hasta COW-01 cada hoja iba a un marco nuevo copiado por
 `fork_buf`. El hijo arranca en la instrucción que sigue al
 `syscall`, con la misma pila y `rbp`, `rax` = 0 y los demás registros en 0 (lo
-mismo que un `yield`). No hereda sockets. Si algo falla, `release_proc` del hijo
+mismo que un `yield`). Desde RED-05 hereda los sockets UDP y TCP del padre (mismo fd, mismo socket, una referencia más; ver `docs/red.md`, «Sockets heredados en fork (RED-05)»). Si algo falla, `release_proc` del hijo
 devuelve lo que se tomó y el padre recibe el código.
 
 ### Copia en escritura (COW-01)
@@ -560,11 +561,11 @@ sigue entera; si falla, se devuelven las páginas nuevas y el proceso sigue con
 la suya. Si sale bien: CR3 nuevo, las páginas de la imagen vieja (y sus tablas,
 su pila, su E/S y las de la syscall 8) sueltan su referencia (COW-01: un marco que el padre o un hijo todavía comparte se queda con él; si no, vuelve al PMM), mismo pid, misma zona,
 pila nueva en cero, y el proceso arranca en la entrada del archivo. El kernel
-imprime `uexec pid=N old=K freed=K`. Mientras se arma, la imagen vieja y la nueva
+imprime `uexec pid=N old=K freed=K`. RED-05: los fd de sockets no cambian con exec (no hay `close-on-exec`): siguen abiertos con la imagen nueva y se sueltan con close o al terminar; la prueba lo hace con `rciclo`, que hace exec de `fhijo` con dos sockets abiertos. Mientras se arma, la imagen vieja y la nueva
 cuentan a la vez en la cuota de la zona.
 
-**Qué no hay.** Más de 8 ranuras. Compartir páginas entre procesos que no vienen de un mismo fork (memoria compartida explícita). Herencia de sockets en
-fork. Prioridades (la ronda es pareja).
+**Qué no hay.** Más de 8 ranuras. Compartir páginas entre procesos que no vienen de un mismo fork (memoria compartida explícita). `dup`, `close-on-exec` y
+pasar un socket entre procesos que no vienen de un mismo fork (la herencia en fork está desde RED-05). Prioridades (la ronda es pareja).
 
 **SCHED.** `tests/qemu_sched_test.sh` (ver `docs/zonas.md`, «Prueba de
 SCHED») prueba la tabla llena con `ptab` (`src/user/ptab.lap`: hijos que salen

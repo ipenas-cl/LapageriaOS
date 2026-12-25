@@ -1004,7 +1004,7 @@ contexto si lo tiene el shell**. `lock.lap`:
 |---|---|---|---|
 | `LK_FS` | fs, disco (blk/ATA/AHCI), `exec_buf` y la carga de programas, `fs_name`/`fs_path` | `fs ...`, `disk ...`, `zone boot`, `zone create` | 6, 7, 30, 32 |
 | `LK_ZONE` | tablas de zonas y de procesos cuando el shell las recorre o cambia; `zone_raw/path/io` | `zone ...`, `ps` | 5, 6, 7, 8, 9, 25, 26, 27, 29, 30, 31, 32 |
-| `LK_NET` (RED-04) | la tabla de sockets UDP y los TCB de TCP vistos por una syscall o por el shell, `net_on`, `net_gw` y los contadores de `net/udp/tcp stat` (no los anillos RX/TX: son de la IRQ) | `net ...`, `udp ...`, `tcp ...` (salvo `plant`: LK_FS), `zone halt`, `zone destroy` | 12, 13, 14, 15, 17, 18, 19, 20, 21, 22 |
+| `LK_NET` (RED-04) | la tabla de sockets UDP y los TCB de TCP vistos por una syscall o por el shell, `net_on`, `net_gw` y los contadores de `net/udp/tcp stat` (no los anillos RX/TX: son de la IRQ) | `net ...`, `udp ...`, `tcp ...` (salvo `plant`, y desde RED-05 `net plant`: LK_FS), `zone halt`, `zone destroy` | 12, 13, 14, 15, 17, 18, 19, 20, 21, 22; desde RED-05 también 29 (fork suma referencias a los sockets) |
 | `LK_CON` | la línea de la consola | por línea, en `putc`: del primer carácter al `'\n'`; la suelta al esperar una tecla | 1 (si vacía la línea), 2, 3, 5, 10, 11, 14, 23, 24, 26, 27, 29, 30, 32 |
 
 Dueño (`lk_owner`): libre (0), shell (1) o la ranura i (2 + i) durante su
