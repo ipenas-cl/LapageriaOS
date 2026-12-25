@@ -38,6 +38,46 @@ ni avisos con v0.45.50; no hizo falta cambiar código del kernel.
   sesión no tenía `/usr/sbin`; sin fallos de prueba hasta ahí).
   `make copihue-gaps-test` 3 `ok`, salida 0.
 
+FS-06, `fs send -i` y `fs recv` incremental de snapshots al estilo de `zfs
+send -i`, desde `eb7e8c8` (PR 101, FS-05; Copihue v0.45.47, sin cambiar el
+pin). docs/fs.md, «Send y recv incremental (FS-06)».
+
+- `fs_incr.lap` (archivo nuevo, importado después de `fs_send.lap`;
+  `Makefile` `COPIHUE_KERNEL_SRC` y `kernel.lap`): `fs send -i <base> <snap>
+  <ruta>` recorre a la vez la base y el snapshot y arma un árbol de
+  operaciones (`D` directorio parchado, `=` sin cambios, `-`, `M`, `+`, `T`)
+  con las entradas en el orden del snapshot; un directorio con otro inodo y
+  sin cambios se rebobina a `=`. `fs recv` reconoce el flujo por los flags,
+  resuelve la base por el nombre de la cabecera, compara su huella y valida
+  cada operación contra la base antes de asignar un bloque; después escribe
+  solo los nodos nuevos y los directorios parchados sobre una copia COW de la
+  base (cada `=` reusa su inodo) y publica en un solo `fs_commit`; un error a
+  mitad de camino llama a `fs_reload`, sin huérfanos.
+- Flujo `LFS5` versión 1 con flags 2: cabecera de 60 bytes (la de FS-05 hasta
+  el byte 35, nombre, generación y huella de la base, CRC32 de los bytes
+  0..55), las operaciones y el CRC32 IEEE de punta a punta. La huella es el
+  CRC32 del payload entero de `fs send <base>`, calculada recorriendo el árbol
+  sin armarlo (`sr_fp`); `fs huella <snap>` la imprime.
+- Códigos nuevos: 73 base inexistente, 74 huella de la base distinta, 75
+  operaciones malformadas, 76 CRC de la cabecera incremental, 77 nombre de la
+  base. El flujo entero y sus códigos no cambian (`fs send` sin `-i` da los
+  mismos bytes; `tests/qemu_fs05_test.sh` sin cambios).
+- `fs_send.lap`: `sr_serialize` se parte en `sr_file` y `sr_tree` (los usa
+  `+`/`T`), la escritura del flujo en `sr_out`; `sr_check` elige la cabecera
+  por los flags; `fs reseal` rehace el CRC de la cabecera incremental.
+- `shell.lap`: `fs send -i`, `fs huella` (también con zonas en segundo plano,
+  bajo `LK_FS`), `fs huella fail` y los motivos 73 a 77; una línea más en
+  `help`.
+- `tests/qemu_fs06_test.sh` (`make qemu-fs06-test`, en `make qemu-test`): `+`,
+  `M`, `-` y `T`; 298 bytes contra 20777 del flujo entero; 20 bloques nuevos
+  contra 73; diff 0 y huella igual; corrupción, truncado, operaciones malas,
+  base inexistente y con otra huella, cada uno con su código y sin publicar;
+  dos arranques. Falla contra `eb7e8c8` (`fs send -i` da `fs send fail 50
+  argumentos`).
+- Tamaños: `boot.bin` 512 bytes, `stage2.bin` 2490, `kernel.bin` 1182700
+  (antes 1170125), `.bss` 1182328 (antes 1178232), fin de imagen 0x641a78
+  (antes 0x63da78; tope 0x800000).
+
 APIC-01, Local APIC (xAPIC) y timer del LAPIC calibrado, desde `981dad0`
 (PR 99, ZONA-SVC-01). Pin de Copihue sin cambios (v0.45.47). Un archivo
 fuente nuevo, `src/kernel/copihue/apic.lap` (30 `.lap` en

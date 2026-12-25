@@ -101,6 +101,94 @@ Ninguno. No apareció ningún bug ni hizo falta ninguna característica.
   sacaría `nasm` del armado del kernel (`kimage_end.sh` lee `kernel.asm`, que
   se seguiría generando con `-S`).
 
+# FS-06: `fs send -i` y `fs recv` incremental estilo ZFS
+
+Rama `fs-06`, desde `eb7e8c8` (main, PR 101: FS-05; Copihue v0.45.47, sin
+cambiar el pin). Sin push ni PR. Sin Python. Detalle en `docs/fs.md` («Send y
+recv incremental (FS-06)», «Prueba FS-06»).
+
+## Qué hace
+
+- **`fs send -i <base> <snap> <ruta>`** (`fs_send_i`, `src/kernel/copihue/fs_incr.lap`,
+  archivo nuevo importado después de `fs_send.lap`): recorre base y snapshot a
+  la vez y arma un árbol de operaciones (`D` directorio parchado, `=` igual,
+  `-`, `M`, `+`, `T`), con las entradas en el orden del snapshot. Cabecera de
+  60 bytes (flags 2) con nombre, generación y **huella** de la base y su
+  CRC32; CRC32 IEEE de punta a punta.
+- **Huella**: CRC32 del payload que tendría `fs send <base>` (contenido, orden,
+  nombres; no inodos), calculada recorriendo el árbol (`sr_fp`). `fs huella
+  <snap>` la imprime. Un snapshot recibido tiene la huella de su origen.
+- **`fs recv`** detecta el tipo por los flags y valida todo antes de asignar:
+  cabecera, versión, largo, CRC de cabecera (76) y final (64), que la base
+  exista (73) y tenga esa huella (74), y cada operación contra la base (75).
+  Escribe solo nodos nuevos y directorios parchados sobre una copia COW de la
+  base (`=` reusa el inodo) y publica en un solo `fs_commit`; un error a mitad
+  de camino llama a `fs_reload`, sin huérfanos.
+- `fs send` sin `-i` da los mismos bytes que en FS-05 (`sr_serialize` partido
+  en `sr_file`/`sr_tree`, escritura en `sr_out`); `fs reseal` entiende la
+  cabecera incremental.
+
+## Códigos nuevos
+
+73 base-inexistente, 74 base-huella, 75 ops-malformadas, 76
+stream-crc-cabecera (CRC de la cabecera incremental), 77 base-nombre. Los de
+FS-05 (50..72) no cambian; en un flujo entero el CRC de la cabecera sigue
+siendo 64.
+
+## `tests/qemu_fs06_test.sh`
+
+`make qemu-fs06-test`, también en `make qemu-test`. **14 `ok`, 0 FAIL.**
+
+- s1 -> s2 con `+` (archivo y directorio), `M`, `-` (archivo y directorio) y
+  `T` en los dos sentidos; un archivo de 20 KiB y un directorio sin tocar.
+- `fs send -i s1 s2`: 17 registros, **298 bytes** (60 + 234 + 4, contados a
+  mano) contra **20777** del flujo entero; huella de la cabecera = `fs huella
+  s1`.
+- `fs recv` -> s3: **20 bloques** (el scrub sube exactamente 20) contra 73 del
+  flujo entero y 42 del archivo de 20 KiB solo; un commit; `fs diff s2 s3` y
+  `s3 s2` en 0, `fs diff s1 s3` = `fs diff s1 s2`, huella de s3 = huella de
+  s2, scrub limpio.
+- Corrupción: cabecera 76, payload y CRC final 64, flags 64; truncado (297,
+  63, 0 bytes) 62; con CRC rehechos: ops malas 75, otra huella 74, base
+  inexistente 73; `fs rvfault` 72; destino existente 57. Ninguno publica ni
+  cambia el scrub.
+- Base real borrada 73; otro s1 con otro contenido 74; s3 sigue entero sin su
+  base. Códigos de `fs send -i`: 50, 77, 51, 73, 52, 55.
+- Dos arranques: s3 sigue (misma raíz y generación), diff 0, misma huella y
+  scrub; `fs rollback s3` da el árbol con el orden de s2 y el 20 KiB.
+
+## Batería
+
+- `tests/qemu_fs06_test.sh` contra la imagen de `eb7e8c8` (compilada en
+  `/tmp/fs06-base`, borrado después): **falla**, salida 1 (`fs send -i s1
+  s2 /tmp/inc.zfs` da `fs send fail 50 argumentos`). En `fs-06`: pasa, 14 `ok`.
+- `tests/qemu_fs05_test.sh` sin cambios: 16 `ok`, 0 FAIL.
+- `make qemu-test` (BIOS y UEFI con OVMF, PATH con `/usr/sbin:/sbin`): **492
+  `ok`, 0 `FAIL`, 0 `SKIP`**, salida 0; 14 de esos `ok` son de
+  `qemu_fs06_test.sh`. Las cuatro apariciones de «FAIL» están dentro de
+  líneas `ok` (las `uefi: FAIL step=...` esperadas y el «sin FAIL» de la
+  prueba de CPU). Corren `qemu_uefi_test`, `qemu_uefi_blk_test`,
+  `stage2_big_test` y `qemu_bigkernel_test`.
+
+## Tamaños
+
+`make`, Copihue v0.45.47.
+
+| | `eb7e8c8` | `fs-06` |
+|---|---|---|
+| `boot.bin` | 512 B | 512 B |
+| `stage2.bin` | 2490 B | 2490 B (tope 4096) |
+| `kernel.bin` | 1170125 B, 2286 sectores | 1182700 B, 2310 sectores (tope 8192) |
+| `.bss` | 1178232 B | 1182328 B (pilas de send/recv incremental) |
+| fin de imagen | `0x63da78` | `0x641a78` (tope `0x800000`) |
+
+## Qué queda fuera
+
+- La base sale de la cabecera; no se puede dar a mano. Un incremental se
+  aplica solo sobre una base con la huella exacta.
+- Un `M` manda el archivo entero, no los bloques cambiados. Sin compresión;
+  el flujo sigue limitado a 72 KiB.
+
 # APIC-01: Local APIC (xAPIC) y timer del LAPIC calibrado contra el PIT
 
 Rama `apic-01`, desde `981dad0` (main, PR 99: ZONA-SVC-01). Sin push ni PR.

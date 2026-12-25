@@ -4,7 +4,8 @@ Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
 Copy-on-write chico sobre `blk_read` / `blk_write`, con directorios
 jerárquicos, archivos de hasta 72 KiB, snapshots, rollback, `fs scrub` y
-`fs send` / `fs recv` de snapshots (FS-05).
+`fs send` / `fs recv` de snapshots (FS-05), también incrementales
+(`fs send -i`, FS-06).
 El checksum del bloque sigue siendo el del sector de metadatos
 ([disco.md](disco.md)). Si no calza, la lectura devuelve error y el
 shell no imprime esos bytes.
@@ -144,7 +145,9 @@ superbloque, y solo cuando ya hay una copia más nueva.
 | `fs_cp(origen, destino)` | FS-04: copia un archivo (bloques nuevos, un commit); reemplaza un destino archivo. Ver [Copiar y mover](#copiar-y-mover-fs-04) |
 | `fs_mv(origen, destino)` | FS-04: mueve o renombra un archivo o un directorio en un solo commit, sin copiar datos |
 | `fs_send(snap, ruta)` | FS-05: el árbol entero del snapshot como flujo LFS5 en el archivo `ruta` (un commit). Ver [Send y recv](#send-y-recv-fs-05) |
-| `fs_recv(ruta, snap)` | FS-05: valida el flujo entero y lo arma en bloques nuevos como snapshot `snap` (un commit) |
+| `fs_recv(ruta, snap)` | FS-05: valida el flujo entero y lo arma en bloques nuevos como snapshot `snap` (un commit); FS-06: un flujo incremental lo arma sobre una copia COW de la base |
+| `fs_send_i(base, snap, ruta)` | FS-06: solo las diferencias de `base` a `snap`, con el nombre y la huella de `base` (un commit). Ver [Send y recv incremental](#send-y-recv-incremental-fs-06) |
+| `fs_huella(snap)` | FS-06: imprime la huella (CRC32 del árbol entero) de un snapshot |
 | `fs_climb()` | la mitad de `fs_publish`: reescribe la cadena de directorios hasta una raíz nueva en memoria, sin `fs_gc` ni commit |
 | `fs_clone_dir(origen, destino)` | `destino` (que no existe) nace como entrada nueva que apunta al inodo del directorio `origen`: un clon sin copiar datos. Vale por el copy-on-write de arriba (cambiar uno arma bloques nuevos; el otro ve los viejos) y porque `fs_remove`/`fs_remove_tree` solo desenlazan y `fs_gc` libera por alcanzabilidad. 0, 7, 13 si `origen` no es directorio, 11 si es la raíz o `destino` existe, 6. Raíz de una zona con `base=` (ZONAS-01, [zonas.md](zonas.md)) |
 | `fs_migrate` | pasa un disco versión 1 a versión 2 en el sitio |
@@ -160,7 +163,8 @@ entradas, o 8 snapshots), 7 no está (o falta un directorio intermedio),
 14 directorio no vacío, 16 y 17 el snapshot A o B de `fs diff` no existe, 18 árbol de más de 32
 niveles para `fs diff`. `fs cp` y `fs mv` tienen su propia tabla, un código por
 causa (21 a 23, 30 a 38, 40 a 44; ver [Copiar y mover](#copiar-y-mover-fs-04)). `fs send` y `fs recv`, la suya
-(50 a 72; ver [Send y recv](#send-y-recv-fs-05)).
+(50 a 77; ver [Send y recv](#send-y-recv-fs-05) y [Send y recv
+incremental](#send-y-recv-incremental-fs-06)).
 
 ## Shell
 
@@ -180,7 +184,9 @@ Las rutas van con `/`; `fs write /a/b/f hola`.
 | `fs cp <origen> <destino>` | FS-04: copia un archivo (también con indirecto). `fs cp ok`; reemplaza un destino archivo; `fs cp fail <código> <motivo>` (ver [Copiar y mover](#copiar-y-mover-fs-04)) |
 | `fs mv <origen> <destino>` | FS-04: mueve o renombra un archivo o un directorio, también entre directorios, en un solo commit. `fs mv ok`; `fs mv fail <código> <motivo>` |
 | `fs send <snap> <ruta>` | FS-05: `fs send ok snap=S nodos=N bytes=B crc=0x...`; `fs send fail <código> <motivo>` |
-| `fs recv <ruta> <snap>` | FS-05: `fs recv ok snap=S nodos=N bloques=K bytes=B`; `fs recv fail <código> <motivo>` |
+| `fs send -i <base> <snap> <ruta>` | FS-06: incremental: `fs send ok snap=S base=B registros=N bytes=X crc=0x... huella=0x...` |
+| `fs recv <ruta> <snap>` | FS-05: `fs recv ok snap=S nodos=N bloques=K bytes=B`; `fs recv fail <código> <motivo>`. FS-06: con un flujo incremental, `fs recv ok snap=S base=B registros=N bloques=K bytes=X` |
+| `fs huella <snap>` | FS-06: `fs huella ok snap=S huella=0x... nodos=N`; `fs huella fail <código> <motivo>` (50, 51, 52) |
 | `fs snap rm <nombre>` | borra el snapshot y libera los bloques que solo él usaba. `fs snap rm ok`; 7 si no existe. `rm`, `del` y `live` están reservados: no se puede crear un snapshot con esos nombres (11) |
 | `fs snap del <nombre>` | lo mismo que `fs snap rm`: `fs snap del ok`; 7 si no existe; 11 sin nombre o con algo más después (`fs snap rm` sin nombre sigue dando 7) |
 | `fs diff <A> [B]` | diferencias entre el snapshot A y el B (o el árbol vivo si falta B o es `live`). Ver [Diff](#diff-fs-diff) |
@@ -200,7 +206,7 @@ Las rutas van con `/`; `fs write /a/b/f hola`.
 | `fs unmark <n>` | marca libre el bloque `n`, esté en uso o no (para probar el scrub) |
 | `fs poke <ruta> <off> <x>` | FS-05, pruebas: reescribe el archivo (con `fs_write`) con el byte `off` XOR `x` (1..255). `fs poke ok size=N` |
 | `fs trunc <ruta> <largo>` | FS-05, pruebas: se queda con los primeros `largo` bytes. `fs trunc ok size=N` |
-| `fs reseal <ruta>` | FS-05, pruebas: recalcula el CRC de la cabecera y el final de un flujo. `fs reseal ok size=N` |
+| `fs reseal <ruta>` | FS-05, pruebas: recalcula el CRC de la cabecera y el final de un flujo (FS-06: con flags 2, el de la cabecera incremental, byte 56). `fs reseal ok size=N` |
 | `fs rvfault <n>` | FS-05, pruebas: el próximo `fs recv` falla en la asignación `n` de la reconstrucción (72). `fs rvfault ok n=N` |
 
 Una lectura de un bloque con CRC malo imprime `fs corrupt detected`
@@ -587,6 +593,136 @@ cambian.
 | 8 | `fs-roto` | inodo o directorio malo |
 | 1..4 | `disco` | errores de ATA y de `blk` |
 
+## Send y recv incremental (FS-06)
+
+`fs send -i <base> <snap> <ruta>` (`fs_send_i` en `fs_incr.lap`) manda, al
+estilo de `zfs send -i`, **solo lo que cambia** de `<base>` a `<snap>`: archivos
+y directorios agregados (`+`), archivos modificados (`M`), borrados (`-`) y
+cambios de tipo archivo <-> directorio (`T`), más la identidad de `<base>` (su
+nombre) y su **huella**. `fs recv <ruta> <snap>` reconoce solo, por los flags de
+la cabecera, si el flujo es entero (FS-05) o incremental; la base sale de la
+cabecera (no hay forma de darla a mano). `fs send <snap> <ruta>` sin `-i` y el
+flujo entero quedan exactamente como en FS-05 (mismos bytes; `tests/qemu_fs05_test.sh`
+pasa sin cambios).
+
+**Huella.** El CRC32 IEEE del payload que tendría `fs send <base>`: el árbol
+entero en preorden, con el orden de cada directorio, los nombres, los tipos y
+los bytes de cada archivo (`sr_fp`; se calcula recorriendo el árbol, sin armar
+el flujo, porque `fs_big` tiene el flujo recibido). Depende solo del contenido,
+no de los inodos: un snapshot recibido (entero o incremental) tiene la misma
+huella que su origen, así que puede ser la base del incremental siguiente. `fs
+huella <snap>` la imprime.
+
+**`fs send -i`** recorre a la vez la base y el snapshot (como `fs diff`, con
+`df_ta` / `df_tb` y una pila de 32 niveles) y arma un árbol de operaciones: un
+directorio con cambios adentro va como `D` con sus entradas **en el orden del
+snapshot**; una entrada con el mismo inodo que en la base (o un archivo con
+otro inodo y los mismos bytes) va como `=`, sin datos; un directorio con otro
+inodo pero sin cambios adentro (ni de orden) se rebobina a `=`. Un archivo de
+20 KiB sin tocar cuesta 9 bytes en el flujo, no 20 KiB.
+
+**`fs recv` incremental** valida **todo** antes de asignar un solo bloque:
+cabecera, versión, flags, largo, CRC de la cabecera y de punta a punta, que la
+base exista y que su huella sea **exactamente** la de la cabecera, y cada
+operación contra la entrada de la base que nombra (más abajo). Después escribe
+solo los archivos nuevos o modificados y los directorios nuevos o parchados,
+de abajo hacia arriba (`fs_file_store` / `fs_dir_store`), sobre una **copia COW
+del árbol de la base**: cada `=` reusa el inodo de la base, así que lo que no
+cambió comparte sus bloques y no se copia. Agrega la entrada del snapshot
+(flag 1, `origen=recv`) y publica con **un solo** `fs_commit`. Ante cualquier
+error a mitad de camino (disco lleno, la falla de `fs rvfault`) no publica y
+llama a `fs_reload`: los bloques escritos siguen libres en el bitmap del disco,
+sin huérfanos; la base, el árbol vivo y los demás snapshots no cambian y el
+scrub sigue limpio. Borrar después la base no le quita nada al recibido: lo
+compartido sigue alcanzable desde él.
+
+### Formato incremental (versión 1, flags 2)
+
+Little-endian y sin alinear. Largo total: `60 + payload + 4` bytes (a lo más
+73728). Los 36 primeros bytes son los de FS-05 con flags 2.
+
+| Offset | Bytes | Contenido |
+|---|---|---|
+| 0 | 4 | magic `LFS5` |
+| 4 | 4 | versión: 1 |
+| 8 | 4 | flags: 2 (incremental) |
+| 12 | 4 | cantidad de registros: 1..1024 |
+| 16 | 4 | largo del payload en bytes |
+| 20 | 4 | generación de `<snap>` |
+| 24 | 12 | nombre de `<snap>` (1 a 11 bytes), con ceros al final |
+| 36 | 12 | nombre de `<base>` (1 a 11 bytes), con ceros al final |
+| 48 | 4 | generación de `<base>` (informativa: no se compara) |
+| 52 | 4 | huella de `<base>` |
+| 56 | 4 | CRC32 IEEE de los bytes 0..55 (cabecera) |
+| 60 | payload | el árbol de operaciones, en preorden |
+| 60 + payload | 4 | CRC32 IEEE de **todo** lo anterior (cabecera con su CRC + payload) |
+
+Operación: `op` (1 byte), largo del nombre (1 byte, 1..15; 0 solo en la raíz),
+el nombre (como en FS-05), un u32 y, según la op, más bytes. Los `+` y `T`
+llevan después de la op un registro FS-05 entero (con su nombre y su subárbol).
+
+| Op | u32 | Después | Qué hace con la entrada de la base del mismo nombre |
+|---|---|---|---|
+| `D` (0x44) | cantidad de operaciones hijas (>= 1; la raíz puede tener 0) | las hijas | tiene que ser un directorio: se parcha. La raíz es un `D` sin nombre |
+| `=` (0x3D) | tipo de la entrada de la base (1 o 2) | nada | tiene que existir con ese tipo: queda igual (mismo inodo) |
+| `-` (0x2D) | tipo de la entrada de la base | nada | tiene que existir con ese tipo: se borra |
+| `M` (0x4D) | tamaño (0..73728) | los bytes | tiene que ser un archivo: contenido nuevo |
+| `+` (0x2B) | (el del registro FS-05) | registro FS-05 | no tiene que existir: entrada nueva (archivo, o directorio con todo lo de abajo) |
+| `T` (0x54) | (el del registro FS-05) | registro FS-05 de otro tipo | tiene que existir con el **otro** tipo: archivo <-> directorio |
+
+Las entradas del directorio resultante son las de sus operaciones (todas menos
+`-`), en el orden del flujo, que es el del snapshot: el árbol recibido es igual
+al de `<snap>`, orden incluido (misma huella). Cada entrada de la base tiene
+que aparecer **una sola vez** (`=`, `-`, `M`, `T` o `D`); un nombre no se
+repite; a lo más 64 entradas y 32 niveles. Un `+` o `T` con un registro FS-05
+cuenta como un registro (más uno por cada nodo de su subárbol). `fs recv`
+necesita, por archivo nuevo, `1 + ceil(tamaño / 512)` bloques (más el
+indirecto si pasa de 16) y, por directorio nuevo o parchado, `1 + ceil(32 *
+entradas / 512)`; lo de los `=` no cuesta nada (la línea `ok` dice el total en
+`bloques=`).
+
+### Orden de las comprobaciones de `fs recv` incremental
+
+1. a 3. Como en FS-05: argumentos (50), destino (59, 58), montar (68, 12, 1..5),
+   destino que existe (57), tabla llena (67), ruta y lectura (53..56, 5).
+4. El flujo: menos de 44 bytes (62); magic (60); flags 2 sin verificar todavía
+   elige la cabecera de 60 bytes: menos de 64 bytes (62); CRC de la cabecera
+   (76); versión (61); más corto que lo que dice la cabecera (62); más largo
+   (63); CRC de punta a punta (64); cuenta de registros, nombre de `<snap>` o
+   de `<base>` (63).
+5. La base: no existe (73); su huella no es la de la cabecera (74).
+6. Las operaciones contra la base (75): op desconocida, raíz que no es `D`,
+   un `=`/`-` con otro tipo, `M` sobre un directorio, `D` sobre un archivo o
+   sin hijas, `+` de algo que existe, `T` del mismo tipo, una entrada de la
+   base que falta o se nombra dos veces, nombre malo o repetido, más de 64
+   entradas o 32 niveles, cuenta de registros distinta, se pasa del payload o
+   no lo cubre entero.
+7. Bloques necesarios contra libres (65); reconstrucción (65, 72, 1..5) y
+   commit.
+
+Si el byte de flags se daña, el flujo se lee con la otra cabecera y su CRC no
+calza: un incremental con flags dañado da 64 y un entero con flags 2 también
+(nunca se aplica). En un flujo entero el CRC de la cabecera sigue siendo 64
+(FS-05, sin cambios); en el incremental es 76, distinto del CRC final (64).
+
+`fs send -i` revisa: argumentos (50), nombre de la base (77), nombre de
+`<snap>` (51), montar (68, 12, 1..5), la base (73), `<snap>` (52), la ruta (53,
+54, 55, 56, 70), los recorridos (66, 69, 5, 8), la cuota (71) y la escritura
+(65). `<base>` igual a `<snap>` vale: un `D` raíz con puros `=`.
+
+### Códigos nuevos
+
+Mismo formato que FS-05 (`fs send fail` / `fs recv fail <código> <motivo>`,
+`fs huella fail`); el resto de la tabla de FS-05 vale igual.
+
+| Código | Motivo | Causa |
+|---|---|---|
+| 73 | `base-inexistente` | `recv`: la base que nombra la cabecera no es un snapshot; `send -i`: la base no existe |
+| 74 | `base-huella` | `recv`: hay un snapshot con el nombre de la base pero su huella no es la de la cabecera (otro contenido bajo el mismo nombre) |
+| 75 | `ops-malformadas` | `recv`: los CRC calzan pero una operación no calza con la base o con el formato (paso 6) |
+| 76 | `stream-crc-cabecera` | `recv`: el CRC de la cabecera incremental (byte 56) no calza |
+| 77 | `base-nombre` | `send -i`: el nombre de la base no es de 1 a 11 bytes imprimibles |
+
 ## Borrado recursivo (`fs rm -r`)
 
 `fs_remove_tree` (FS-03, revisado en FS-04 sin cambios de código) primero
@@ -625,11 +761,13 @@ tope de 1024 bloques no se llena, y si se llenara cuenta un bloque malo y
 - No tiene nada especial para las zonas: los manifiestos guardados
   (ZONA-PERSIST-01, `/etc/zonas/<nombre>`, ver docs/zonas.md) son archivos
   normales, con snapshots y rollback como cualquier otro.
-- `fs send` no es incremental (no hay `send -i`: siempre va el árbol entero)
-  ni comprime, y el flujo vive en un archivo del mismo fs: un snapshot cuyo
+- `fs send` no comprime, y el flujo (entero o incremental) vive en un archivo del mismo fs: un snapshot cuyo
   flujo pasa de 72 KiB no se puede mandar (66). Lo que el origen comparte (un
   clon) se recibe duplicado. `fs recv` no recibe sobre un snapshot que existe
   (57) ni reemplaza el árbol vivo: para usarlo, `fs rollback <snap>`.
+- FS-06: `fs recv` no acepta una base dada a mano (sale de la cabecera) y un
+  incremental solo se aplica sobre una base con la huella exacta (74). Un `M`
+  manda el archivo entero, no los bloques que cambiaron.
 
 ## Prueba
 
@@ -758,3 +896,38 @@ La generación publicada se lee del `data.img` con `dd` y `od`, como en FS-04.
   rollback s2` trae el árbol con el orden de cada directorio y el archivo de
   20 KiB con su patrón (`fs bigr`).
 - Un disco sin formato: 68 en `send` y en `recv`.
+
+## Prueba FS-06 (send -i, recv incremental)
+
+`make qemu-fs06-test` (también dentro de `make qemu-test`) corre
+`tests/qemu_fs06_test.sh` con copias nuevas de la imagen y del disco de datos.
+
+- s1: `/docs/sub/deep` (tres niveles), un archivo de 20 KiB, `/keep` sin tocar,
+  `/quita.txt`, `/quitad` con un archivo, `/tipo` (archivo), `/tipod`
+  (directorio). s2: `+ /nuevo.txt`, `+ /nd` con `/nd/f.txt`, `M
+  /docs/sub/b.txt`, `- /quita.txt`, `- /quitad`, `T /tipo` (archivo ->
+  directorio), `T /tipod` (directorio -> archivo); `fs diff s1 s2` da esas 9
+  líneas. `fs send -i s1 s2` da 17 registros y **298 bytes** (60 de cabecera,
+  234 de operaciones, 4 de CRC; contados a mano), contra **20777** de `fs send
+  s2` entero, en un commit; la huella de la cabecera es la de `fs huella s1`.
+- `fs recv` lo arma como s3 con **20 bloques** (el scrub sube exactamente 20;
+  el flujo entero de s2 necesita 73, y el archivo de 20 KiB solo, 42: lo que
+  no cambió se comparte con s1), en un commit. `fs diff s2 s3` y `fs diff s3
+  s2` dan 0, `fs diff s1 s3` da las mismas 9 líneas, `fs huella s3` es la de
+  s2 y cada archivo se lee de s3. El flujo entero de s2 se sigue recibiendo
+  como en FS-05 (17 nodos, 73 bloques, diff 0).
+- Corrupción sobre copias del flujo (con `fs poke`, `fs trunc`, `fs reseal`):
+  un byte de la cabecera (nombre de base, huella) 76 y, deshecho, el mismo
+  archivo se recibe; un byte del payload o del CRC final 64; flags 64;
+  truncado por un byte, a 63 bytes y vacío 62; con los CRC rehechos: la raíz
+  que no es `D`, la cuenta de registros y un `=` con otro tipo que la base 75,
+  otra huella 74, base `s2` (existe, otra huella) 74, base `s7` 73. `fs
+  rvfault 10` (72) y destino existente (57). Cada rechazo: sin commit, sin
+  snapshot nuevo, mismo scrub.
+- `fs send -i`: 50 (cuatro formas), 77, 51, 73, 52, 55; `fs huella` 52. Con s1
+  borrado, 73; con otro s1 (otro contenido, mismo nombre), 74: sin snapshot
+  nuevo, scrub limpio, y s3 sigue entero sin su base.
+- Segundo arranque con el mismo `data.img`: s3 sigue (misma raíz y
+  generación, `origen=recv`), `fs diff s2 s3` en 0, misma huella y mismo
+  scrub; `fs rollback s3` trae el árbol con el orden de s2 y el archivo de 20
+  KiB con su patrón (`fs bigr`).
