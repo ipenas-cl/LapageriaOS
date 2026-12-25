@@ -65,6 +65,193 @@ Una corrida anterior se cortó a los 10 min por el tope del entorno (138 `ok`,
 | fin de imagen | `0x63fa78` | `0x647a78` (tope `0x800000`) |
 | `lapageriaos.img` | 4198912 B | 4198912 B |
 
+
+# ACPI-01: RSDP, RSDT/XSDT y MADT por BIOS y por UEFI
+
+Rama `acpi-01`, desde `25745ba` (main, PR 102: APIC-01). Sin push ni PR.
+Pin de Copihue sin cambios (`COPIHUE_COMMIT ?= v0.45.47`). Sin Python: kernel
+y cargador UEFI en Copihue, prueba en bash. Un archivo fuente nuevo,
+`src/kernel/copihue/acpi.lap` (31 `.lap` versionados en
+`src/kernel/copihue`), importado después de `apic.lap`; cambios en
+`kernel.lap`, `shell.lap`, `stage2.lap` y `loader.lap`. Detalle en
+`docs/acpi.md`.
+
+## Qué hay
+
+- **Bootinfo** en `0x81C0` (magic `"LPBI"`, versión 1, RSDP, GUID,
+  firmware): la etapa 2 lo escribe con firmware 1 y RSDP 0; el cargador UEFI
+  con firmware 2 y el RSDP de la ConfigurationTable. El kernel lo copia al
+  entrar a `kmain`.
+- **BIOS**: `"RSD PTR "` alineado a 16 en el primer KiB de la EBDA (segmento
+  en `0x40E`) y en `0xE0000..0xFFFFF`. QEMU/SeaBIOS: `0x000f52e0`, rev 0,
+  OEM `BOCHS`, RSDT con 4 entradas.
+- **UEFI**: GUID de ACPI 2.0 y, de respaldo, 1.0 en
+  `EFI_SYSTEM_TABLE.ConfigurationTable`. QEMU/OVMF (`-m 256`): `0x0f77e014`,
+  rev 2, XSDT con 6 entradas. El kernel no barre la ROM por UEFI.
+- **Mapeo**: ventana de 32 páginas en `0x3FFC0000`, CR3 `0x1000`, solo
+  lectura, NX y sin usuario; vacía después del arranque.
+- **Validación**: firma, checksum de 20 bytes y, con rev >= 2, `length >= 36`
+  y checksum extendido del RSDP; firma, `36 <= length <= 64 KiB` y suma 0 mod
+  256 de la RSDT/XSDT y la MADT; raíz con entradas enteras y no nulas;
+  subentradas de la MADT con `length >= 2`, dentro de la tabla y con el
+  mínimo de su tipo (8, 12, 10).
+- **MADT**: `lapic=0xfee00000`, `PCAT_COMPAT`; CPUs (1 con `-smp 1`, 2 con
+  `-smp 2`: `apic_id` 0 y 1, enabled); I/O APIC 0 en `0xfec00000`, GSI base 0;
+  5 ISO (IRQ 0 -> GSI 2; 5, 9, 10, 11 con flags `0xd`). Topes 16/4/16, con el
+  total y lo guardado por separado.
+- **Comandos**: `acpi` y `acpitest` (27 casos de error por el mismo parser).
+
+## Estados y errores (regla `sshhole`)
+
+| `acpi_state` | Causa |
+|---|---|
+| 0 `unprobed` | todavía no se probó |
+| 1 `ok` | RSDP, raíz y MADT válidos |
+| 2 `notfound` | sin RSDP (EBDA/ROM por BIOS; el cargador no lo dio por UEFI) |
+| 3 `checksum` | suma distinta de 0 (`where`: rsdp, rsdp_ext, rsdt, xsdt, madt) |
+| 4 `length` | length fuera de rango o tabla truncada |
+| 5 `map` | `acpi_map` falló (`range`, `window` o un `MAP_E_*`) |
+| 6 `nomadt` | la raíz no tiene tabla `APIC` |
+| 7 `signature` | firma distinta de la esperada |
+| 8 `entry` | subentrada de la MADT mal formada (`off`, `type`, `len`) |
+| 9 `noroot` | RSDT y XSDT en 0 |
+| 10 `nullptr` | entrada nula en la RSDT/XSDT |
+| 11 `bootinfo` | sin bootinfo válido |
+
+| Código | Causa |
+|---|---|
+| `acpi fail 1 args` | `acpi` con palabras de más; no imprime estado |
+
+## `tests/qemu_acpi01_test.sh`
+
+`make qemu-acpi01-test`, también en `make qemu-test`. BIOS `-smp 1`, BIOS
+`-smp 2` y UEFI (OVMF) `-smp 2`; sin firmware falla salvo `ACPI01_NO_UEFI=1`.
+**10 `ok` en cada arranque (30) y `PASS qemu_acpi01_test (BIOS -smp 1, BIOS
+-smp 2 y UEFI -smp 2)`.** Comprueba la línea de arranque, el RSDP (alineado y
+en EBDA/ROM por BIOS; igual al que imprimió el cargador por UEFI), la raíz,
+la MADT (`lapic` = base de `apic`, `PCAT_COMPAT`), las CPUs, el I/O APIC, los
+ISO (IRQ 0 -> GSI 2), `acpi fail 1 args`, los 27 casos de `acpitest` y que
+`acpi` no cambia tras el re-parseo.
+
+**Contra la base `25745ba`** (`git archive` en `/tmp/acpi01-base`, compilado
+con `build/copihue/copihue` v0.45.47 reutilizado, borrado después) **falla**
+con salida 1 (`docs/acpi01-vs-base-25745ba.log`):
+
+```
+FAIL: [bios-smp1] el kernel no imprimió la línea 'acpi: ...' al arrancar
+```
+
+En `acpi-01` pasa (`docs/acpi01-vs-acpi-01.log`, salida 0).
+
+## Batería
+
+`make qemu-test` (OVMF de Homebrew, UEFI incluido, `/usr/sbin` en el PATH):
+**526 `ok`, 13 `PASS:` más `PASS qemu_apic01_test (BIOS y UEFI)` y `PASS
+qemu_acpi01_test (...)`, 0 `FAIL`, 0 `SKIP`**, salida 0; 30 `ok` son de
+`qemu_acpi01_test.sh`. Las únicas apariciones de «FAIL» están dentro de
+líneas `ok` (las `uefi: FAIL step=...` esperadas). Cuenta: `grep -c '^ok'`,
+`grep -c 'PASS:'`, `grep -c '^FAIL'`, `grep -c SKIP`.
+
+## Tamaños
+
+| | base `25745ba` | `acpi-01` |
+|---|---|---|
+| `boot.bin` | 512 B | 512 B |
+| `stage2.bin` | 2490 B | 2566 B |
+| `kernel.bin` | 1174770 B (2295 sectores) | 1197170 B (2339 sectores) |
+| `.bss` | 1182328 B en `0x51f000` | 1186424 B en `0x525000` |
+| fin de imagen | `0x63fa78` | `0x646a78` (tope `0x800000`) |
+| `loader.bin` (UEFI) | 7368 B | 8506 B |
+| `lapageriaos.img` | 4198912 B | 4198912 B |
+
+# FS-06: `fs send -i` y `fs recv` incremental estilo ZFS
+
+Rama `fs-06`, desde `eb7e8c8` (main, PR 101: FS-05; Copihue v0.45.47, sin
+cambiar el pin). Sin push ni PR. Sin Python. Detalle en `docs/fs.md` («Send y
+recv incremental (FS-06)», «Prueba FS-06»).
+
+## Qué hace
+
+- **`fs send -i <base> <snap> <ruta>`** (`fs_send_i`, `src/kernel/copihue/fs_incr.lap`,
+  archivo nuevo importado después de `fs_send.lap`): recorre base y snapshot a
+  la vez y arma un árbol de operaciones (`D` directorio parchado, `=` igual,
+  `-`, `M`, `+`, `T`), con las entradas en el orden del snapshot. Cabecera de
+  60 bytes (flags 2) con nombre, generación y **huella** de la base y su
+  CRC32; CRC32 IEEE de punta a punta.
+- **Huella**: CRC32 del payload que tendría `fs send <base>` (contenido, orden,
+  nombres; no inodos), calculada recorriendo el árbol (`sr_fp`). `fs huella
+  <snap>` la imprime. Un snapshot recibido tiene la huella de su origen.
+- **`fs recv`** detecta el tipo por los flags y valida todo antes de asignar:
+  cabecera, versión, largo, CRC de cabecera (76) y final (64), que la base
+  exista (73) y tenga esa huella (74), y cada operación contra la base (75).
+  Escribe solo nodos nuevos y directorios parchados sobre una copia COW de la
+  base (`=` reusa el inodo) y publica en un solo `fs_commit`; un error a mitad
+  de camino llama a `fs_reload`, sin huérfanos.
+- `fs send` sin `-i` da los mismos bytes que en FS-05 (`sr_serialize` partido
+  en `sr_file`/`sr_tree`, escritura en `sr_out`); `fs reseal` entiende la
+  cabecera incremental.
+
+## Códigos nuevos
+
+73 base-inexistente, 74 base-huella, 75 ops-malformadas, 76
+stream-crc-cabecera (CRC de la cabecera incremental), 77 base-nombre. Los de
+FS-05 (50..72) no cambian; en un flujo entero el CRC de la cabecera sigue
+siendo 64.
+
+## `tests/qemu_fs06_test.sh`
+
+`make qemu-fs06-test`, también en `make qemu-test`. **14 `ok`, 0 FAIL.**
+
+- s1 -> s2 con `+` (archivo y directorio), `M`, `-` (archivo y directorio) y
+  `T` en los dos sentidos; un archivo de 20 KiB y un directorio sin tocar.
+- `fs send -i s1 s2`: 17 registros, **298 bytes** (60 + 234 + 4, contados a
+  mano) contra **20777** del flujo entero; huella de la cabecera = `fs huella
+  s1`.
+- `fs recv` -> s3: **20 bloques** (el scrub sube exactamente 20) contra 73 del
+  flujo entero y 42 del archivo de 20 KiB solo; un commit; `fs diff s2 s3` y
+  `s3 s2` en 0, `fs diff s1 s3` = `fs diff s1 s2`, huella de s3 = huella de
+  s2, scrub limpio.
+- Corrupción: cabecera 76, payload y CRC final 64, flags 64; truncado (297,
+  63, 0 bytes) 62; con CRC rehechos: ops malas 75, otra huella 74, base
+  inexistente 73; `fs rvfault` 72; destino existente 57. Ninguno publica ni
+  cambia el scrub.
+- Base real borrada 73; otro s1 con otro contenido 74; s3 sigue entero sin su
+  base. Códigos de `fs send -i`: 50, 77, 51, 73, 52, 55.
+- Dos arranques: s3 sigue (misma raíz y generación), diff 0, misma huella y
+  scrub; `fs rollback s3` da el árbol con el orden de s2 y el 20 KiB.
+
+## Batería
+
+- `tests/qemu_fs06_test.sh` contra la imagen de `eb7e8c8` (compilada en
+  `/tmp/fs06-base`, borrado después): **falla**, salida 1 (`fs send -i s1
+  s2 /tmp/inc.zfs` da `fs send fail 50 argumentos`). En `fs-06`: pasa, 14 `ok`.
+- `tests/qemu_fs05_test.sh` sin cambios: 16 `ok`, 0 FAIL.
+- `make qemu-test` (BIOS y UEFI con OVMF, PATH con `/usr/sbin:/sbin`): **492
+  `ok`, 0 `FAIL`, 0 `SKIP`**, salida 0; 14 de esos `ok` son de
+  `qemu_fs06_test.sh`. Las cuatro apariciones de «FAIL» están dentro de
+  líneas `ok` (las `uefi: FAIL step=...` esperadas y el «sin FAIL» de la
+  prueba de CPU). Corren `qemu_uefi_test`, `qemu_uefi_blk_test`,
+  `stage2_big_test` y `qemu_bigkernel_test`.
+
+## Tamaños
+
+`make`, Copihue v0.45.47.
+
+| | `eb7e8c8` | `fs-06` |
+|---|---|---|
+| `boot.bin` | 512 B | 512 B |
+| `stage2.bin` | 2490 B | 2490 B (tope 4096) |
+| `kernel.bin` | 1170125 B, 2286 sectores | 1182700 B, 2310 sectores (tope 8192) |
+| `.bss` | 1178232 B | 1182328 B (pilas de send/recv incremental) |
+| fin de imagen | `0x63da78` | `0x641a78` (tope `0x800000`) |
+
+## Qué queda fuera
+
+- La base sale de la cabecera; no se puede dar a mano. Un incremental se
+  aplica solo sobre una base con la huella exacta.
+- Un `M` manda el archivo entero, no los bloques cambiados. Sin compresión;
+  el flujo sigue limitado a 72 KiB.
+
 # APIC-01: Local APIC (xAPIC) y timer del LAPIC calibrado contra el PIT
 
 Rama `apic-01`, desde `981dad0` (main, PR 99: ZONA-SVC-01). Sin push ni PR.

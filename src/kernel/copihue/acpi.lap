@@ -1,0 +1,1139 @@
+// ACPI-01: descubrimiento del RSDP, RSDT/XSDT y la tabla MADT ('APIC').
+//
+// De dónde sale el RSDP (acpi_src):
+//   - BIOS: la etapa 2 deja en BOOTINFO_PA (0x81C0) un bootinfo con firmware=1
+//     y rsdp=0. El kernel busca la firma "RSD PTR " alineada a 16 bytes en el
+//     primer KiB de la EBDA (segmento en el u16 físico 0x40E, dirección
+//     seg << 4) y después en 0xE0000..0xFFFFF.
+//   - UEFI: src/uefi/loader.lap busca en EFI_SYSTEM_TABLE.ConfigurationTable el
+//     GUID de ACPI 2.0 (8868e871-e4f1-11d3-bc22-0080c73c8881) y, si no está, el
+//     de ACPI 1.0 (eb9d2d30-2d88-11d3-9a16-0090273fc14d), y deja la dirección
+//     física en el bootinfo (firmware=2). Ahí no se barre la ROM: con rsdp=0 el
+//     estado es notfound (where=uefi).
+//
+// Mapeo: nada de ACPI se lee por la identidad baja (la página 0 no está, y en
+// UEFI las tablas pueden estar en RAM alta). acpi_map pone hasta
+// ACPI_WIN_PAGES páginas físicas en la ventana ACPI_VA de las tablas base
+// (CR3 0x1000), solo lectura, sin bit de usuario y con NX. Cada acpi_map
+// desmapea la anterior; acpi_init deja la ventana vacía al terminar. El
+// parseo corre una vez al arrancar y el comando `acpi` solo imprime lo
+// guardado.
+//
+// Validación (regla sshhole): una causa por estado; nunca se aceptan datos de
+// una tabla con checksum malo, truncada o con una subentrada mal formada.
+//   - RSDP: firma, checksum de los 20 bytes de ACPI 1.0; con revision >= 2,
+//     length >= 36 (y <= ACPI_RSDP_MAX) y checksum extendido sobre `length`
+//     bytes (36 en todo firmware conocido).
+//   - RSDT/XSDT y MADT: se mapea la cabecera (36 bytes), se compara la firma,
+//     36 <= length <= ACPI_TABLE_MAX, se mapea la tabla entera y la suma de
+//     todos sus bytes mod 256 tiene que dar 0. (length - 36) tiene que ser
+//     múltiplo del tamaño de entrada (4 en la RSDT, 8 en la XSDT) y ninguna
+//     entrada puede ser 0. De las demás tablas de la raíz solo se lee la firma.
+//   - MADT: length >= 44. Cada subentrada: quedan >= 2 bytes, length >= 2,
+//     no pasa del fin de la tabla y llega al mínimo de su tipo (8, 12, 10
+//     para los tipos 0, 1, 2). Lo que sobra de los topes (16 CPUs, 4 I/O
+//     APIC, 16 ISO) no se guarda pero se cuenta: el total y lo guardado salen
+//     por separado.
+
+// Bootinfo: lo escriben la etapa 2 (BIOS) y el cargador UEFI.
+//   +0  u32 magic BOOTINFO_MAGIC ("LPBI")
+//   +4  u32 versión (1)
+//   +8  u64 dirección física del RSDP (0: el cargador no la dio)
+//   +16 u32 GUID con que se encontró: 20 ACPI 2.0, 10 ACPI 1.0, 0 ninguno
+//   +20 u32 firmware: 1 BIOS, 2 UEFI
+const BOOTINFO_PA = 0x81C0;
+const BOOTINFO_MAGIC = 0x4942504C;
+
+const ACPI_VA = 0x3FFC0000;
+const ACPI_WIN_PAGES = 32;
+const ACPI_TABLE_MAX = 65536;
+const ACPI_RSDP_MAX = 4096;
+const ACPI_MAX_CPUS = 16;
+const ACPI_MAX_IOAPICS = 4;
+const ACPI_MAX_ISOS = 16;
+
+// acpi_state: un valor por causa. 0 todavía no se probó.
+const ACPI_S_NONE = 0;
+const ACPI_S_OK = 1;
+// No hay RSDP: ninguna firma válida en EBDA/ROM (BIOS) o el cargador no lo dio (UEFI).
+const ACPI_S_NOTFOUND = 2;
+// Checksum malo (RSDP, RSDP extendido, RSDT, XSDT o MADT: ver acpi_where).
+const ACPI_S_CSUM = 3;
+// Longitud inválida o tabla truncada.
+const ACPI_S_LEN = 4;
+// acpi_map falló: acpi_map_err tiene el MAP_E_* o un ACPI_ME_*.
+const ACPI_S_MAP = 5;
+// La raíz no tiene ninguna tabla 'APIC'.
+const ACPI_S_NOMADT = 6;
+// La firma de la tabla apuntada no es la esperada ("RSD PTR ", RSDT, XSDT, APIC).
+const ACPI_S_SIG = 7;
+// Subentrada de la MADT mal formada (acpi_bad_off, acpi_bad_type, acpi_bad_len).
+const ACPI_S_ENTRY = 8;
+// El RSDP no apunta a ninguna raíz (RSDT 0 y, con revision >= 2, XSDT 0).
+const ACPI_S_NOROOT = 9;
+// Una entrada de la RSDT/XSDT es 0.
+const ACPI_S_NULLPTR = 10;
+// No hay bootinfo (magic o versión): no se sabe de qué firmware se vino.
+const ACPI_S_BOOTINFO = 11;
+
+// acpi_where: qué estructura dio el estado.
+const ACPI_W_NONE = 0;
+const ACPI_W_RSDP = 1;
+const ACPI_W_RSDP_EXT = 2;
+const ACPI_W_RSDT = 3;
+const ACPI_W_XSDT = 4;
+const ACPI_W_MADT = 5;
+const ACPI_W_MADT_ENTRY = 6;
+const ACPI_W_TABLE = 7;
+const ACPI_W_UEFI = 8;
+const ACPI_W_BIOS = 9;
+const ACPI_W_BDA = 10;
+
+// acpi_map_err fuera de los MAP_E_* (11..17 en paging.lap).
+const ACPI_ME_NONE = 0;
+// pa negativa, con bits sobre el 52, o pa + len da la vuelta.
+const ACPI_ME_RANGE = 1;
+// El tramo no cabe en las ACPI_WIN_PAGES páginas de la ventana.
+const ACPI_ME_WIN = 2;
+
+// acpi_src
+const ACPI_SRC_NONE = 0;
+const ACPI_SRC_BIOS = 1;
+const ACPI_SRC_UEFI = 2;
+
+// acpi_from: dónde estaba el RSDP.
+const ACPI_FROM_NONE = 0;
+const ACPI_FROM_EBDA = 1;
+const ACPI_FROM_ROM = 2;
+const ACPI_FROM_BOOTINFO = 3;
+
+// Códigos del comando `acpi` (acpi fail <n> <slug>).
+const ACPI_E_ARGS = 1;
+
+let acpi_state: i64 = 0;
+let acpi_where: i64 = 0;
+let acpi_map_err: i64 = 0;
+let acpi_src: i64 = 0;
+let acpi_from: i64 = 0;
+let acpi_bi_magic: i64 = 0;
+let acpi_bi_ver: i64 = 0;
+let acpi_bi_rsdp: i64 = 0;
+let acpi_bi_guid: i64 = 0;
+let acpi_bi_fw: i64 = 0;
+let acpi_ebda: i64 = 0;
+let acpi_win_n: i64 = 0;
+let acpi_tlen: i64 = 0;
+
+let acpi_rsdp: i64 = 0;
+let acpi_rev: i64 = 0;
+let acpi_oem: [u8; 8];
+let acpi_rsdt: i64 = 0;
+let acpi_xsdt: i64 = 0;
+let acpi_root: i64 = 0;
+let acpi_root_x: i64 = 0;
+let acpi_root_n: i64 = 0;
+let acpi_madt: i64 = 0;
+let acpi_madt_len: i64 = 0;
+let acpi_madt_rev: i64 = 0;
+let acpi_lapic: i64 = 0;
+let acpi_madt_flags: i64 = 0;
+let acpi_madt_other: i64 = 0;
+let acpi_bad_off: i64 = 0;
+let acpi_bad_type: i64 = 0;
+let acpi_bad_len: i64 = 0;
+
+let acpi_ncpu: i64 = 0;
+let acpi_ncpu_en: i64 = 0;
+let acpi_cpu_id: [i64; 16];
+let acpi_cpu_apic: [i64; 16];
+let acpi_cpu_flags: [i64; 16];
+let acpi_nioapic: i64 = 0;
+let acpi_io_id: [i64; 4];
+let acpi_io_addr: [i64; 4];
+let acpi_io_gsi: [i64; 4];
+let acpi_niso: i64 = 0;
+let acpi_iso_bus: [i64; 16];
+let acpi_iso_irq: [i64; 16];
+let acpi_iso_gsi: [i64; 16];
+let acpi_iso_flags: [i64; 16];
+
+fn acpi_state_name(s: i64) -> *u8 {
+    if (s == ACPI_S_NONE) { return "unprobed"; }
+    if (s == ACPI_S_OK) { return "ok"; }
+    if (s == ACPI_S_NOTFOUND) { return "notfound"; }
+    if (s == ACPI_S_CSUM) { return "checksum"; }
+    if (s == ACPI_S_LEN) { return "length"; }
+    if (s == ACPI_S_MAP) { return "map"; }
+    if (s == ACPI_S_NOMADT) { return "nomadt"; }
+    if (s == ACPI_S_SIG) { return "signature"; }
+    if (s == ACPI_S_ENTRY) { return "entry"; }
+    if (s == ACPI_S_NOROOT) { return "noroot"; }
+    if (s == ACPI_S_NULLPTR) { return "nullptr"; }
+    if (s == ACPI_S_BOOTINFO) { return "bootinfo"; }
+    return "?";
+}
+
+fn acpi_where_name(w: i64) -> *u8 {
+    if (w == ACPI_W_NONE) { return "-"; }
+    if (w == ACPI_W_RSDP) { return "rsdp"; }
+    if (w == ACPI_W_RSDP_EXT) { return "rsdp_ext"; }
+    if (w == ACPI_W_RSDT) { return "rsdt"; }
+    if (w == ACPI_W_XSDT) { return "xsdt"; }
+    if (w == ACPI_W_MADT) { return "madt"; }
+    if (w == ACPI_W_MADT_ENTRY) { return "madt_entry"; }
+    if (w == ACPI_W_TABLE) { return "table"; }
+    if (w == ACPI_W_UEFI) { return "uefi"; }
+    if (w == ACPI_W_BIOS) { return "bios"; }
+    if (w == ACPI_W_BDA) { return "bda"; }
+    return "?";
+}
+
+fn acpi_src_name(s: i64) -> *u8 {
+    if (s == ACPI_SRC_BIOS) { return "bios"; }
+    if (s == ACPI_SRC_UEFI) { return "uefi"; }
+    return "none";
+}
+
+fn acpi_from_name(f: i64) -> *u8 {
+    if (f == ACPI_FROM_EBDA) { return "ebda"; }
+    if (f == ACPI_FROM_ROM) { return "rom"; }
+    if (f == ACPI_FROM_BOOTINFO) { return "bootinfo"; }
+    return "none";
+}
+
+fn acpi_map_err_name(e: i64) -> *u8 {
+    if (e == ACPI_ME_NONE) { return "none"; }
+    if (e == ACPI_ME_RANGE) { return "range"; }
+    if (e == ACPI_ME_WIN) { return "window"; }
+    return map_err_name(e);
+}
+
+// Estado de error con su estructura. Devuelve el estado.
+fn acpi_fail(s: i64, w: i64) -> i64 {
+    acpi_state = s;
+    acpi_where = w;
+    return s;
+}
+
+// Lecturas por byte (sin suponer alineación ni extensión de signo).
+fn acpi_u8(va: i64, off: i64) -> i64 {
+    let p: *u8 = (va + off) as *u8;
+    return p[0] & 0xFF;
+}
+
+fn acpi_u16(va: i64, off: i64) -> i64 {
+    return acpi_u8(va, off) | (acpi_u8(va, off + 1) << 8);
+}
+
+fn acpi_u32(va: i64, off: i64) -> i64 {
+    return acpi_u16(va, off) | (acpi_u16(va, off + 2) << 16);
+}
+
+fn acpi_u64(va: i64, off: i64) -> i64 {
+    return acpi_u32(va, off) | (acpi_u32(va, off + 4) << 32);
+}
+
+// Suma de n bytes mod 256.
+fn acpi_sum(va: i64, n: i64) -> i64 {
+    let s = 0;
+    let i = 0;
+    while (i < n) {
+        s = s + acpi_u8(va, i);
+        i = i + 1;
+    }
+    return s & 0xFF;
+}
+
+// 1 si los n bytes de va son los de s.
+fn acpi_sig_is(va: i64, s: *u8, n: i64) -> i64 {
+    let i = 0;
+    while (i < n) {
+        if (acpi_u8(va, i) != (s[i] & 0xFF)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Saca las páginas de la ventana.
+fn acpi_unmap() -> i64 {
+    let k = 0;
+    while (k < acpi_win_n) {
+        let pa: i64 = 0;
+        unmap_in(0x1000, ACPI_VA + k * 4096, &pa);
+        k = k + 1;
+    }
+    acpi_win_n = 0;
+    return 0;
+}
+
+// Mapea el tramo físico [pa, pa + len) en la ventana, solo lectura. Devuelve
+// la va de pa, o 0 con la causa en acpi_map_err (la ventana queda vacía).
+fn acpi_map(pa: i64, len: i64) -> i64 {
+    acpi_unmap();
+    acpi_map_err = ACPI_ME_NONE;
+    if (pa < 0 || len <= 0 || (pa >> 52) != 0) {
+        acpi_map_err = ACPI_ME_RANGE;
+        return 0;
+    }
+    let end = pa + len;
+    if (end < pa || (end >> 52) != 0) {
+        acpi_map_err = ACPI_ME_RANGE;
+        return 0;
+    }
+    let base = (pa >> 12) << 12;
+    let n = (end - base + 4095) >> 12;
+    if (n > ACPI_WIN_PAGES) {
+        acpi_map_err = ACPI_ME_WIN;
+        return 0;
+    }
+    let k = 0;
+    while (k < n) {
+        let r = map_in(0x1000, ACPI_VA + k * 4096, base + k * 4096, 1 | pte_nx_bit());
+        if (r != MAP_OK) {
+            acpi_map_err = r;
+            acpi_unmap();
+            return 0;
+        }
+        acpi_win_n = k + 1;
+        k = k + 1;
+    }
+    return ACPI_VA + (pa - base);
+}
+
+// Lee el bootinfo de la etapa 2 o del cargador UEFI. Va antes de pmm_init:
+// la identidad baja de 2 MiB todavía tiene 0x8000.
+fn acpi_bootinfo() -> i64 {
+    let p: *u32 = BOOTINFO_PA as *u32;
+    acpi_bi_magic = p[0] & 0xFFFFFFFF;
+    acpi_bi_ver = p[1] & 0xFFFFFFFF;
+    acpi_bi_rsdp = (p[2] & 0xFFFFFFFF) | ((p[3] & 0xFFFFFFFF) << 32);
+    acpi_bi_guid = p[4] & 0xFFFFFFFF;
+    acpi_bi_fw = p[5] & 0xFFFFFFFF;
+    return 0;
+}
+
+// Valida un candidato a RSDP en va, con `room` bytes mapeados desde va.
+// ACPI_S_OK o el estado (acpi_where queda en rsdp o rsdp_ext).
+fn acpi_rsdp_check(va: i64, room: i64) -> i64 {
+    if (room < 20) { return acpi_fail(ACPI_S_LEN, ACPI_W_RSDP); }
+    if (acpi_sig_is(va, "RSD PTR ", 8) == 0) { return acpi_fail(ACPI_S_SIG, ACPI_W_RSDP); }
+    if (acpi_sum(va, 20) != 0) { return acpi_fail(ACPI_S_CSUM, ACPI_W_RSDP); }
+    let rev = acpi_u8(va, 15);
+    if (rev >= 2) {
+        if (room < 36) { return acpi_fail(ACPI_S_LEN, ACPI_W_RSDP_EXT); }
+        let len = acpi_u32(va, 20);
+        if (len < 36 || len > ACPI_RSDP_MAX || len > room) { return acpi_fail(ACPI_S_LEN, ACPI_W_RSDP_EXT); }
+        if (acpi_sum(va, len) != 0) { return acpi_fail(ACPI_S_CSUM, ACPI_W_RSDP_EXT); }
+    }
+    return ACPI_S_OK;
+}
+
+// Copia los campos de un RSDP ya validado.
+fn acpi_rsdp_take(va: i64, pa: i64) -> i64 {
+    acpi_rsdp = pa;
+    acpi_rev = acpi_u8(va, 15);
+    let i = 0;
+    while (i < 6) {
+        acpi_oem[i] = acpi_u8(va, 9 + i) as u8;
+        i = i + 1;
+    }
+    acpi_oem[6] = 0;
+    acpi_rsdt = acpi_u32(va, 16);
+    acpi_xsdt = 0;
+    if (acpi_rev >= 2) { acpi_xsdt = acpi_u64(va, 24); }
+    return 0;
+}
+
+// Barre [pa, pa + len) en pasos de 16. ACPI_S_OK si encontró uno válido; si no,
+// el primer fallo de un candidato con la firma, o ACPI_S_NOTFOUND.
+fn acpi_scan(pa: i64, len: i64) -> i64 {
+    let va = acpi_map(pa, len);
+    if (va == 0) { return acpi_fail(ACPI_S_MAP, ACPI_W_BIOS); }
+    let first = ACPI_S_NOTFOUND;
+    let first_w = ACPI_W_BIOS;
+    let off = 0;
+    while (off + 8 <= len) {
+        if (acpi_sig_is(va + off, "RSD PTR ", 8) != 0) {
+            let r = acpi_rsdp_check(va + off, len - off);
+            if (r == ACPI_S_OK) {
+                acpi_rsdp_take(va + off, pa + off);
+                return ACPI_S_OK;
+            }
+            if (first == ACPI_S_NOTFOUND) {
+                first = r;
+                first_w = acpi_where;
+            }
+        }
+        off = off + 16;
+    }
+    return acpi_fail(first, first_w);
+}
+
+// BIOS: EBDA (primer KiB) y después 0xE0000..0xFFFFF.
+fn acpi_find_bios() -> i64 {
+    let bda = acpi_map(0x40E, 2);
+    if (bda == 0) { return acpi_fail(ACPI_S_MAP, ACPI_W_BDA); }
+    let seg = acpi_u16(bda, 0);
+    acpi_ebda = seg << 4;
+    let worst = ACPI_S_NOTFOUND;
+    let worst_w = ACPI_W_BIOS;
+    // Una EBDA fuera de la memoria convencional (o sin segmento) no se lee.
+    if (seg != 0 && acpi_ebda >= 0x500 && acpi_ebda + 1024 <= 0xA0000) {
+        let r = acpi_scan(acpi_ebda, 1024);
+        if (r == ACPI_S_OK) {
+            acpi_from = ACPI_FROM_EBDA;
+            return ACPI_S_OK;
+        }
+        if (r == ACPI_S_MAP) { return r; }
+        if (r != ACPI_S_NOTFOUND) {
+            worst = r;
+            worst_w = acpi_where;
+        }
+    }
+    let r2 = acpi_scan(0xE0000, 0x20000);
+    if (r2 == ACPI_S_OK) {
+        acpi_from = ACPI_FROM_ROM;
+        return ACPI_S_OK;
+    }
+    if (r2 == ACPI_S_MAP) { return r2; }
+    if (r2 != ACPI_S_NOTFOUND) { return r2; }
+    return acpi_fail(worst, worst_w);
+}
+
+// UEFI: el RSDP del bootinfo, sin barrer nada.
+fn acpi_find_uefi() -> i64 {
+    if (acpi_bi_rsdp == 0) { return acpi_fail(ACPI_S_NOTFOUND, ACPI_W_UEFI); }
+    let va = acpi_map(acpi_bi_rsdp, 36);
+    if (va == 0) { return acpi_fail(ACPI_S_MAP, ACPI_W_RSDP); }
+    let r = acpi_rsdp_check(va, 36);
+    if (r != ACPI_S_OK) { return r; }
+    // Con revision >= 2 y un length mayor que 36, se vuelve a mapear entero.
+    if (acpi_u8(va, 15) >= 2 && acpi_u32(va, 20) > 36) {
+        let len = acpi_u32(va, 20);
+        va = acpi_map(acpi_bi_rsdp, len);
+        if (va == 0) { return acpi_fail(ACPI_S_MAP, ACPI_W_RSDP_EXT); }
+        r = acpi_rsdp_check(va, len);
+        if (r != ACPI_S_OK) { return r; }
+    }
+    acpi_rsdp_take(va, acpi_bi_rsdp);
+    acpi_from = ACPI_FROM_BOOTINFO;
+    return ACPI_S_OK;
+}
+
+// Mapea y valida una tabla con cabecera ACPI: firma sig, 36 <= length <=
+// ACPI_TABLE_MAX y checksum de length bytes. Devuelve la va (ventana) y deja
+// length en acpi_tlen, o 0 con el estado puesto.
+fn acpi_table(pa: i64, sig: *u8, w: i64) -> i64 {
+    acpi_tlen = 0;
+    let va = acpi_map(pa, 36);
+    if (va == 0) {
+        acpi_fail(ACPI_S_MAP, w);
+        return 0;
+    }
+    if (acpi_sig_is(va, sig, 4) == 0) {
+        acpi_fail(ACPI_S_SIG, w);
+        return 0;
+    }
+    let len = acpi_u32(va, 4);
+    if (len < 36 || len > ACPI_TABLE_MAX) {
+        acpi_fail(ACPI_S_LEN, w);
+        return 0;
+    }
+    va = acpi_map(pa, len);
+    if (va == 0) {
+        acpi_fail(ACPI_S_MAP, w);
+        return 0;
+    }
+    if (acpi_sum(va, len) != 0) {
+        acpi_fail(ACPI_S_CSUM, w);
+        return 0;
+    }
+    acpi_tlen = len;
+    return va;
+}
+
+// Recorre la RSDT o la XSDT y deja en acpi_madt la primera tabla 'APIC'.
+fn acpi_find_madt() -> i64 {
+    let w = ACPI_W_RSDT;
+    let sig: *u8 = "RSDT";
+    let esz = 4;
+    acpi_root = acpi_rsdt;
+    acpi_root_x = 0;
+    if (acpi_rev >= 2 && acpi_xsdt != 0) {
+        w = ACPI_W_XSDT;
+        sig = "XSDT";
+        esz = 8;
+        acpi_root = acpi_xsdt;
+        acpi_root_x = 1;
+    }
+    if (acpi_root == 0) { return acpi_fail(ACPI_S_NOROOT, w); }
+    let va = acpi_table(acpi_root, sig, w);
+    if (va == 0) { return acpi_state; }
+    let len = acpi_tlen;
+    if (((len - 36) % esz) != 0) { return acpi_fail(ACPI_S_LEN, w); }
+    acpi_root_n = (len - 36) / esz;
+    let i = 0;
+    while (i < acpi_root_n) {
+        // La raíz ya pasó el checksum; se vuelve a mapear solo la entrada.
+        let ev = acpi_map(acpi_root + 36 + i * esz, esz);
+        if (ev == 0) { return acpi_fail(ACPI_S_MAP, w); }
+        let pa = acpi_u32(ev, 0);
+        if (esz == 8) { pa = acpi_u64(ev, 0); }
+        if (pa == 0) { return acpi_fail(ACPI_S_NULLPTR, w); }
+        let hv = acpi_map(pa, 4);
+        if (hv == 0) { return acpi_fail(ACPI_S_MAP, ACPI_W_TABLE); }
+        if (acpi_sig_is(hv, "APIC", 4) != 0) {
+            acpi_madt = pa;
+            return ACPI_S_OK;
+        }
+        i = i + 1;
+    }
+    return acpi_fail(ACPI_S_NOMADT, w);
+}
+
+// Una subentrada mal formada: estado entry con su posición.
+fn acpi_bad_entry(off: i64, t: i64, l: i64) -> i64 {
+    acpi_bad_off = off;
+    acpi_bad_type = t;
+    acpi_bad_len = l;
+    return acpi_fail(ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+}
+
+// Valida la MADT y llena las listas.
+fn acpi_parse_madt() -> i64 {
+    let va = acpi_table(acpi_madt, "APIC", ACPI_W_MADT);
+    if (va == 0) { return acpi_state; }
+    let len = acpi_tlen;
+    acpi_madt_len = len;
+    if (len < 44) { return acpi_fail(ACPI_S_LEN, ACPI_W_MADT); }
+    acpi_madt_rev = acpi_u8(va, 8);
+    acpi_lapic = acpi_u32(va, 36);
+    acpi_madt_flags = acpi_u32(va, 40);
+    let off = 44;
+    while (off < len) {
+        if (len - off < 2) { return acpi_bad_entry(off, 0 - 1, len - off); }
+        let t = acpi_u8(va, off);
+        let el = acpi_u8(va, off + 1);
+        if (el < 2 || off + el > len) { return acpi_bad_entry(off, t, el); }
+        if (t == 0) {
+            if (el < 8) { return acpi_bad_entry(off, t, el); }
+            let fl = acpi_u32(va, off + 4);
+            if (acpi_ncpu < ACPI_MAX_CPUS) {
+                acpi_cpu_id[acpi_ncpu] = acpi_u8(va, off + 2);
+                acpi_cpu_apic[acpi_ncpu] = acpi_u8(va, off + 3);
+                acpi_cpu_flags[acpi_ncpu] = fl;
+            }
+            acpi_ncpu = acpi_ncpu + 1;
+            if ((fl & 1) != 0) { acpi_ncpu_en = acpi_ncpu_en + 1; }
+        } else {
+            if (t == 1) {
+                if (el < 12) { return acpi_bad_entry(off, t, el); }
+                if (acpi_nioapic < ACPI_MAX_IOAPICS) {
+                    acpi_io_id[acpi_nioapic] = acpi_u8(va, off + 2);
+                    acpi_io_addr[acpi_nioapic] = acpi_u32(va, off + 4);
+                    acpi_io_gsi[acpi_nioapic] = acpi_u32(va, off + 8);
+                }
+                acpi_nioapic = acpi_nioapic + 1;
+            } else {
+                if (t == 2) {
+                    if (el < 10) { return acpi_bad_entry(off, t, el); }
+                    if (acpi_niso < ACPI_MAX_ISOS) {
+                        acpi_iso_bus[acpi_niso] = acpi_u8(va, off + 2);
+                        acpi_iso_irq[acpi_niso] = acpi_u8(va, off + 3);
+                        acpi_iso_gsi[acpi_niso] = acpi_u32(va, off + 4);
+                        acpi_iso_flags[acpi_niso] = acpi_u16(va, off + 8);
+                    }
+                    acpi_niso = acpi_niso + 1;
+                } else {
+                    acpi_madt_other = acpi_madt_other + 1;
+                }
+            }
+        }
+        off = off + el;
+    }
+    return ACPI_S_OK;
+}
+
+fn acpi_probe() -> i64 {
+    if (acpi_bi_magic != BOOTINFO_MAGIC || acpi_bi_ver != 1) {
+        return acpi_fail(ACPI_S_BOOTINFO, ACPI_W_NONE);
+    }
+    let r = 0;
+    if (acpi_bi_fw == 1) {
+        acpi_src = ACPI_SRC_BIOS;
+        r = acpi_find_bios();
+    } else {
+        if (acpi_bi_fw == 2) {
+            acpi_src = ACPI_SRC_UEFI;
+            r = acpi_find_uefi();
+        } else {
+            return acpi_fail(ACPI_S_BOOTINFO, ACPI_W_NONE);
+        }
+    }
+    if (r != ACPI_S_OK) { return r; }
+    r = acpi_find_madt();
+    if (r != ACPI_S_OK) { return r; }
+    r = acpi_parse_madt();
+    if (r != ACPI_S_OK) { return r; }
+    return acpi_fail(ACPI_S_OK, ACPI_W_NONE);
+}
+
+// Descubre y parsea ACPI (con CR3 0x1000) y deja la ventana vacía. Imprime
+// `acpi: ok src=... rev=... cpus=N ioapics=N isos=N` o
+// `acpi: fail <estado> where=<estructura> src=...`. Devuelve acpi_state.
+fn acpi_init() -> i64 {
+    let old = lapic_cr3_in();
+    acpi_probe();
+    acpi_unmap();
+    lapic_cr3_out(old);
+    if (acpi_state == ACPI_S_OK) {
+        puts("acpi: ok src=");
+        puts(acpi_src_name(acpi_src));
+        puts(" rev=");
+        put_int(acpi_rev);
+        puts(" cpus=");
+        put_int(acpi_ncpu);
+        puts(" ioapics=");
+        put_int(acpi_nioapic);
+        puts(" isos=");
+        put_int(acpi_niso);
+        puts("\n");
+    } else {
+        puts("acpi: fail ");
+        puts(acpi_state_name(acpi_state));
+        puts(" where=");
+        puts(acpi_where_name(acpi_where));
+        puts(" src=");
+        puts(acpi_src_name(acpi_src));
+        puts("\n");
+    }
+    return acpi_state;
+}
+
+// 0x + 8 dígitos si cabe en 32 bits, si no 16.
+fn acpi_hex(v: i64) -> i64 {
+    if ((v >> 32) != 0) {
+        put_hex64(v);
+    } else {
+        put_hex(v);
+    }
+    return 0;
+}
+
+// OEM ID del RSDP: sin los espacios del final; lo no imprimible sale como '?'.
+fn acpi_put_oem() -> i64 {
+    let n = 6;
+    while (n > 0 && (acpi_oem[n - 1] == ' ' || acpi_oem[n - 1] == 0)) { n = n - 1; }
+    if (n == 0) {
+        puts("-");
+        return 0;
+    }
+    let i = 0;
+    while (i < n) {
+        let c = acpi_oem[i] & 0xFF;
+        if (c <= ' ' || c > '~') { c = '?'; }
+        putc(c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn acpi_min(a: i64, b: i64) -> i64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+// `acpi`: lo que se parseó al arrancar. Con argumentos: acpi fail 1 args.
+fn cmd_acpi() -> i64 {
+    let i = 4;
+    while (i < line_len && line[i] == ' ') { i = i + 1; }
+    if (i < line_len) {
+        puts("acpi fail ");
+        put_int(ACPI_E_ARGS);
+        puts(" args\n");
+        return ACPI_E_ARGS;
+    }
+    puts("acpi state=");
+    puts(acpi_state_name(acpi_state));
+    puts(" src=");
+    puts(acpi_src_name(acpi_src));
+    puts(" rsdp_from=");
+    puts(acpi_from_name(acpi_from));
+    puts("\n");
+    if (acpi_state != ACPI_S_OK) {
+        puts("acpi where=");
+        puts(acpi_where_name(acpi_where));
+        if (acpi_state == ACPI_S_MAP) {
+            puts(" map=");
+            puts(acpi_map_err_name(acpi_map_err));
+        }
+        if (acpi_state == ACPI_S_ENTRY) {
+            puts(" off=");
+            put_int(acpi_bad_off);
+            puts(" type=");
+            put_int(acpi_bad_type);
+            puts(" len=");
+            put_int(acpi_bad_len);
+        }
+        if (acpi_state == ACPI_S_BOOTINFO) {
+            puts(" magic=");
+            put_hex(acpi_bi_magic);
+            puts(" fw=");
+            put_int(acpi_bi_fw);
+        }
+        puts("\n");
+        return 0;
+    }
+    puts("acpi rsdp=");
+    acpi_hex(acpi_rsdp);
+    puts(" rev=");
+    put_int(acpi_rev);
+    puts(" oem=");
+    acpi_put_oem();
+    if (acpi_src == ACPI_SRC_UEFI) {
+        puts(" guid=");
+        if (acpi_bi_guid == 20) {
+            puts("acpi20");
+        } else {
+            if (acpi_bi_guid == 10) { puts("acpi10"); } else { puts("?"); }
+        }
+    }
+    puts("\n");
+    puts("acpi root=");
+    if (acpi_root_x != 0) { puts("xsdt"); } else { puts("rsdt"); }
+    puts(" rsdt=");
+    acpi_hex(acpi_rsdt);
+    puts(" xsdt=");
+    acpi_hex(acpi_xsdt);
+    puts(" entries=");
+    put_int(acpi_root_n);
+    puts("\n");
+    puts("acpi madt=");
+    acpi_hex(acpi_madt);
+    puts(" len=");
+    put_int(acpi_madt_len);
+    puts(" lapic=");
+    put_hex(acpi_lapic);
+    puts(" flags=");
+    put_hex(acpi_madt_flags);
+    puts(" pcat_compat=");
+    put_int(acpi_madt_flags & 1);
+    puts(" other=");
+    put_int(acpi_madt_other);
+    puts("\n");
+    puts("acpi cpus=");
+    put_int(acpi_ncpu);
+    puts(" enabled=");
+    put_int(acpi_ncpu_en);
+    puts(" stored=");
+    put_int(acpi_min(acpi_ncpu, ACPI_MAX_CPUS));
+    puts("\n");
+    let k = 0;
+    while (k < acpi_min(acpi_ncpu, ACPI_MAX_CPUS)) {
+        puts("acpi cpu acpi_id=");
+        put_int(acpi_cpu_id[k]);
+        puts(" apic_id=");
+        put_int(acpi_cpu_apic[k]);
+        puts(" flags=");
+        put_hex(acpi_cpu_flags[k]);
+        puts(" enabled=");
+        put_int(acpi_cpu_flags[k] & 1);
+        puts(" online_capable=");
+        put_int((acpi_cpu_flags[k] >> 1) & 1);
+        puts("\n");
+        k = k + 1;
+    }
+    puts("acpi ioapics=");
+    put_int(acpi_nioapic);
+    puts(" stored=");
+    put_int(acpi_min(acpi_nioapic, ACPI_MAX_IOAPICS));
+    puts("\n");
+    k = 0;
+    while (k < acpi_min(acpi_nioapic, ACPI_MAX_IOAPICS)) {
+        puts("acpi ioapic id=");
+        put_int(acpi_io_id[k]);
+        puts(" addr=");
+        put_hex(acpi_io_addr[k]);
+        puts(" gsi_base=");
+        put_int(acpi_io_gsi[k]);
+        puts("\n");
+        k = k + 1;
+    }
+    puts("acpi isos=");
+    put_int(acpi_niso);
+    puts(" stored=");
+    put_int(acpi_min(acpi_niso, ACPI_MAX_ISOS));
+    puts("\n");
+    k = 0;
+    while (k < acpi_min(acpi_niso, ACPI_MAX_ISOS)) {
+        puts("acpi iso bus=");
+        put_int(acpi_iso_bus[k]);
+        puts(" irq=");
+        put_int(acpi_iso_irq[k]);
+        puts(" -> gsi=");
+        put_int(acpi_iso_gsi[k]);
+        puts(" flags=");
+        put_hex(acpi_iso_flags[k]);
+        puts("\n");
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// `acpitest`: los caminos de error del parser, que el firmware de QEMU nunca
+// da. Arma tablas en acpi_tbuf (en la .bss de la imagen: físico contiguo),
+// las pasa por las mismas funciones (acpi_map, acpi_rsdp_check,
+// acpi_find_madt, acpi_parse_madt) y compara el estado y la estructura con lo
+// esperado. Al final borra lo parseado y vuelve a parsear las tablas reales
+// (acpi_probe), con el mismo resultado que al arrancar.
+
+let acpi_tbuf: [u8; 1024];
+let acpi_tpass: i64 = 0;
+let acpi_tfail: i64 = 0;
+
+fn acpi_tpa() -> i64 {
+    return hh_phys(&acpi_tbuf[0] as i64);
+}
+
+fn at_w8(o: i64, v: i64) -> i64 {
+    acpi_tbuf[o] = (v & 0xFF) as u8;
+    return 0;
+}
+
+fn at_w16(o: i64, v: i64) -> i64 {
+    at_w8(o, v);
+    at_w8(o + 1, v >> 8);
+    return 0;
+}
+
+fn at_w32(o: i64, v: i64) -> i64 {
+    at_w16(o, v);
+    at_w16(o + 2, v >> 16);
+    return 0;
+}
+
+fn at_ws(o: i64, s: *u8, n: i64) -> i64 {
+    let i = 0;
+    while (i < n) {
+        at_w8(o + i, s[i]);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn at_zero() -> i64 {
+    let i = 0;
+    while (i < 1024) {
+        acpi_tbuf[i] = 0;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Checksum del tramo [o, o + n): el byte ck se ajusta para que sume 0.
+fn at_fix(o: i64, n: i64, ck: i64) -> i64 {
+    acpi_tbuf[ck] = 0;
+    let s = 0;
+    let i = 0;
+    while (i < n) {
+        s = s + (acpi_tbuf[o + i] & 0xFF);
+        i = i + 1;
+    }
+    at_w8(ck, 256 - (s & 0xFF));
+    return 0;
+}
+
+// Cabecera ACPI en o con firma sig y length len (sin checksum).
+fn at_hdr(o: i64, sig: *u8, len: i64) -> i64 {
+    at_ws(o, sig, 4);
+    at_w32(o + 4, len);
+    at_w8(o + 8, 3);
+    at_ws(o + 10, "LPTEST", 6);
+    return 0;
+}
+
+// MADT válida en 0: LAPIC 0xFEE00000, PCAT_COMPAT, dos CPUs (apic_id 0 y 1),
+// un I/O APIC (id 7, 0xFEC00000, GSI 0) y un ISO (IRQ 0 -> GSI 2). 82 bytes.
+fn at_madt() -> i64 {
+    at_zero();
+    at_hdr(0, "APIC", 82);
+    at_w32(36, 0xFEE00000);
+    at_w32(40, 1);
+    at_w8(44, 0); at_w8(45, 8); at_w8(46, 0); at_w8(47, 0); at_w32(48, 1);
+    at_w8(52, 0); at_w8(53, 8); at_w8(54, 1); at_w8(55, 1); at_w32(56, 1);
+    at_w8(60, 1); at_w8(61, 12); at_w8(62, 7); at_w32(64, 0xFEC00000); at_w32(68, 0);
+    at_w8(72, 2); at_w8(73, 10); at_w8(74, 0); at_w8(75, 0); at_w32(76, 2); at_w16(80, 0);
+    return 82;
+}
+
+// Borra lo parseado (no el bootinfo).
+fn acpi_reset() -> i64 {
+    acpi_state = ACPI_S_NONE;
+    acpi_where = ACPI_W_NONE;
+    acpi_map_err = ACPI_ME_NONE;
+    acpi_src = ACPI_SRC_NONE;
+    acpi_from = ACPI_FROM_NONE;
+    acpi_rsdp = 0;
+    acpi_rev = 0;
+    acpi_rsdt = 0;
+    acpi_xsdt = 0;
+    acpi_root = 0;
+    acpi_root_x = 0;
+    acpi_root_n = 0;
+    acpi_madt = 0;
+    acpi_madt_len = 0;
+    acpi_madt_rev = 0;
+    acpi_lapic = 0;
+    acpi_madt_flags = 0;
+    acpi_madt_other = 0;
+    acpi_bad_off = 0;
+    acpi_bad_type = 0;
+    acpi_bad_len = 0;
+    acpi_ncpu = 0;
+    acpi_ncpu_en = 0;
+    acpi_nioapic = 0;
+    acpi_niso = 0;
+    return 0;
+}
+
+// Compara el resultado de un caso y lo imprime.
+fn at_check(name: *u8, got: i64, want: i64, wantw: i64) -> i64 {
+    let ok = 0;
+    if (got == want && acpi_where == wantw) { ok = 1; }
+    if (want == ACPI_S_OK && got == ACPI_S_OK) { ok = 1; }
+    if (ok != 0) {
+        acpi_tpass = acpi_tpass + 1;
+        puts("acpitest ok ");
+    } else {
+        acpi_tfail = acpi_tfail + 1;
+        puts("acpitest FAIL ");
+    }
+    puts(name);
+    puts(" state=");
+    puts(acpi_state_name(got));
+    puts(" where=");
+    if (got == ACPI_S_OK) { puts("-"); } else { puts(acpi_where_name(acpi_where)); }
+    if (ok == 0) {
+        puts(" want=");
+        puts(acpi_state_name(want));
+        puts("/");
+        puts(acpi_where_name(wantw));
+    }
+    puts("\n");
+    return ok;
+}
+
+// La MADT de acpi_tbuf (ya armada) por acpi_parse_madt.
+fn at_madt_case(name: *u8, want: i64, wantw: i64) -> i64 {
+    acpi_reset();
+    acpi_madt = acpi_tpa();
+    let r = acpi_parse_madt();
+    acpi_unmap();
+    return at_check(name, r, want, wantw);
+}
+
+// El RSDP de acpi_tbuf por acpi_rsdp_check (36 bytes mapeados).
+fn at_rsdp_case(name: *u8, want: i64, wantw: i64) -> i64 {
+    acpi_reset();
+    let va = acpi_map(acpi_tpa(), 36);
+    let r = ACPI_S_MAP;
+    if (va != 0) { r = acpi_rsdp_check(va, 36); }
+    acpi_unmap();
+    return at_check(name, r, want, wantw);
+}
+
+// RSDP 1.0 (rev 0) o 2.0 (rev 2, length 36) válido en 0.
+fn at_rsdp(rev: i64) -> i64 {
+    at_zero();
+    at_ws(0, "RSD PTR ", 8);
+    at_ws(9, "LPTEST", 6);
+    at_w8(15, rev);
+    at_w32(16, 0x1000);
+    if (rev >= 2) {
+        at_w32(20, 36);
+        at_w32(24, 0x2000);
+    }
+    at_fix(0, 20, 8);
+    if (rev >= 2) { at_fix(0, 36, 32); }
+    return 0;
+}
+
+// RSDT en 0 con n entradas de 4 bytes (len = 36 + 4n + extra). La entrada 0
+// apunta a la tabla en 512 (firma sig2, 36 bytes, con checksum).
+fn at_rsdt_case(name: *u8, n: i64, extra: i64, e0: i64, sig2: *u8, want: i64, wantw: i64) -> i64 {
+    at_zero();
+    let len = 36 + 4 * n + extra;
+    at_hdr(0, "RSDT", len);
+    if (n > 0) { at_w32(36, e0); }
+    at_fix(0, len, 9);
+    at_hdr(512, sig2, 36);
+    at_fix(512, 36, 512 + 9);
+    acpi_reset();
+    acpi_rev = 0;
+    acpi_rsdt = acpi_tpa();
+    let r = acpi_find_madt();
+    acpi_unmap();
+    let ok = at_check(name, r, want, wantw);
+    return ok;
+}
+
+fn acpi_selftest() -> i64 {
+    acpi_tpass = 0;
+    acpi_tfail = 0;
+    let pa = acpi_tpa();
+    // MADT válida: las listas salen como se armaron.
+    at_madt();
+    at_fix(0, 82, 9);
+    if (at_madt_case("madt_good", ACPI_S_OK, ACPI_W_NONE) != 0) {
+        if (acpi_ncpu != 2 || acpi_ncpu_en != 2 || acpi_cpu_apic[1] != 1 || acpi_nioapic != 1
+            || acpi_io_addr[0] != 0xFEC00000 || acpi_io_id[0] != 7 || acpi_niso != 1
+            || acpi_iso_gsi[0] != 2 || acpi_lapic != 0xFEE00000 || (acpi_madt_flags & 1) != 1) {
+            acpi_tpass = acpi_tpass - 1;
+            acpi_tfail = acpi_tfail + 1;
+            puts("acpitest FAIL madt_good fields\n");
+        }
+    }
+    // Checksum: un bit cambiado.
+    at_madt();
+    at_fix(0, 82, 9);
+    at_w8(50, acpi_tbuf[50] ^ 1);
+    at_madt_case("madt_checksum", ACPI_S_CSUM, ACPI_W_MADT);
+    // Firma.
+    at_madt();
+    at_ws(0, "APIX", 4);
+    at_fix(0, 82, 9);
+    at_madt_case("madt_signature", ACPI_S_SIG, ACPI_W_MADT);
+    // length < 36, 36 <= length < 44, length > ACPI_TABLE_MAX.
+    at_madt();
+    at_w32(4, 30);
+    at_fix(0, 30, 9);
+    at_madt_case("madt_len30", ACPI_S_LEN, ACPI_W_MADT);
+    at_madt();
+    at_w32(4, 40);
+    at_fix(0, 40, 9);
+    at_madt_case("madt_len40", ACPI_S_LEN, ACPI_W_MADT);
+    at_madt();
+    at_w32(4, 0x20000);
+    at_madt_case("madt_toolong", ACPI_S_LEN, ACPI_W_MADT);
+    // Subentradas: length 0 y 1 (bucle infinito), más allá del fin, bajo el
+    // mínimo de los tipos 0, 1 y 2, y un byte suelto al final.
+    at_madt();
+    at_w8(45, 0);
+    at_fix(0, 82, 9);
+    at_madt_case("entry_len0", ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+    at_madt();
+    at_w8(45, 1);
+    at_fix(0, 82, 9);
+    at_madt_case("entry_len1", ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+    at_madt();
+    at_w8(73, 20);
+    at_fix(0, 82, 9);
+    at_madt_case("entry_past_end", ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+    at_madt();
+    at_w8(45, 6);
+    at_fix(0, 82, 9);
+    at_madt_case("entry_short_lapic", ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+    at_madt();
+    at_w8(61, 8);
+    at_fix(0, 82, 9);
+    at_madt_case("entry_short_ioapic", ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+    at_madt();
+    at_w8(73, 8);
+    at_fix(0, 82, 9);
+    at_madt_case("entry_short_iso", ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+    at_madt();
+    at_w32(4, 83);
+    at_fix(0, 83, 9);
+    at_madt_case("entry_tail", ACPI_S_ENTRY, ACPI_W_MADT_ENTRY);
+    // RSDP: 1.0 y 2.0 válidos, firma, checksum de 20 bytes, length < 36 y
+    // checksum extendido.
+    at_rsdp(0);
+    at_rsdp_case("rsdp_v1_good", ACPI_S_OK, ACPI_W_NONE);
+    at_rsdp(2);
+    at_rsdp_case("rsdp_v2_good", ACPI_S_OK, ACPI_W_NONE);
+    at_rsdp(0);
+    at_w8(7, 'X');
+    at_rsdp_case("rsdp_signature", ACPI_S_SIG, ACPI_W_RSDP);
+    at_rsdp(0);
+    at_w8(16, 0x55);
+    at_rsdp_case("rsdp_checksum", ACPI_S_CSUM, ACPI_W_RSDP);
+    at_rsdp(2);
+    at_w32(20, 20);
+    at_fix(0, 20, 8);
+    at_rsdp_case("rsdp_ext_len", ACPI_S_LEN, ACPI_W_RSDP_EXT);
+    at_rsdp(2);
+    at_w8(33, 0x77);
+    at_rsdp_case("rsdp_ext_checksum", ACPI_S_CSUM, ACPI_W_RSDP_EXT);
+    // RSDT: válida con 'APIC', sin MADT, entrada nula, length que no es
+    // 36 + 4n, y checksum.
+    let rg = at_rsdt_case("rsdt_good", 1, 0, pa + 512, "APIC", ACPI_S_OK, ACPI_W_NONE);
+    if (rg != 0 && acpi_madt != pa + 512) {
+        acpi_tpass = acpi_tpass - 1;
+        acpi_tfail = acpi_tfail + 1;
+        puts("acpitest FAIL rsdt_good madt\n");
+    }
+    at_rsdt_case("rsdt_nomadt", 1, 0, pa + 512, "FACP", ACPI_S_NOMADT, ACPI_W_RSDT);
+    at_rsdt_case("rsdt_nullptr", 1, 0, 0, "APIC", ACPI_S_NULLPTR, ACPI_W_RSDT);
+    at_rsdt_case("rsdt_len", 1, 2, pa + 512, "APIC", ACPI_S_LEN, ACPI_W_RSDT);
+    at_zero();
+    at_hdr(0, "RSDT", 40);
+    at_w32(36, pa + 512);
+    at_fix(0, 40, 9);
+    at_w8(20, 1);
+    acpi_reset();
+    acpi_rsdt = pa;
+    let r = acpi_find_madt();
+    acpi_unmap();
+    at_check("rsdt_checksum", r, ACPI_S_CSUM, ACPI_W_RSDT);
+    acpi_reset();
+    acpi_rev = 2;
+    acpi_xsdt = 0;
+    acpi_rsdt = 0;
+    r = acpi_find_madt();
+    at_check("root_none", r, ACPI_S_NOROOT, ACPI_W_RSDT);
+    // acpi_map: dirección negativa y un tramo más grande que la ventana.
+    acpi_reset();
+    let mv = acpi_map(0 - 4096, 16);
+    if (mv == 0 && acpi_map_err == ACPI_ME_RANGE) {
+        acpi_tpass = acpi_tpass + 1;
+        puts("acpitest ok map_range map=range\n");
+    } else {
+        acpi_tfail = acpi_tfail + 1;
+        puts("acpitest FAIL map_range\n");
+    }
+    mv = acpi_map(pa, (ACPI_WIN_PAGES + 1) * 4096);
+    if (mv == 0 && acpi_map_err == ACPI_ME_WIN && acpi_win_n == 0) {
+        acpi_tpass = acpi_tpass + 1;
+        puts("acpitest ok map_window map=window\n");
+    } else {
+        acpi_tfail = acpi_tfail + 1;
+        puts("acpitest FAIL map_window\n");
+    }
+    acpi_unmap();
+    return acpi_tfail;
+}
+
+// `acpitest`: los casos de arriba y el re-parseo de las tablas reales.
+fn cmd_acpitest() -> i64 {
+    let iflags: u64 = irq_save();
+    let old = lapic_cr3_in();
+    acpi_selftest();
+    acpi_reset();
+    acpi_probe();
+    acpi_unmap();
+    lapic_cr3_out(old);
+    irq_restore(iflags);
+    if (acpi_tfail == 0) {
+        puts("acpitest pass=");
+    } else {
+        puts("acpitest fail pass=");
+    }
+    put_int(acpi_tpass);
+    puts(" fail=");
+    put_int(acpi_tfail);
+    puts(" reparse=");
+    puts(acpi_state_name(acpi_state));
+    puts("\n");
+    return acpi_tfail;
+}

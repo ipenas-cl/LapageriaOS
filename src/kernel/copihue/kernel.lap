@@ -22,10 +22,12 @@ import "vm.lap";
 import "memsec.lap";
 import "idt.lap";
 import "apic.lap";
+import "acpi.lap";
 import "ata.lap";
 import "blk.lap";
 import "fs.lap";
 import "fs_send.lap";
+import "fs_incr.lap";
 import "user_imgs.lap";
 import "exec.lap";
 import "fork.lap";
@@ -59,6 +61,9 @@ fn _start() -> i64 {
 
 fn kmain() -> i64 {
     serial_init();
+    // ACPI-01: el bootinfo de la etapa 2 o del cargador UEFI (0x81C0), antes
+    // de que nada toque la RAM baja.
+    acpi_bootinfo();
     set_color(0x0F);
     con_clear();
     set_color(0x0B);
@@ -86,6 +91,8 @@ fn kmain() -> i64 {
     // APIC-01: LAPIC y su timer calibrado contra el PIT (apic.lap). El PIT y
     // el 8259 siguen igual.
     apic_init();
+    // ACPI-01: RSDP, RSDT/XSDT y MADT (acpi.lap). Solo lee y guarda.
+    acpi_init();
     // ZONA-PERSIST-01: zonas guardadas en /etc/zonas (zpersist.lap).
     zp_autoload();
     shell_run();

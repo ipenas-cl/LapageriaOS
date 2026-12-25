@@ -137,5 +137,7 @@ Contra la base `981dad0` falla (salida 1) en el primer paso: no hay línea
 ## Lo que falta (hitos siguientes)
 
 - Pasar el planificador del PIT al timer del LAPIC y apagar el PIT.
-- I/O APIC (MADT de ACPI) para enrutar teclado, e1000 y disco sin el 8259.
+- I/O APIC para enrutar teclado, e1000 y disco sin el 8259. La MADT ya está
+  leída y validada (ACPI-01, [acpi.md](acpi.md)): I/O APIC en `0xfec00000`,
+  GSI base 0, e ISO como IRQ 0 -> GSI 2.
 - x2APIC (registros por MSR) y los AP (SMP: INIT-SIPI-SIPI).

@@ -48,6 +48,92 @@ docs/memsec.md.
   (2353 sectores; base 1174770 B), `.bss` 1182328 B en `0x527000`, fin de
   imagen `0x647a78` (base `0x63fa78`, tope `0x800000`).
 
+ACPI-01, parser ACPI (RSDP, RSDT/XSDT y MADT) por BIOS y por UEFI, desde
+`25745ba` (PR 102, APIC-01). Pin de Copihue sin cambios (v0.45.47). Un archivo
+fuente nuevo, `src/kernel/copihue/acpi.lap` (31 `.lap` versionados en
+`src/kernel/copihue`), importado después de `apic.lap` y en
+`COPIHUE_KERNEL_SRC`; cambios en `kernel.lap`, `shell.lap`,
+`src/bootloader/stage2.lap` y `src/uefi/loader.lap`. docs/acpi.md.
+
+- Bootinfo de 32 bytes en el físico `0x81C0` (entre el E820 y la etapa 2):
+  magic `"LPBI"`, versión 1, RSDP (u64), GUID (20 ACPI 2.0, 10 ACPI 1.0, 0) y
+  firmware (1 BIOS, 2 UEFI). La etapa 2 lo escribe con RSDP 0; el cargador
+  UEFI, tras `ExitBootServices`, con el RSDP de la ConfigurationTable.
+- UEFI: `efi_cfg_find` busca el GUID `8868e871-e4f1-11d3-bc22-0080c73c8881`
+  y, de respaldo, `eb9d2d30-2d88-11d3-9a16-0090273fc14d`; imprime
+  `uefi: acpi rsdp=0x0f77e014 guid=acpi20` en QEMU/OVMF con `-m 256`.
+- BIOS: `"RSD PTR "` alineado a 16 en el primer KiB de la EBDA (`0x40E`) y en
+  `0xE0000..0xFFFFF`; en QEMU/SeaBIOS está en `0x000f52e0` (ROM), rev 0.
+- Mapeo por una ventana de 32 páginas en `0x3FFC0000` (CR3 `0x1000`, solo
+  lectura, NX, sin usuario), vacía después del arranque.
+- Validación: firma y checksum de 20 bytes del RSDP; con rev >= 2, `length
+  >= 36` y checksum extendido; RSDT/XSDT y MADT con firma, `36 <= length <=
+  64 KiB` y suma de todos los bytes 0 mod 256; raíz con entradas enteras y no
+  nulas; MADT `>= 44` y subentradas con `length >= 2`, dentro de la tabla y
+  `>= 8/12/10` para los tipos 0/1/2. Estados distintos: `notfound`,
+  `checksum`, `length`, `map`, `nomadt`, `signature`, `entry`, `noroot`,
+  `nullptr`, `bootinfo`, con la estructura (`where`).
+- MADT: `lapic_addr`, `PCAT_COMPAT`, hasta 16 CPUs (`acpi_id`, `apic_id`,
+  enabled, online-capable), 4 I/O APIC y 16 ISO; el total y lo guardado salen
+  por separado. En QEMU: `lapic=0xfee00000`, I/O APIC 0 en `0xfec00000` con
+  GSI base 0, 5 ISO (IRQ 0 -> GSI 2, 5, 9, 10 y 11 con flags `0xd`).
+- Shell: `acpi` (permitido con zonas en segundo plano; `acpi <algo>` da
+  `acpi fail 1 args`) y `acpitest` (27 casos de tablas corruptas por el mismo
+  parser y re-parseo de las reales). Línea de arranque `acpi: ok src=...`.
+- Prueba: `tests/qemu_acpi01_test.sh` (`make qemu-acpi01-test`, en `make
+  qemu-test`), 10 `ok` por BIOS `-smp 1`, 10 por BIOS `-smp 2` y 10 por UEFI
+  `-smp 2`, y `PASS qemu_acpi01_test (BIOS -smp 1, BIOS -smp 2 y UEFI -smp
+  2)`. Contra una imagen de `25745ba` falla (salida 1) en el primer paso (sin
+  línea `acpi:` al arrancar): docs/acpi01-vs-base-25745ba.log y
+  docs/acpi01-vs-acpi-01.log. `make qemu-test` completo (BIOS y UEFI con OVMF
+  de Homebrew, `/usr/sbin` en el PATH): **526 `ok`**, 13 `PASS:`, `PASS
+  qemu_apic01_test (BIOS y UEFI)` y `PASS qemu_acpi01_test (...)`, 0 `FAIL`,
+  0 `SKIP`, salida 0.
+  `kernel.bin` 1197170 B (antes 1174770), `.bss` 1186424 B (antes 1182328),
+  fin de imagen `0x646a78` (antes `0x63fa78`), `stage2.bin` 2566 B (antes
+  2490), `boot.bin` 512 B, `loader.bin` 8506 B (antes 7368),
+  `lapageriaos.img` 4198912 B.
+
+FS-06, `fs send -i` y `fs recv` incremental de snapshots al estilo de `zfs
+send -i`, desde `eb7e8c8` (PR 101, FS-05; Copihue v0.45.47, sin cambiar el
+pin). docs/fs.md, «Send y recv incremental (FS-06)».
+
+- `fs_incr.lap` (archivo nuevo, importado después de `fs_send.lap`;
+  `Makefile` `COPIHUE_KERNEL_SRC` y `kernel.lap`): `fs send -i <base> <snap>
+  <ruta>` recorre a la vez la base y el snapshot y arma un árbol de
+  operaciones (`D` directorio parchado, `=` sin cambios, `-`, `M`, `+`, `T`)
+  con las entradas en el orden del snapshot; un directorio con otro inodo y
+  sin cambios se rebobina a `=`. `fs recv` reconoce el flujo por los flags,
+  resuelve la base por el nombre de la cabecera, compara su huella y valida
+  cada operación contra la base antes de asignar un bloque; después escribe
+  solo los nodos nuevos y los directorios parchados sobre una copia COW de la
+  base (cada `=` reusa su inodo) y publica en un solo `fs_commit`; un error a
+  mitad de camino llama a `fs_reload`, sin huérfanos.
+- Flujo `LFS5` versión 1 con flags 2: cabecera de 60 bytes (la de FS-05 hasta
+  el byte 35, nombre, generación y huella de la base, CRC32 de los bytes
+  0..55), las operaciones y el CRC32 IEEE de punta a punta. La huella es el
+  CRC32 del payload entero de `fs send <base>`, calculada recorriendo el árbol
+  sin armarlo (`sr_fp`); `fs huella <snap>` la imprime.
+- Códigos nuevos: 73 base inexistente, 74 huella de la base distinta, 75
+  operaciones malformadas, 76 CRC de la cabecera incremental, 77 nombre de la
+  base. El flujo entero y sus códigos no cambian (`fs send` sin `-i` da los
+  mismos bytes; `tests/qemu_fs05_test.sh` sin cambios).
+- `fs_send.lap`: `sr_serialize` se parte en `sr_file` y `sr_tree` (los usa
+  `+`/`T`), la escritura del flujo en `sr_out`; `sr_check` elige la cabecera
+  por los flags; `fs reseal` rehace el CRC de la cabecera incremental.
+- `shell.lap`: `fs send -i`, `fs huella` (también con zonas en segundo plano,
+  bajo `LK_FS`), `fs huella fail` y los motivos 73 a 77; una línea más en
+  `help`.
+- `tests/qemu_fs06_test.sh` (`make qemu-fs06-test`, en `make qemu-test`): `+`,
+  `M`, `-` y `T`; 298 bytes contra 20777 del flujo entero; 20 bloques nuevos
+  contra 73; diff 0 y huella igual; corrupción, truncado, operaciones malas,
+  base inexistente y con otra huella, cada uno con su código y sin publicar;
+  dos arranques. Falla contra `eb7e8c8` (`fs send -i` da `fs send fail 50
+  argumentos`).
+- Tamaños: `boot.bin` 512 bytes, `stage2.bin` 2490, `kernel.bin` 1182700
+  (antes 1170125), `.bss` 1182328 (antes 1178232), fin de imagen 0x641a78
+  (antes 0x63da78; tope 0x800000).
+
 APIC-01, Local APIC (xAPIC) y timer del LAPIC calibrado, desde `981dad0`
 (PR 99, ZONA-SVC-01). Pin de Copihue sin cambios (v0.45.47). Un archivo
 fuente nuevo, `src/kernel/copihue/apic.lap` (30 `.lap` en

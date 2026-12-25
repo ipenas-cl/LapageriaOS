@@ -33,6 +33,7 @@
 #   qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh, ZONA-SVC-01).
 #   qemu-apic01-test  Solo el Local APIC, el timer del LAPIC calibrado y `apic`, BIOS y UEFI (tests/qemu_apic01_test.sh, APIC-01).
 #   qemu-memsec01-test  Solo NXE, WP, W^X estricto, guardas, #PF clasificado y `memsec`, BIOS y UEFI (tests/qemu_memsec01_test.sh, MEM-SEC-01).
+#   qemu-acpi01-test  Solo el parser ACPI (RSDP, RSDT/XSDT, MADT) y `acpi`/`acpitest`, BIOS -smp 1/2 y UEFI -smp 2 (tests/qemu_acpi01_test.sh, ACPI-01).
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
@@ -44,6 +45,7 @@
 #   qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh).
 #   qemu-fs04-test  Solo fs cp, fs mv atómico y fs rm -r con snapshots (tests/qemu_fs04_test.sh).
 #   qemu-fs05-test  Solo fs send y fs recv de snapshots con CRC32, con reinicio (tests/qemu_fs05_test.sh).
+#   qemu-fs06-test  Solo fs send -i y fs recv incremental (COW sobre la base, huella), con reinicio (tests/qemu_fs06_test.sh).
 #   qemu-obs02-test  Solo el historial del shell (history, flechas) y top (tests/qemu_obs02_test.sh, OBS-02).
 #   qemu-ata-test  Solo la prueba del timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh).
 #   qemu-ahci-test  Solo la lectura de sectores por AHCI (tests/qemu_ahci_test.sh).
@@ -191,10 +193,12 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/memsec.lap \
                      $(KERNEL_SRC)/copihue/idt.lap \
                      $(KERNEL_SRC)/copihue/apic.lap \
+                     $(KERNEL_SRC)/copihue/acpi.lap \
                      $(KERNEL_SRC)/copihue/ata.lap \
                      $(KERNEL_SRC)/copihue/blk.lap \
                      $(KERNEL_SRC)/copihue/fs.lap \
                      $(KERNEL_SRC)/copihue/fs_send.lap \
+                     $(KERNEL_SRC)/copihue/fs_incr.lap \
                      $(USER_IMGS) \
                      $(KERNEL_SRC)/copihue/exec.lap \
                      $(KERNEL_SRC)/copihue/fork.lap \
@@ -210,7 +214,7 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/shell.lap \
                      $(KERNEL_SRC)/copihue/kernel.lap
 
-.PHONY: all ovmf-info qemu qemu-test qemu-apic01-test qemu-shell-test qemu-vm-test mkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-http02-test qemu-http03-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-fs04-test qemu-fs05-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
+.PHONY: all ovmf-info qemu qemu-test qemu-apic01-test qemu-acpi01-test qemu-shell-test qemu-vm-test mkaxe-test qemu-axe2-test qemu-atk1-test qemu-fast-test qemu-burst-test qemu-stab-test qemu-big-test qemu-udp-test qemu-tcp-test qemu-http-test qemu-http02-test qemu-http03-test qemu-trace-test qemu-dtrace-test qemu-dtrace2-test qemu-zswitch-test qemu-iso-test qemu-fs2-test qemu-fs3-test qemu-fs03-test qemu-fs04-test qemu-fs05-test qemu-fs06-test qemu-ata-test qemu-ahci-test qemu-ahci-fs-test uefi-image uefi-pe-test qemu-uefi qemu-uefi-check qemu-uefi-test qemu-uefi-blk-test qemu-cpu-test debug clean help
 
 # Imagen de arranque: LBA 0 etapa 1, LBA 1 etapa 2, LBA KERNEL_LBA el kernel.
 all: $(OS_IMAGE)
@@ -888,6 +892,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs03_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs04_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs05_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs06_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ata_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_ahci_fs_test.sh $(OS_IMAGE)
@@ -907,6 +912,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red05_test.sh $(OS_IMAGE)
 	$(MAKE) qemu-apic01-test
 	$(MAKE) qemu-memsec01-test
+	$(MAKE) qemu-acpi01-test
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -992,6 +998,13 @@ qemu-apic01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
 .PHONY: qemu-memsec01-test
 qemu-memsec01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
 	$(TESTS_DIR)/qemu_memsec01_test.sh $(OS_IMAGE) $(UEFI_ESP)
+# ACPI-01: RSDP (EBDA/ROM por BIOS, ConfigurationTable por UEFI vía bootinfo),
+# RSDT/XSDT y MADT, el comando `acpi` y los casos de error de `acpitest`, por
+# BIOS con -smp 1 y -smp 2 y por UEFI con -smp 2 (tests/qemu_acpi01_test.sh).
+# Sin OVMF falla.
+.PHONY: qemu-acpi01-test
+qemu-acpi01-test: $(OS_IMAGE) $(UEFI_EFI) $(UEFI_KERNEL)
+	$(TESTS_DIR)/qemu_acpi01_test.sh $(OS_IMAGE) $(UEFI_ESP)
 
 # SCHED: planificador apropiativo, N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 .PHONY: qemu-sched-test
@@ -1151,6 +1164,15 @@ qemu-fs04-test: $(OS_IMAGE)
 qemu-fs05-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs05_test.sh $(OS_IMAGE)
 
+# FS-06 (send -i, recv incremental): solo las diferencias entre dos snapshots
+# (+, M, -, T) con el nombre y la huella de la base; recv valida todo y aplica
+# sobre una copia COW de la base en un solo commit; corrupción, truncado, base
+# inexistente o con otra huella, un código por causa, y dos arranques. Usa
+# copias nuevas de la imagen y del disco de datos.
+.PHONY: qemu-fs06-test
+qemu-fs06-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_fs06_test.sh $(OS_IMAGE)
+
 # OBS-02: historial del shell (history, history clear, flechas arriba/abajo por
 # sendkey) y top (resumen, zonas y procesos), también con una zona en segundo
 # plano. Usa copias nuevas de la imagen y del disco de datos.
@@ -1216,6 +1238,7 @@ help:
 	@echo "  make qemu-smf01-test  Solo la supervisión y el reinicio automático de zonas (SMF-01), con reinicio (tests/qemu_smf01_test.sh)."
 	@echo "  make qemu-zonasvc01-test  Solo los manifiestos multiprograma por zona (zone svc, service=), con reinicio (tests/qemu_zonasvc01_test.sh)."
 	@echo "  make qemu-apic01-test  Solo el Local APIC, el timer del LAPIC calibrado y apic, BIOS y UEFI (tests/qemu_apic01_test.sh)."
+	@echo "  make qemu-acpi01-test  Solo el parser ACPI (RSDP, RSDT/XSDT, MADT), acpi y acpitest, BIOS -smp 1/2 y UEFI -smp 2 (tests/qemu_acpi01_test.sh)."
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh)."
@@ -1225,6 +1248,7 @@ help:
 	@echo "  make qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh)."
 	@echo "  make qemu-fs04-test  Solo fs cp, fs mv atómico y fs rm -r con snapshots (tests/qemu_fs04_test.sh)."
 	@echo "  make qemu-fs05-test  Solo fs send y fs recv de snapshots con CRC32, con reinicio (tests/qemu_fs05_test.sh)."
+	@echo "  make qemu-fs06-test  Solo fs send -i y fs recv incremental (COW sobre la base, huella), con reinicio (tests/qemu_fs06_test.sh)."
 	@echo "  make qemu-ata-test  Solo el timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh)."
 	@echo "  make qemu-cpu-test  Solo la cuota de CPU por zona (tests/qemu_cpu_test.sh)."
 	@echo "  make qemu-bigkernel-test  Solo el kernel grande con relleno, BIOS y UEFI (tests/qemu_bigkernel_test.sh)."
