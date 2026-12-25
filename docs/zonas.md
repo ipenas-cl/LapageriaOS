@@ -65,6 +65,9 @@ La máscara de una zona nueva deja pasar solo estas:
 | 8 | pide una página. Si pasa el tope, devuelve -42 (`ZONE_E_QUOTA`, el mismo valor que `FORK_E_QUOTA`; antes de ZONAS-01, -1) y no toma el marco |
 
 Además, solo la zona 0 tiene la **27** `zone_destroy` (ver abajo).
+La **35** `mem_stat` (COW-01: marcos libres y compartidos del sistema entero)
+es solo de la zona 0: desde otra zona da -80 (`MSTAT_E_DENIED`) antes de mirar
+la máscara, suma `niega` y deja `zone-deny` con `b` = 6.
 
 Cualquier otra syscall de una zona distinta de 0 devuelve -1 y suma
 `niega`. Cambiar de zona es la syscall 9: desde una zona distinta de
@@ -80,6 +83,18 @@ hijo usaría la zona del padre (`zone_for_new`).
 El asignador no entrega un marco si la zona ya llegó a su tope. El
 error vuelve al que pidió la página. Las otras zonas siguen igual.
 Al hacer `exit` esos marcos vuelven al asignador global.
+
+**Cuota y copia en escritura (COW-01).** `pag` cuenta marcos físicos. Tras
+`fork` (con `zone fork`) el hijo comparte las páginas del padre: no se cobran
+otra vez; fork cobra solo las tablas del hijo (4 marcos para un AXE2). La
+primera escritura de una página compartida pide un marco nuevo y lo cobra a la
+zona del que escribe: si la zona está en su tope (o no quedan marcos), el
+kernel imprime `cow deny pid=<p> va=<página> why=quota` y termina a ese
+proceso (código `256 + 14`) sin tocar la página compartida ni al otro proceso.
+Si el marco ya tiene una sola referencia (el otro escribió antes o salió), la
+escritura no pide marco ni cuota. Cada marco vuelve a la zona que lo pagó
+(`pmm_zone`) cuando lo suelta el último que lo usa: al salir todos, `pag=0` y
+la memoria libre como antes. Ver `docs/exec.md`, «Copia en escritura».
 
 Si armar el proceso ya no cabe, `zone exec` imprime `zone fail 6` y
 suelta lo que alcanzó a tomar. Si el tope de procesos está lleno,
@@ -301,6 +316,7 @@ la zona desde que se creó. Nunca pasa de `cap`; si pasara, la cuota falló.
 |---|---|
 | -1 | syscall fuera de la máscara (denegación) |
 | -70 | syscall 23 o 24, el trazador: solo la zona global (`TRACE_E_DENIED`, DTRACE-01) |
+| -80 | syscall 35, `mem_stat`: solo la zona global (`MSTAT_E_DENIED`, COW-01) |
 | -2 | quiso cambiar de zona |
 | -7 | el archivo no existe en la raíz de la zona (inexistente) |
 | -9 | largo fuera de 1..64 |
@@ -1132,8 +1148,6 @@ código viejo, se ven todas); termina en 1 si hubo alguna.
   que arman procesos en primer plano siguen fuera con zonas en segundo plano.
   Las otras esperas (`udp_park`, `tcp_park`, `wait_park`) siguen forjando el
   marco con r12..r15 en 0 (solo `lk_park` los conserva).
-- **COW en fork.** fork copia cada página de usuario; no hay copia en
-  escritura.
 - **Prioridades.** La ronda es pareja: no hay prioridades ni quantum por zona
   (la cuota `cpu=` por ventana y `cputot` sí siguen).
 - **FPU/SSE.** El cambio de contexto guarda los 15 GPR, no los `xmm`: los

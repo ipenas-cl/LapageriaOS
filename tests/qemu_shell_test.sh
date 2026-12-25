@@ -437,7 +437,9 @@ pe_bad=$(printf '%s\n' "$clean" | grep '^pmm edge fail' | head -1)
 [ -z "$pe_bad" ] || fail "pmm edge: $pe_bad"
 for want in "zero -> notowned" "align -> align" "range -> range" "negative -> range" \
             "free -> ok" "double -> double" "image -> notowned" "image-end -> notowned" "e820 -> notowned" \
-            "quota -> quota" "nomem -> nomem"; do
+            "quota -> quota" "nomem -> nomem" \
+            "ref-inc -> ok" "ref-free -> shared" "ref-unref -> ok" "ref-max -> refmax" "ref-last -> ok" \
+            "ref-again -> double" "ref-freeinc -> double" "ref-image -> notowned" "ref-align -> align"; do
     printf '%s\n' "$clean" | grep -qx "pmm edge $want" || fail "pmm edge: missing 'pmm edge $want'"
 done
 pe=$(printf '%s\n' "$clean" | sed -n 's/^pmm edge ok frames=\([0-9][0-9]*\) hole=\(0x[0-9a-f]\{16\}\)$/\1 \2/p' | head -1)
@@ -445,7 +447,7 @@ pe=$(printf '%s\n' "$clean" | sed -n 's/^pmm edge ok frames=\([0-9][0-9]*\) hole
 set -- $pe
 [ "$1" -gt 256 ] || fail "pmm edge drained only $1 frames"
 [ $(($2)) -ge $((0x100000)) ] && [ $(($2)) -lt $((0x8000000)) ] || fail "pmm edge hole $2 is not between 1 MiB and 128 MiB"
-echo "ok   pmm edge: notowned (marco 0, imagen, hueco E820 $2), align, range, double, quota y nomem distintos; $1 marcos agotados y devueltos"
+echo "ok   pmm edge: notowned (marco 0, imagen, hueco E820 $2), align, range, double, quota y nomem distintos; refcount COW-01 (shared, refmax sin vuelta, double tras el último unref); $1 marcos agotados y devueltos"
 
 # VM-01: map_in no pisa una hoja (exists), unmap_in de algo sin mapa no es éxito
 # (notmapped) y devuelve el marco, va mala, sin directorio, página grande y sin

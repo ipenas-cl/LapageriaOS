@@ -62,6 +62,11 @@ fn hh_window(va: i64) -> i64 {
     return 1;
 }
 
+// COW-01: bit 9 de la hoja (uno de los tres que la CPU deja al sistema): la
+// página está compartida tras fork y es de solo lectura hasta que alguien la
+// escriba (cow_fault, vm.lap). Solo en hojas de usuario; RW va en 0.
+const PTE_COW = 0x200;
+
 fn pte_nx_bit() -> i64 {
     let b = 1;
     return b << 63;

@@ -3,6 +3,7 @@
 build/
 
 # Bytes del ejecutable de usuario, generados por scripts/mkaxe.sh.
+src/kernel/copihue/user_imgs.lap
 src/kernel/copihue/exec_img.lap
 src/kernel/copihue/grande_img.lap
 src/kernel/copihue/pag2_img.lap
@@ -38,6 +39,8 @@ src/kernel/copihue/ptab_img.lap
 src/kernel/copihue/wblk_img.lap
 src/kernel/copihue/fsw_img.lap
 src/kernel/copihue/falla_img.lap
+src/kernel/copihue/cow_img.lap
+src/kernel/copihue/cowq_img.lap
 
 *.o
 *.img

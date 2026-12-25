@@ -226,10 +226,11 @@ fn fs_attacks() -> i64 {
 // 1 si el número nr da -1. rdi = 88 ('X'): si el kernel dejara pasar
 // un 1 por recorte a 32 bits, saldría una X. La 23 y la 24 (el trazador)
 // dan -70, TRACE_E_DENIED, en toda zona no global (DTRACE-01; también suman
-// niega).
+// niega), y la 35 (mem_stat) -80, MSTAT_E_DENIED (COW-01; también suma).
 fn neg(nr: i64) -> i64 {
     let r: i64 = syscall(nr, 88);
     if (nr == 23 || nr == 24) { return r == 0 - 70; }
+    if (nr == 35) { return r == 0 - 80; }
     if (r == 0 - 1) { return 1; }
     return 0;
 }

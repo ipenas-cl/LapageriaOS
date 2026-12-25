@@ -29,6 +29,26 @@ const PMM_E_NOTOWNED = 4;
 const PMM_E_NOMEM = 5;
 // La zona que paga (charge_zone) llegó a su cuota.
 const PMM_E_QUOTA = 6;
+// COW-01: free_page de un marco con más de una referencia. El marco sigue en
+// uso por otro espacio de direcciones; se suelta una referencia con pmm_unref.
+const PMM_E_SHARED = 7;
+// COW-01: pmm_ref_inc con el contador ya en PMM_REF_MAX. No se da la vuelta.
+const PMM_E_REFMAX = 8;
+
+// COW-01: referencias por marco. Un marco entregado por alloc_from tiene 1;
+// fork (fork.lap) suma una por cada espacio que lo comparte y pmm_unref resta.
+// El marco vuelve al pool solo cuando llega a 0. Un marco libre o que el PMM
+// no entregó tiene 0. u8: con NPROC = 8 ranuras un marco tiene a lo más 8;
+// el tope es explícito (PMM_E_REFMAX), nunca un desborde silencioso.
+const PMM_REF_MAX = 255;
+let pmm_ref: [u8; 32768];
+// COW-01: zona a la que se cobró el marco al entregarlo (charge_zone, 0 si
+// nadie pagó). Al volver al pool se descuenta de esa misma zona, no de la que
+// esté en charge_zone en ese momento: un marco compartido lo puede soltar
+// último otro proceso, y el cobro tiene que volver exactamente a quien pagó.
+let pmm_zone: [u8; 32768];
+// COW-01: marcos con 2 referencias o más en este momento.
+let pmm_nshared: i64 = 0;
 
 // Bit en 1: el marco está libre en el pool.
 let pmm_bitmap: [u8; 4096];
@@ -178,6 +198,8 @@ fn pmm_err_name(code: i64) -> *u8 {
     if (code == PMM_E_NOTOWNED) { return "notowned"; }
     if (code == PMM_E_NOMEM) { return "nomem"; }
     if (code == PMM_E_QUOTA) { return "quota"; }
+    if (code == PMM_E_SHARED) { return "shared"; }
+    if (code == PMM_E_REFMAX) { return "refmax"; }
     return "?";
 }
 
@@ -209,7 +231,12 @@ fn alloc_from_irqoff(lo: i64, hi: i64) -> i64 {
         if (pmm_take(page) != 0) {
             let bi = page >> 3;
             pmm_given[bi] = (pmm_given[bi] | pmm_mask(page)) as u8;
-            if (charge_zone > 0) { zone_account_alloc(charge_zone); }
+            pmm_ref[page] = 1;
+            pmm_zone[page] = 0;
+            if (charge_zone > 0) {
+                zone_account_alloc(charge_zone);
+                pmm_zone[page] = charge_zone as u8;
+            }
             let pa = page << 12;
             if (tr_en[5] != 0) { trace_hit(5, proc_pid[cur_i], pa, 0); }
             pmm_last_err = PMM_OK;
@@ -225,8 +252,10 @@ fn alloc_page() -> i64 { return alloc_from(256, 32768); }
 fn alloc_low_page() -> i64 { return alloc_from(256, 512); }
 fn alloc_high_page() -> i64 { return alloc_from(512, 32768); }
 
-// Devuelve un marco al pool. PMM_OK solo si alloc_from lo había entregado; si
-// no, un código que dice por qué no (ver PMM_E_*), y el pool no cambia.
+// Devuelve un marco al pool. PMM_OK solo si alloc_from lo había entregado y
+// nadie más lo comparte; si no, un código que dice por qué no (ver PMM_E_*), y
+// el pool no cambia. Un marco compartido (COW-01) da PMM_E_SHARED: liberarlo
+// dejaría a otro espacio con un marco que el pool vuelve a entregar.
 fn free_page(pa: i64) -> i64 {
     let fl: u64 = irq_save();
     let r = free_page_irqoff(pa);
@@ -234,7 +263,8 @@ fn free_page(pa: i64) -> i64 {
     return r;
 }
 
-fn free_page_irqoff(pa: i64) -> i64 {
+// PMM_OK si pa es un marco entregado (en uso); si no, por qué no.
+fn pmm_check_given(pa: i64) -> i64 {
     if ((pa & 4095) != 0) { return PMM_E_ALIGN; }
     if (pa < 0 || pa >= 0x8000000) { return PMM_E_RANGE; }
     let page = pa >> 12;
@@ -242,11 +272,90 @@ fn free_page_irqoff(pa: i64) -> i64 {
     let mask = pmm_mask(page);
     if ((pmm_bitmap[bi] & mask) != 0) { return PMM_E_DOUBLE; }
     if ((pmm_given[bi] & mask) == 0) { return PMM_E_NOTOWNED; }
+    // Entregado con 0 referencias no pasa; si pasara, no es un marco sano.
+    if (pmm_ref[page] == 0) { return PMM_E_NOTOWNED; }
+    return PMM_OK;
+}
+
+// El marco vuelve al pool: sin referencias, la zona que pagó recupera la
+// página y la sonda pg-free lo ve. Solo con pmm_check_given en PMM_OK.
+fn pmm_release_irqoff(pa: i64) -> i64 {
+    let page = pa >> 12;
+    let bi = page >> 3;
+    let mask = pmm_mask(page);
+    let z: i64 = pmm_zone[page];
     pmm_given[bi] = (pmm_given[bi] & ~mask) as u8;
+    pmm_ref[page] = 0;
+    pmm_zone[page] = 0;
     pmm_set_free(page);
-    if (charge_zone > 0) { zone_account_free(charge_zone); }
+    if (z > 0) { zone_account_free(z); }
     if (tr_en[6] != 0) { trace_hit(6, proc_pid[cur_i], pa, 0); }
     return PMM_OK;
+}
+
+fn free_page_irqoff(pa: i64) -> i64 {
+    let r = pmm_check_given(pa);
+    if (r != PMM_OK) { return r; }
+    if (pmm_ref[pa >> 12] > 1) { return PMM_E_SHARED; }
+    return pmm_release_irqoff(pa);
+}
+
+// COW-01: una referencia más a un marco en uso (fork lo comparte). PMM_OK, o
+// por qué no: el marco no está entregado (PMM_E_DOUBLE si está libre,
+// PMM_E_NOTOWNED si no es del PMM, PMM_E_ALIGN, PMM_E_RANGE) o ya tiene
+// PMM_REF_MAX (PMM_E_REFMAX). Si no es PMM_OK, el contador no cambia.
+fn pmm_ref_inc(pa: i64) -> i64 {
+    let fl: u64 = irq_save();
+    let r = pmm_check_given(pa);
+    if (r == PMM_OK) {
+        let page = pa >> 12;
+        let n: i64 = pmm_ref[page];
+        if (n >= PMM_REF_MAX) {
+            r = PMM_E_REFMAX;
+        } else {
+            pmm_ref[page] = (n + 1) as u8;
+            if (n + 1 == 2) { pmm_nshared = pmm_nshared + 1; }
+        }
+    }
+    irq_restore(fl);
+    return r;
+}
+
+// COW-01: suelta una referencia. left_out[0] queda con las que siguen (0: el
+// marco volvió al pool y su zona recuperó la página). PMM_OK, o el mismo
+// código que free_page si el marco no está en uso; entonces left_out[0] es -1
+// (no es un conteo) y nada cambia: una segunda liberación es PMM_E_DOUBLE, no
+// un contador negativo.
+fn pmm_unref(pa: i64, left_out: *i64) -> i64 {
+    let fl: u64 = irq_save();
+    left_out[0] = 0 - 1;
+    let r = pmm_check_given(pa);
+    if (r == PMM_OK) {
+        let page = pa >> 12;
+        let n: i64 = pmm_ref[page];
+        if (n > 1) {
+            pmm_ref[page] = (n - 1) as u8;
+            if (n == 2) { pmm_nshared = pmm_nshared - 1; }
+            left_out[0] = n - 1;
+        } else {
+            pmm_release_irqoff(pa);
+            left_out[0] = 0;
+        }
+    }
+    irq_restore(fl);
+    return r;
+}
+
+// COW-01: referencias de un marco en uso en n_out[0] (>= 1). PMM_OK, o por qué
+// no está en uso (y n_out[0] = -1).
+fn pmm_refs(pa: i64, n_out: *i64) -> i64 {
+    n_out[0] = 0 - 1;
+    let r = pmm_check_given(pa);
+    if (r == PMM_OK) {
+        let v: i64 = pmm_ref[pa >> 12];
+        n_out[0] = v;
+    }
+    return r;
 }
 
 fn page_is_free(pa: i64) -> i64 {
@@ -423,6 +532,70 @@ fn pmm_edge_case(tag: *u8, got: i64, want: i64) -> i64 {
     return 1;
 }
 
+// COW-01: los bordes de las referencias. Un marco nuevo tiene 1; con 2,
+// free_page lo niega (shared) y pmm_unref deja 1; el último pmm_unref lo
+// devuelve y el siguiente es double (no un contador negativo); un marco que no
+// es del PMM no se puede compartir (notowned), uno libre tampoco (double), y
+// en PMM_REF_MAX el siguiente pmm_ref_inc es refmax sin dar la vuelta.
+fn pmm_edge_refs() -> i64 {
+    let shared0 = pmm_nshared;
+    let a = alloc_page();
+    if (a == 0) { return pmm_edge_case("ref-alloc", pmm_last_err, PMM_OK); }
+    let n: i64 = 0;
+    if (pmm_refs(a, &n) != PMM_OK || n != 1) {
+        puts("pmm edge fail ref one\n");
+        free_page(a);
+        return 0;
+    }
+    if (pmm_edge_case("ref-inc", pmm_ref_inc(a), PMM_OK) == 0) { return 0; }
+    if (pmm_nshared != shared0 + 1) {
+        puts("pmm edge fail ref nshared\n");
+        return 0;
+    }
+    if (pmm_edge_case("ref-free", free_page(a), PMM_E_SHARED) == 0) { return 0; }
+    let left: i64 = 0;
+    if (pmm_edge_case("ref-unref", pmm_unref(a, &left), PMM_OK) == 0) { return 0; }
+    if (left != 1 || pmm_nshared != shared0 || page_is_free(a) != 0) {
+        puts("pmm edge fail ref left\n");
+        return 0;
+    }
+    // Hasta el tope: 1 + 254 = 255.
+    let k = 1;
+    while (k < PMM_REF_MAX) {
+        if (pmm_ref_inc(a) != PMM_OK) {
+            puts("pmm edge fail ref climb\n");
+            return 0;
+        }
+        k = k + 1;
+    }
+    if (pmm_edge_case("ref-max", pmm_ref_inc(a), PMM_E_REFMAX) == 0) { return 0; }
+    if (pmm_refs(a, &n) != PMM_OK || n != PMM_REF_MAX) {
+        puts("pmm edge fail ref wrap\n");
+        return 0;
+    }
+    while (k > 1) {
+        if (pmm_unref(a, &left) != PMM_OK || left != k - 1) {
+            puts("pmm edge fail ref descend\n");
+            return 0;
+        }
+        k = k - 1;
+    }
+    if (pmm_edge_case("ref-last", pmm_unref(a, &left), PMM_OK) == 0) { return 0; }
+    if (left != 0 || page_is_free(a) == 0) {
+        puts("pmm edge fail ref last\n");
+        return 0;
+    }
+    if (pmm_edge_case("ref-again", pmm_unref(a, &left), PMM_E_DOUBLE) == 0) { return 0; }
+    if (left != 0 - 1) {
+        puts("pmm edge fail ref again left\n");
+        return 0;
+    }
+    if (pmm_edge_case("ref-freeinc", pmm_ref_inc(a), PMM_E_DOUBLE) == 0) { return 0; }
+    if (pmm_edge_case("ref-image", pmm_ref_inc(kimg_phys()), PMM_E_NOTOWNED) == 0) { return 0; }
+    if (pmm_edge_case("ref-align", pmm_ref_inc(a + 8), PMM_E_ALIGN) == 0) { return 0; }
+    return 1;
+}
+
 // `pmm edge`: cada borde de free_page y de alloc_page con su código. Deja el
 // pool como estaba (misma cuenta, mismos marcos libres).
 fn pmm_edge() -> i64 {
@@ -451,6 +624,11 @@ fn pmm_edge() -> i64 {
     if (pmm_edge_case("quota", pmm_edge_quota(), PMM_E_QUOTA) == 0) { return 0; }
     if (pmm_free != before) {
         puts("pmm edge fail quota count\n");
+        return 0;
+    }
+    if (pmm_edge_refs() == 0) { return 0; }
+    if (pmm_free != before || pmm_nshared != 0) {
+        puts("pmm edge fail ref count\n");
         return 0;
     }
     // Agotamiento. Sin interrupciones y sin mapear nada: map_in pediría tablas

@@ -1,0 +1,273 @@
+// cow: copia en escritura tras fork (COW-01) en la zona global. Se compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o cow.axe cow.lap
+//
+// `fork plant` lo escribe en la raíz como cow; tests/qemu_cow_test.sh lo corre
+// con `exec cow`. AXE2: texto en 0x400000, `val` en la página de datos
+// (0x401000) y `kbuf` sola en la página de bss (0x402000, align(4096)).
+// Mide con la syscall 35 mem_stat(sel, va), que es de la zona global:
+//   0 marcos libres, 1 marcos compartidos, 2 copias COW, 3 fallos COW sin
+//   copia, 4 referencias del marco de va.
+//
+// a  fork: el hijo, antes de escribir, ve el marco de val con 2 referencias y
+//    lo que costó el fork en marcos menos las copias COW que ya hubo (la pila)
+//    son solo las tablas del hijo: `cow a child tables=T`. Una escritura del
+//    kernel (trace_ctl op 5, el nombre de la sonda 0, en kbuf) copia esa
+//    página: `kwrite=N refs=1`. Escribir val copia una página más
+//    (`copied=1`) y deja val en 22 con 1 referencia. Sale con 7.
+//    El padre recoge 7, sigue con val = 33 y kbuf en 0, y su escritura de val
+//    (ya con 1 referencia) no copia: `reuse=1 copies=0`.
+// b  fork otra vez: ahora escribe el padre (val = 55). El hijo espera, cediendo
+//    la CPU, a que su marco de val baje a 1 referencia (señal de que el padre
+//    se llevó una copia) y lee su val: 44, no 55. Sale con 44.
+// e  tres hijos escriben la misma página compartida (val = 100 + k) y el
+//    primero hace además un nieto (val = 200, sale con 200) y lo espera: su
+//    val sigue en 101. El padre recoge 101, 102 y 103 y su val sigue en 55.
+// d  con todos recogidos: marcos libres y compartidos como antes del primer
+//    fork (`leak=0 shared=0`).
+//
+// Cada línea empieza con `cow`. Al final, `cow done`.
+
+let val: i64 = 11;
+align(4096) let kbuf: [u8; 4096];
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn kv(k: *u8, v: i64) {
+    say(k);
+    put_num(v);
+}
+
+fn st(sel: i64) -> i64 {
+    return syscall(35, sel, 0);
+}
+
+fn refs(va: i64) -> i64 {
+    return syscall(35, 4, va);
+}
+
+fn val_va() -> i64 {
+    return &val as i64;
+}
+
+fn kbuf_va() -> i64 {
+    return kbuf as i64;
+}
+
+fn wait_code(pid: i64) -> i64 {
+    let (w, code) = syscall2(31, pid, 0);
+    if (w != pid) { return 0 - 1000 + w; }
+    return code;
+}
+
+// ---- a ----
+
+fn a_child(f0: i64, c0: i64, s0: i64) {
+    let r = refs(val_va());
+    let cost = f0 - st(0);
+    let cd = st(2) - c0;
+    kv("cow a child refs=", r);
+    kv(" tables=", cost - cd);
+    kv(" shared=", st(1) - s0);
+    kv(" val=", val);
+    emit(10);
+    // Escritura de anillo 0 en la página de kbuf, compartida.
+    let c1 = st(2);
+    let k = syscall(23, 5, 0, kbuf_va());
+    kv("cow a child kwrite=", k);
+    kv(" refs=", refs(kbuf_va()));
+    kv(" copied=", st(2) - c1);
+    emit(10);
+    // Escritura de anillo 3 en la página de val, compartida.
+    let c2 = st(2);
+    val = 22;
+    kv("cow a child wrote val=", val);
+    kv(" refs=", refs(val_va()));
+    kv(" copied=", st(2) - c2);
+    emit(10);
+    syscall(5, 7);
+}
+
+fn phase_a() {
+    let f0 = st(0);
+    let s0 = st(1);
+    let c0 = st(2);
+    let pid = syscall(29);
+    if (pid == 0) {
+        a_child(f0, c0, s0);
+        return;
+    }
+    if (pid < 0) {
+        kv("cow a fork err=", pid);
+        emit(10);
+        return;
+    }
+    let code = wait_code(pid);
+    kv("cow a parent wait=", code);
+    kv(" val=", val);
+    kv(" kbuf=", kbuf[0] & 255);
+    emit(10);
+    let r1 = refs(val_va());
+    let u0 = st(3);
+    let c3 = st(2);
+    val = 44;
+    kv("cow a parent refs=", r1);
+    kv(" reuse=", st(3) - u0);
+    kv(" copies=", st(2) - c3);
+    kv(" val=", val);
+    emit(10);
+}
+
+// ---- b ----
+
+fn phase_b() {
+    let pid = syscall(29);
+    if (pid == 0) {
+        let n: i64 = 0;
+        while (refs(val_va()) > 1 && n < 200000) {
+            syscall(4);
+            n = n + 1;
+        }
+        if (refs(val_va()) > 1) {
+            say("cow b child timeout");
+            emit(10);
+            syscall(5, 1);
+        }
+        kv("cow b child val=", val);
+        kv(" refs=", refs(val_va()));
+        emit(10);
+        syscall(5, val & 255);
+    }
+    if (pid < 0) {
+        kv("cow b fork err=", pid);
+        emit(10);
+        return;
+    }
+    let c0 = st(2);
+    val = 55;
+    kv("cow b parent val=", val);
+    kv(" copied=", st(2) - c0);
+    emit(10);
+    let code = wait_code(pid);
+    kv("cow b parent wait=", code);
+    kv(" val=", val);
+    emit(10);
+}
+
+// ---- e ----
+
+fn e_child(k: i64) {
+    let r = refs(val_va());
+    val = 100 + k;
+    kv("cow e child k=", k);
+    kv(" before=", r);
+    kv(" val=", val);
+    emit(10);
+    if (k == 1) {
+        let g = syscall(29);
+        if (g == 0) {
+            let gr = refs(val_va());
+            val = 200;
+            kv("cow e grand before=", gr);
+            kv(" val=", val);
+            emit(10);
+            syscall(5, val & 255);
+        }
+        if (g < 0) {
+            kv("cow e grand fork err=", g);
+            emit(10);
+            syscall(5, 2);
+        }
+        let gc = wait_code(g);
+        kv("cow e child k=1 grand=", gc);
+        kv(" mine=", val);
+        emit(10);
+        if (gc != 200) { syscall(5, 3); }
+    }
+    syscall(5, val & 255);
+}
+
+fn phase_e() {
+    let p1 = syscall(29);
+    if (p1 == 0) { e_child(1); }
+    let p2 = syscall(29);
+    if (p2 == 0) { e_child(2); }
+    let p3 = syscall(29);
+    if (p3 == 0) { e_child(3); }
+    if (p1 < 0 || p2 < 0 || p3 < 0) {
+        kv("cow e fork err=", p1);
+        kv(",", p2);
+        kv(",", p3);
+        emit(10);
+        return;
+    }
+    let c1 = wait_code(p1);
+    let c2 = wait_code(p2);
+    let c3 = wait_code(p3);
+    kv("cow e parent codes=", c1);
+    kv(",", c2);
+    kv(",", c3);
+    kv(" val=", val);
+    emit(10);
+}
+
+fn cow_main() {
+    val = 33;
+    kv("cow start refs=", refs(val_va()));
+    kv(" bad=", syscall(35, 99, 0));
+    kv(" nomap=", refs(0x40A000));
+    emit(10);
+    let f0 = st(0);
+    let s0 = st(1);
+    phase_a();
+    phase_b();
+    phase_e();
+    kv("cow d leak=", f0 - st(0));
+    kv(" shared=", st(1) - s0);
+    emit(10);
+    say("cow done");
+    emit(10);
+}
+
+naked fn _start() {
+    cow_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

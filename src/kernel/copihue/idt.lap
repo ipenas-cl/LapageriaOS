@@ -239,6 +239,15 @@ interrupt fn exc14(frame: *PfFrame) {
         let addr = read_cr2();
         trace_hit(3, proc_pid[cur_i], addr, frame.error_code);
     }
+    // COW-01: escritura (de anillo 3, o de anillo 0 en una syscall) a una
+    // página compartida por fork (vm.lap, cow_fault). Resuelta, se reintenta;
+    // negada (cuota o sin marcos), muere solo ese proceso.
+    let cw = cow_fault(read_cr2(), frame.error_code);
+    if (cw == COW_DONE) { return; }
+    if (cw == COW_DENY) {
+        user_kill(14, frame.error_code, 1, read_cr2());
+        return;
+    }
     // Anillo 0, con la sonda del comando nx: #PF de fetch o de
     // escritura. restore_context vuelve al comando; no se reintenta.
     if (nx_probe != 0 && (frame.error_code & 4) == 0) {
