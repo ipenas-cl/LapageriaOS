@@ -37,6 +37,7 @@
 #              necesita cc para scripts/mkv1.c).
 #   qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh).
 #   qemu-fs04-test  Solo fs cp, fs mv atómico y fs rm -r con snapshots (tests/qemu_fs04_test.sh).
+#   qemu-obs02-test  Solo el historial del shell (history, flechas) y top (tests/qemu_obs02_test.sh, OBS-02).
 #   qemu-ata-test  Solo la prueba del timeout ATA con -icount shift=4 (tests/qemu_ata_test.sh).
 #   qemu-ahci-test  Solo la lectura de sectores por AHCI (tests/qemu_ahci_test.sh).
 #   qemu-ahci-fs-test  disk y fs sobre el disco SATA, por blk (tests/qemu_ahci_fs_test.sh, HR-03).
@@ -827,6 +828,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_sched_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red04_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_obs02_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -1025,6 +1027,13 @@ qemu-fs03-test: $(OS_IMAGE)
 .PHONY: qemu-fs04-test
 qemu-fs04-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_fs04_test.sh $(OS_IMAGE)
+
+# OBS-02: historial del shell (history, history clear, flechas arriba/abajo por
+# sendkey) y top (resumen, zonas y procesos), también con una zona en segundo
+# plano. Usa copias nuevas de la imagen y del disco de datos.
+.PHONY: qemu-obs02-test
+qemu-obs02-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_obs02_test.sh $(OS_IMAGE)
 
 # Solo FS-04/1: 6 corridas de la prueba de aislamiento con -icount shift=4,
 # a la vez, sin timeout ATA ("exec fail 1").
