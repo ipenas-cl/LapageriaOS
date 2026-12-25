@@ -69,9 +69,13 @@ anillo (no si lo descarta el filtro).
 | 20 | `zone-state` | cambio de estado de una zona con manifiesto (`zone_st`, `zman.lap`) | quien lo causó (ver abajo); z = la zona que cambia | estado viejo | estado nuevo |
 
 Estados de `zone-state` (los `ZS_*` de `zone.lap`): 0 sin manifiesto, 1
-defined, 2 running, 3 exited, 4 halted, 5 cpu-stopped. Las transiciones son
-`create` (0 → 1), `boot` (1, 3, 4 o 5 → 2), `exited` (2 → 3, se fue el último
-proceso), `halt` (2 → 4), `cpu-stopped` (2 → 5) y `destroy` (→ 0). El pid es
+defined, 2 running, 3 exited, 4 halted, 5 cpu-stopped, 6 maintenance (SMF-01).
+Las transiciones son `create` (0 → 1), `boot` (1, 3, 4 o 5 → 2; también el
+reinicio automático 3 → 2), `exited` (2 → 3, se fue el último proceso),
+`halt` (2 → 4, o 3 → 4 si cancela un reinicio pendiente), `cpu-stopped`
+(2 → 5), `maintenance` (2 → 6 con los reinicios agotados, o 3 → 6 si el
+reinicio no pudo armar el programa), `zone clear` (6 → 1) y `destroy` (→ 0).
+Un reinicio automático deja pid 0 (lo hace el shell). El pid es
 el del proceso que llamó (la syscall 32 desde la global) o 0 si fue el shell;
 en `exited`, el del último proceso de la zona; en `cpu-stopped` siempre 0 (lo
 decide el PIT, no el proceso que estaba corriendo). Las zonas sin manifiesto

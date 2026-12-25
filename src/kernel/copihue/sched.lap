@@ -438,6 +438,10 @@ fn yield_current() -> i64 {
 }
 
 fn release_proc(pi: i64) -> i64 {
+    // SMF-01: exit_current (3) y doom_reap (PS_DOOMED) dejan el código en
+    // proc_xcode antes de llamar; cualquier otro retiro (zone halt, proc_kill,
+    // el tope de CPU) no pasó por exit.
+    let st0 = proc_state[pi];
     uline_flush(pi);
     proc_lbuf[pi] = 0;
     let z = proc_zone[pi];
@@ -471,6 +475,8 @@ fn release_proc(pi: i64) -> i64 {
     proc_freed[pi] = f;
     proc_state[pi] = 0;
     if (proc_held[pi] != 0) {
+        zone_rel_code = EXIT_RETIRED;
+        if (st0 == 3 || st0 == PS_DOOMED) { zone_rel_code = proc_xcode[pi]; }
         zone_release(z, proc_pid[pi]);
         proc_held[pi] = 0;
     }
