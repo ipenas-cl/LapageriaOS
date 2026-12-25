@@ -128,11 +128,13 @@ página (el cargador pesa 5858 bytes): `.reloc` va en la página que sigue.
   `ExitBootServices`, pasar base/pitch/formato al kernel y una consola de píxeles).
   Hoy `0xB8000` no se ve.
 - **Hardware real.** Nada de esto se probó fuera de QEMU. En hardware faltan, al
-  menos: ACPI/APIC (el kernel usa el 8259 y el PIT; funcionó bajo OVMF), teclado
+  menos: I/O APIC (el kernel usa el 8259 y el PIT; funcionó bajo OVMF; ACPI-01
+  ya lee la MADT, ver [acpi.md](acpi.md)), teclado
   USB, y que `0x400000` y las páginas bajas estén libres (hoy se falla, no se
   reubica).
-- **Mapa E820.** Tope de 16 entradas. No se pasan las tablas ACPI ni las
-  direcciones de los servicios de ejecución (`RuntimeServices` no se usa tras salir).
+- **Mapa E820.** Tope de 16 entradas. Las tablas ACPI no se copian: desde
+  ACPI-01 el RSDP de la ConfigurationTable va en el bootinfo (`0x81C0`, ver
+  [acpi.md](acpi.md)). No se pasan las direcciones de los servicios de ejecución (`RuntimeServices` no se usa tras salir).
 - **Secure Boot / firma.** No se tocó. `BOOTX64.EFI` no está firmado.
 - **Dónde está el kernel.** `kernel.bin` se lee de la raíz de la ESP; no
   hay `\EFI\LapageriaOS\`, cargador de configuración ni imagen incrustada.

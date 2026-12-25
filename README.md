@@ -110,6 +110,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - SMF-01 (`tests/qemu_smf01_test.sh`, `make qemu-smf01-test`, en `make qemu-test`): supervisión y reinicio automático de zonas al estilo de Solaris SMF. `zone policy <nombre> never|on-failure|always [max]` (max_restarts 0..64, 3 por defecto): con on-failure 2, una zona cuyo programa (falla) muere por un #PF se reinicia sola 2 veces y a la tercera pasa a `maintenance` (`restarts=2/2`, `last_exit=270` en `zone stat`, `zone ls` y `zone list`, y `zone-state` 2 → 6 en el trazador); también en segundo plano y sin tocar el teclado. `zone boot` sobre `maintenance` da 88 y `zone clear` la deja `defined` con `restarts=0` (89 si no estaba en `maintenance`). `exit(0)` con on-failure no reinicia, y `zone halt` nunca reinicia, ni con always. `zone save` guarda `restart=` y `max_restarts=` y vuelven tras reiniciar QEMU; los manifiestos de antes cargan con never y 3. Un código por hecho: 30, 50, 86, 87, 88, 89. Ver [docs/zonas.md](docs/zonas.md);
 - ZONA-SVC-01 (`tests/qemu_zonasvc01_test.sh`, `make qemu-zonasvc01-test`, en `make qemu-test`): hasta 4 servicios (programas) por zona con manifiesto, todos en la misma zona y con sus cuotas e IP. `service=<prog>` (repetible) en el manifiesto de `zone create` y `zone svc add|del|list <zona> [prog]` en el shell; `zone boot` (primer plano o `bg`), `autoboot`, la syscall 32 y el reinicio de SMF-01 lanzan todos, y si uno no se puede armar (96 más servicios que `procs=`, 51, 55...) se retiran los demás sin fugas de procesos ni marcos. La prueba corre gasta y gastb a la vez en una zona (`ps`, `zone svc list`, `zone stat ... svcs=2 vivos=2`), `zone halt` los retira a los dos sin fuga (`fork free` igual), `cputot=` retira a todos, y tras reiniciar QEMU la zona vuelve sola con sus dos servicios (`service=` en `/etc/zonas`, dentro del CRC). Una zona de un solo programa queda byte a byte igual. Un código por hecho: 30, 50, 47, 90 a 97. Ver [docs/zonas.md](docs/zonas.md);
 - APIC-01 (`tests/qemu_apic01_test.sh`, `make qemu-apic01-test`, en `make qemu-test`, por BIOS y por UEFI con OVMF): el Local APIC del procesador de arranque se detecta (CPUID hoja 1 EDX bit 9, IA32_APIC_BASE con el bit 11), su página (`0xfee00000` en QEMU) se mapea con PWT y PCD y sin bit de usuario, el SVR queda en `0x1ff` y el timer, calibrado contra 10 ticks del PIT (divisor 16, `init_cnt` ~620000 cuentas por 10 ms en QEMU), corre periódico en el vector 0x40 (EOI) con el espurio en 0xFF (sin EOI); la IDT pasa a 256 entradas. `apic` muestra estado, base, APIC ID, versión, max LVT, SVR, `init_cnt` y los contadores vivos; la prueba ve `lapic_ticks` subir al ritmo del PIT entre dos `apic`, también con procesos de anillo 3 (el manejador conmuta a CR3 `0x1000` para el EOI), y `apic foo` da `apic fail 1 args`. El PIT y el 8259 siguen igual. Ver [docs/apic.md](docs/apic.md);
+- ACPI-01 (`tests/qemu_acpi01_test.sh`, `make qemu-acpi01-test`, en `make qemu-test`, por BIOS con `-smp 1` y `-smp 2` y por UEFI con OVMF y `-smp 2`): el kernel encuentra el RSDP (BIOS: `"RSD PTR "` alineado a 16 en el primer KiB de la EBDA y en `0xE0000..0xFFFFF`; UEFI: el cargador lo busca por el GUID de ACPI 2.0, con ACPI 1.0 de respaldo, en la ConfigurationTable y lo deja en un bootinfo en `0x81C0`), valida checksums (20 bytes, extendido con revisión >= 2, y la suma de cada tabla), firmas y longitudes de la RSDT/XSDT y la MADT, mapeadas solo lectura en una ventana de 32 páginas, y parsea la MADT: `lapic=0xfee00000`, `PCAT_COMPAT`, 1 o 2 CPUs (`apic_id` 0 y 1), el I/O APIC en `0xfec00000` con GSI base 0 y 5 ISO (IRQ 0 -> GSI 2). `acpi` lo muestra; `acpi foo` da `acpi fail 1 args`; `acpitest` corre 27 tablas corruptas (checksum, firma, length, subentradas de length 0, cortas o fuera de la tabla) por el mismo parser, y cada una da su propio estado. Ver [docs/acpi.md](docs/acpi.md);
 - SHELL-PREEMPT (`tests/qemu_shellpreempt_test.sh`, en `make qemu-test`): httpd contesta 200 durante `rep` de comandos reales (fs, zone list, ps, disk rd; no spin); dos zonas y el shell escriben el fs a la vez sin corrupción (byte a byte y `fs scrub`); `regs` en 0 tras esperar un candado; `cputot` con el shell ocupado; bordes con un candado tomado (cputot, fallo de anillo 3, `zone halt` de un proceso que espera). Ver [docs/zonas.md](docs/zonas.md);
 - RED-04 (`tests/qemu_red04_test.sh`, `make qemu-red04-test`, en `make qemu-test`): dos zonas con httpd en segundo plano y tráfico del host mientras el shell corre `net ping`, `net arp`, `net|udp|tcp stat`, `udp plant` y un `rep` de red sin `shell busy`; `net`, `net up/down/hold`, `udp|tcp test` y `tcp fault` siguen exclusivos; `lock hold net` hace esperar a las syscalls de red; `zone halt` de una zona que espera `LK_NET` y un zred que lo espera y sale con exit lo dejan libre (`bug=0`, `viejos=0`, `desorden=0`); `net live`, `trace count` y el pcap cuadran. Ver [docs/red.md](docs/red.md);
 - HTTP-02 (`tests/qemu_http02_test.sh`, `make qemu-http02-test`, en `make qemu-test`): `/www/index.html` y `/hola.txt` exactos; `/zonas` y `/fs` con los datos de `zone ls` y `fs stat`, sin que `/www/zonas` o `/www/fs` los tapen; 404, 403 (directorio) y 500 (CRC malo) distintos; 26 rutas malas (`..`, `//`, `\`, `%2e`, NUL, control...) dan 400 sin fuga de `/etc/zonas`; una zona sin la 33 da 403 en archivos y una con `syscalls=...,33` ve solo su `/zonas/<nombre>/www`; `/zonas` y `/fs` 403 fuera de la global. Ver [docs/red.md](docs/red.md);
@@ -188,13 +189,14 @@ LICENSE                       MIT
 CHANGELOG.md
 .github/workflows/ci.yml
 src/bootloader/boot.lap       etapa 1, 512 bytes, carga la etapa 2
-src/bootloader/stage2.lap     etapa 2 en 0x8200: A20, E820, modo largo, lectura del kernel
+src/bootloader/stage2.lap     etapa 2 en 0x8200: A20, E820, modo largo, lectura del kernel, bootinfo en 0x81C0
 src/kernel/copihue/
   kernel.lap                  raíz: import de los módulos, _start, banner, PIT, shell
   console.lap                 texto VGA y COM1
   keyboard.lap                PS/2 en IRQ1
   idt.lap                     IDT (256 entradas), PIC, PIT, excepciones
   apic.lap                    Local APIC: CPUID, IA32_APIC_BASE, MMIO sin caché, SVR, timer calibrado (comando apic, APIC-01)
+  acpi.lap                    ACPI: RSDP (EBDA/ROM o bootinfo de UEFI), RSDT/XSDT y MADT validadas (comandos acpi y acpitest, ACPI-01)
   pmm.lap                     bitmap E820, alloc y free
   paging.lap                  mapas de 4 KB y #PF de demanda en anillo 0
   gdt.lap                     GDT, TSS, ltr, vuelta del #PF de anillo 3
@@ -214,7 +216,7 @@ src/kernel/copihue/
   ahci.lap                    AHCI: lee y escribe un sector SATA por DMA (comando ahci, HR-01/HR-02); backend de blk.lap (HR-03)
   nvme.lap                    NVMe: solo detección del controlador (comando nvme, HR-01)
   shell.lap                   editor de línea y comandos
-src/uefi/loader.lap           cargador UEFI en Copihue: lee kernel.bin de la ESP, ExitBootServices y salta al kernel (HR-02)
+src/uefi/loader.lap           cargador UEFI en Copihue: lee kernel.bin de la ESP, ExitBootServices y salta al kernel (HR-02); RSDP de ACPI en el bootinfo (ACPI-01)
 src/uefi/pe.asm               envoltorio PE32+ del cargador (BOOTX64.EFI)
 src/user/hola.lap             programa de anillo 3 que imprime «desde disco»
 src/user/zona.lap             programa de prueba de la zona `a`
@@ -246,6 +248,7 @@ tests/qemu_red05_test.sh      sockets heredados en fork con refcount: accept+for
 tests/qemu_smf01_test.sh      supervisión y reinicio automático de zonas (zone policy|clear|stat), maintenance, persistencia (make qemu-smf01-test, SMF-01)
 tests/qemu_zonasvc01_test.sh  varios servicios por zona (zone svc, service=), arranque y halt de todos, cuotas, persistencia y reinicio (make qemu-zonasvc01-test, ZONA-SVC-01)
 tests/qemu_apic01_test.sh  Local APIC, timer del LAPIC calibrado contra el PIT y apic, BIOS y UEFI (make qemu-apic01-test, APIC-01)
+tests/qemu_acpi01_test.sh  RSDP, RSDT/XSDT y MADT, acpi y acpitest, BIOS -smp 1/2 y UEFI -smp 2 (make qemu-acpi01-test, ACPI-01)
 tests/qemu_ahci_fs_test.sh    disk y fs sobre el disco SATA por blk, elección de backend y fallo limpio (make qemu-ahci-fs-test, HR-03)
 tests/qemu_uefi_blk_test.sh   bajo UEFI (q35, sin IDE) disk y fs por AHCI; exige OVMF (make qemu-uefi-blk-test, HR-03)
 tests/uefi_pe_test.sh         comprobación estática del PE32+ del cargador UEFI (make uefi-pe-test)
@@ -253,6 +256,7 @@ tests/qemu_uefi_test.sh       el kernel arranca por UEFI en QEMU con OVMF (make 
 docs/hr01-uefi-ahci.md        HR-01: qué arranca por UEFI, AHCI y NVMe, qué falta y cómo probarlo
 docs/hr02-uefi-ahci.md        HR-02: UEFI que carga el kernel, AHCI con escritura, qué falta y cómo probarlo
 docs/hr03-ahci-blk.md         HR-03: AHCI detrás de blk (disk y fs sobre SATA, también bajo UEFI), cómo elegir backend, qué falta
+docs/acpi.md                  ACPI-01: bootinfo, RSDP por BIOS y UEFI, validación de RSDT/XSDT y MADT, estados, acpi y acpitest
 docs/disco.md                 layout del disco de datos
 docs/fs.md                    sistema de archivos copy-on-write
 docs/exec.md                  ejecutables planos AXE1 y AXE2, distribución de memoria de usuario y el comando exec
@@ -282,7 +286,7 @@ Dos etapas en Copihue, modo largo, kernel en Copihue, VGA y COM1, shell con los 
 
 ### 2. Interrupciones y temporizador — en la imagen
 
-IDT de 256 entradas (48 hasta APIC-01). Las excepciones de CPU 0–31 imprimen su nombre; `#PF` también imprime CR2. El PIC queda remapeado a los vectores 32–47. El PIT del canal 0 va a 100 Hz (`1193182/100`). El teclado usa IRQ1. La máscara del PIC maestro es `0xFC` (IRQ0 e IRQ1 abiertas). El esclavo queda enmascarado. El resto de líneas del maestro solo envía EOI. APIC-01 agrega el Local APIC (xAPIC): detectado por CPUID y IA32_APIC_BASE, mapeado sin caché y solo para anillo 0, habilitado por el SVR (espurio 0xFF) y con su timer calibrado contra el PIT, periódico a ~100 Hz en el vector 0x40; el PIT y el 8259 siguen siendo los que planifican y entregan teclado, red y disco (ver [docs/apic.md](docs/apic.md)). `make qemu-test` comprueba que el PIT avanza unos 100 ticks por segundo y que las teclas `k`, `Shift+b` y `Shift+1` enviadas con `sendkey` aparecen en COM1 como `kB!` antes de Enter.
+IDT de 256 entradas (48 hasta APIC-01). Las excepciones de CPU 0–31 imprimen su nombre; `#PF` también imprime CR2. El PIC queda remapeado a los vectores 32–47. El PIT del canal 0 va a 100 Hz (`1193182/100`). El teclado usa IRQ1. La máscara del PIC maestro es `0xFC` (IRQ0 e IRQ1 abiertas). El esclavo queda enmascarado. El resto de líneas del maestro solo envía EOI. APIC-01 agrega el Local APIC (xAPIC): detectado por CPUID y IA32_APIC_BASE, mapeado sin caché y solo para anillo 0, habilitado por el SVR (espurio 0xFF) y con su timer calibrado contra el PIT, periódico a ~100 Hz en el vector 0x40; el PIT y el 8259 siguen siendo los que planifican y entregan teclado, red y disco (ver [docs/apic.md](docs/apic.md)). ACPI-01 lee y valida la MADT (CPUs, I/O APIC en `0xfec00000`, ISO) sin cambiar todavía el enrutamiento (ver [docs/acpi.md](docs/acpi.md)). `make qemu-test` comprueba que el PIT avanza unos 100 ticks por segundo y que las teclas `k`, `Shift+b` y `Shift+1` enviadas con `sendkey` aparecen en COM1 como `kB!` antes de Enter.
 
 ### 3. Memoria virtual — parcial, en la imagen
 

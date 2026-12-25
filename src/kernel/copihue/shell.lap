@@ -168,6 +168,8 @@ fn cmd_help() -> i64 {
     puts("  ticks           PIT tick count\n");
     puts("  irqs            keyboard IRQs, chars queued, chars lost, LAPIC ticks\n");
     puts("  apic            Local APIC: estado, base, id, version, SVR y timer\n");
+    puts("  acpi            ACPI: RSDP, RSDT/XSDT, MADT (CPUs, I/O APIC, ISO)\n");
+    puts("  acpitest        ACPI: el parser contra tablas corruptas y re-parseo\n");
     puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
     puts("  ps              tabla de procesos y cambios de contexto\n");
     puts("  top             ticks, marcos, zonas y procesos en una pantalla\n");
@@ -713,6 +715,8 @@ fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
     // APIC-01: `apic` solo lee registros del LAPIC (con IF = 0).
     if (cmd_is("apic")) { return 1; }
+    // ACPI-01: `acpi` solo imprime lo que se parseó al arrancar.
+    if (cmd_is("acpi")) { return 1; }
     // SCHED: `spin` (el shell gasta ticks con los procesos corriendo) y `ps`.
     if (cmd_is("spin") || cmd_is("ps")) { return 1; }
     // OBS-02: `history` (solo el shell lo toca), `uptime` y `top` (LK_ZONE).
@@ -1293,6 +1297,9 @@ fn run_command_locked() -> i64 {
     if (cmd_is("ps")) { cmd_ps(); return 0; }
     // APIC-01: Local APIC y su timer (apic.lap).
     if (cmd_is("apic")) { cmd_apic(); return 0; }
+    // ACPI-01: RSDP, RSDT/XSDT y MADT (acpi.lap).
+    if (cmd_is("acpi")) { cmd_acpi(); return 0; }
+    if (cmd_is("acpitest")) { cmd_acpitest(); return 0; }
     // OBS-02: historial, tiempo desde el arranque e instantánea del sistema.
     if (cmd_is("history")) { cmd_history(); return 0; }
     if (cmd_is("uptime")) { cmd_uptime(); return 0; }

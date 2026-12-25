@@ -22,6 +22,7 @@
 // What the kernel still requires from this file (qemu-test checks it):
 //   CR3 = 0x1000, PML4[0] = 0x2003, PDPT[0] = 0x3003, PD[0] = 0x83
 //   E820 count word at 0x8000, entries of 24 bytes at 0x8004
+//   bootinfo (ACPI-01) at 0x81C0: magic "LPBI", version 1, rsdp 0, firmware 1
 //   GDT selectors 0x08/0x10 32-bit, 0x18/0x20 64-bit
 //   PML4[511] = 0x4003, PDPT[510] = 0x5003, HH PD[0] = 0x83 (RAM 0..2MB)
 //   HH PD[2] = 0x400083, PD[3] = 0x600083, ... (the kernel image region:
@@ -159,6 +160,7 @@ bits 16 naked fn _start() {
     enable_a20();
     load_kernel();
     get_e820();
+    set_bootinfo();
     check_long_mode();
     setup_page_tables();
     cli();
@@ -254,6 +256,22 @@ bits 16 naked fn get_e820() {
             }
         }
     }
+}
+
+// ACPI-01: bootinfo en 0x81C0 (entre el E820, que termina en 0x8184, y esta
+// etapa en 0x8200): magic "LPBI", versión 1, RSDP 0 (el kernel lo busca en la
+// EBDA y en 0xE0000..0xFFFFF), GUID 0, firmware 1 = BIOS. El cargador UEFI
+// escribe el mismo bloque con firmware 2 y el RSDP de la ConfigurationTable.
+// Ver src/kernel/copihue/acpi.lap.
+bits 16 naked fn set_bootinfo() {
+    *(0x81C0 as *u32) = 0x4942504C;
+    *(0x81C4 as *u32) = 1;
+    *(0x81C8 as *u32) = 0;
+    *(0x81CC as *u32) = 0;
+    *(0x81D0 as *u32) = 0;
+    *(0x81D4 as *u32) = 1;
+    *(0x81D8 as *u32) = 0;
+    *(0x81DC as *u32) = 0;
 }
 
 bits 16 naked fn check_long_mode() {
