@@ -66,6 +66,10 @@ fn kmain() -> i64 {
     puts("Type 'help' for commands.\n\n");
     pmm_init();
     zone_init();
+    // HTTP-03: los TCB arrancan libres de verdad (tc_own = -1). La .bss los
+    // deja en 0, que es «el fd de la ranura 0», y `net socks` contaba bad=8
+    // en un arranque limpio hasta que tcp test o un cierre los reiniciaba.
+    tcp_reset();
     idt_init();
     nx_init();
     while (ticks < 100) { hlt(); }

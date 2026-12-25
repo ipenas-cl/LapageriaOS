@@ -72,6 +72,8 @@ fail() {
 }
 
 prompts() { grep -c "lapageria> " "$SERIAL" 2>/dev/null || true; }
+# 0 si el serial termina en el prompt (el shell espera una tecla).
+idle() { [ "$(tail -c 11 "$SERIAL" 2>/dev/null)" = "lapageria> " ]; }
 
 start_qemu() {
     : > "$SERIAL"
@@ -269,6 +271,30 @@ run "zone dquota g1 50"
 want "zone dquota g1 50 ok"
 run "zone boot g1 bg" 60
 want "zone boot bg g1 pid=1"
+# gasta escribe `gasta` una sola vez al arrancar. Si sale después del prompt de
+# `zone boot`, el shell reimprime el prompt debajo (shell_reprompt), pero recién
+# cuando llega la próxima tecla: ese prompt extra caería dentro del próximo
+# comando y runkeys lo tomaría por su fin (y el comando siguiente cortaría su
+# OUT a mitad de salida). Se espera la línea `gasta`; si quedó después del
+# último prompt, un ret con la línea vacía (no corre ni se guarda) saca el
+# prompt reimpreso y el suyo, y se esperan los dos con el shell en el prompt.
+for ((i = 0; i < 60 * 20; i++)); do
+    tr -d '\r' < "$SERIAL" | grep -qx gasta && break
+    kill -0 "$QPID" 2>/dev/null || fail "qemu terminó esperando la salida de gasta"
+    sleep 0.05
+done
+tr -d '\r' < "$SERIAL" | grep -qx gasta || fail "g1 no escribió 'gasta' (tope 60s)"
+if ! idle; then
+    [ "$(tr -d '\r' < "$SERIAL" | tail -c 6)" = gasta ] || fail "tras gasta el serial no termina en 'gasta' ni en el prompt"
+    before=$(prompts)
+    send ret
+    for ((i = 0; i < 30 * 20; i++)); do
+        [ "$(prompts)" -ge $((before + 2)) ] && idle && break
+        kill -0 "$QPID" 2>/dev/null || fail "qemu terminó esperando el prompt reimpreso"
+        sleep 0.05
+    done
+    [ "$(prompts)" -ge $((before + 2)) ] && idle || fail "ret tras gasta: sin el prompt reimpreso y el propio (tope 30s)"
+fi
 run "spin 30"
 run "top"
 wantre 'top ticks=[0-9]+ up=[0-9]+\.[0-9]{2}s marcos=[0-9]+/[0-9]+ zonas=2 activas=1 procesos=1'

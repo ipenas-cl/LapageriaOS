@@ -483,8 +483,11 @@ net up
 exec httpd            # o: zone create w 16 / zone net w / zone exec w httpd
 ```
 
-Escucha en el 80 y atiende una conexión a la vez (las que llegan mientras
-tanto esperan en la cola del escuchador). Lee hasta la línea en blanco
+Escucha en el 80. HTTP-03: en la zona global (y en una zona con la 29 y la 31)
+cada conexión la atiende un hijo de `fork` y el padre vuelve a `accept` en
+seguida (abajo, «HTTP-03»); en una zona sin la 31 atiende una conexión a la
+vez, como antes (las que llegan mientras tanto esperan en la cola del
+escuchador). Lee hasta la línea en blanco
 (`\r\n\r\n` o `\n\n`), con 5 s de plazo por `recv`; contesta con `HTTP/1.0`,
 `Server`, `Content-Type`, `Content-Length` y `Connection: close`, y cierra él
 (el FIN sale del invitado; los TCB quedan en TIME_WAIT del lado del invitado).
@@ -506,13 +509,11 @@ HTTP/0.9 (una línea sin versión es 400), ni keep-alive, ni cuerpo de petición
 caracteres, con `?` en lo que no es imprimible).
 
 **El shell mientras corre.** `exec` llama a `sched_go`, que no vuelve hasta
-que salen todos los procesos: el shell no responde mientras httpd corre. No
-hay en el árbol una forma de tener el shell y un proceso vivos a la vez (el
-shell no es un proceso; `exec2` solo corre dos programas). Por eso httpd sale
-solo: si `accept` pasa 60 s sin conexiones (6000 ticks, el plazo máximo de la
-syscall 18) cierra el escuchador, imprime `httpd fin peticiones=N` y hace
-`exit`; `exec` imprime `exec ok` y vuelve el shell. Cada conexión reinicia
-esos 60 s.
+que salen todos los procesos: el shell no responde mientras httpd corre (en
+segundo plano hay que usar una zona: `zone boot <z> bg`). Por eso httpd sale
+solo: si pasan 60 s sin conexiones (6000 ticks) cierra el escuchador, espera a
+sus hijos, imprime `httpd fin peticiones=N` y hace `exit`; `exec` imprime
+`exec ok` y vuelve el shell. Cada conexión reinicia esos 60 s.
 
 ### `/estado`
 
@@ -649,6 +650,74 @@ zona 1 w estado=sin-manifiesto           bloques_libres 923
 
 `bloques_usados` y `bloques_libres` son los de `fs stat` (bitmap); el desglose
 vivo / snapshots / huérfanos sigue siendo de `fs stat` en el shell.
+
+## HTTP-03: httpd concurrente con `accept()` + `fork()`
+
+Hasta HTTP-02 httpd atendía una conexión a la vez: un cliente que abría la
+conexión y no terminaba la petición dejaba a todos los demás en la cola del
+escuchador hasta 5 s por cada `recv`. HTTP-03 usa el patrón clásico de UNIX
+sobre los sockets heredados de RED-05. Solo cambia `src/user/httpd.lap` (y
+`tcp_reset` en el arranque, abajo); ninguna syscall nueva.
+
+```
+c = accept(lfd, plazo)            padre
+pid = fork()
+  hijo:  close(lfd); serve(c); close(c); exit(0 contestó | 1 sin petición)
+  padre: close(c); vuelve a accept
+```
+
+- **Hijo.** Cierra en seguida el escuchador heredado (el padre sigue
+  escuchando: solo el último `close` lo cierra de verdad), atiende la petición
+  entera con el mismo código de siempre (`/`, `/estado`, `/zonas`, `/fs`,
+  `/www`, 400/403/404/500/501/503, `GET` y `HEAD`), cierra la conexión (es la
+  última referencia: sale el FIN) y sale con 0 si contestó o con 1 si el par
+  cerró o venció el plazo antes de la línea en blanco. Un código por hecho: 0
+  y 1 son de httpd, 256 + vector es un hijo muerto por una excepción (fork.lap).
+- **Padre.** Suelta su referencia a la conexión y vuelve a `accept`. Cuenta las
+  respuestas por el código de salida de cada hijo que recoge: `peticiones` de
+  `/estado` (en el hijo, la cuenta del padre al hacer fork, más esa) y `httpd
+  fin peticiones=N` siguen siendo las respuestas que vio el cliente.
+- **Cosecha sin bloquear.** Antes de cada fork, con hijos vivos, el padre cede
+  la CPU una vez (syscall 4: el hijo que ya cerró su conexión termina de
+  salir) y recoge con `wait(-1, 1)` a todos los que salieron (`WAIT_E_ALIVE`
+  corta). Con hijos vivos, `accept` usa plazos de 100 ticks y recoge en cada
+  vencimiento aunque no lleguen conexiones; sin hijos, un solo `accept` con lo
+  que queda de los 60 s. Los 60 s de inactividad se cuentan igual que antes.
+  Al terminar espera (`wait(-1, 0)`) a todos los hijos vivos y recién entonces
+  imprime `httpd hijos ...` y `httpd fin peticiones=N`.
+- **Tope: 4 hijos vivos** (`HKIDS`), por debajo de los límites del kernel: el
+  escuchador llega a 1 + 4 = 5 referencias (los hijos que todavía no lo
+  cerraron) de las 6 de `SOCK_REFMAX`; 1 + 4 ranuras de las 8 de `NPROC`; el
+  escuchador, 4 conexiones y la que entra son 6 de los 8 TCB. Con 4 vivos el
+  padre espera a que salga uno (`wait` bloqueante) antes de aceptar otra: las
+  conexiones nuevas esperan en la cola del escuchador. Un cliente lento ocupa
+  un hijo, no el servidor.
+- **Degradación.** Si `fork` falla (-1 la zona no tiene la 29, -41 tabla
+  llena, -43 tope de procesos de la zona, -42 cuota de páginas, -40 sin
+  memoria, -45 tope de referencias), httpd imprime `httpd fork <código> en
+  linea` y atiende esa conexión él mismo, como antes; fork no dejó nada (deshace
+  lo sumado). Con -1 deja de intentarlo.
+- **Modo.** Al arrancar, `wait(-1, 1)` sin hijos da `WAIT_E_NOCHILD` (-60) si
+  la zona tiene la 31: `httpd modo fork tope=4`. Si la niega (-1, suma una a
+  `niega`): `httpd modo en-linea wait=-1` y nunca hace fork (no podría recoger
+  a sus hijos). Las zonas de `zone create` y los manifiestos sin `29,31` (todas
+  las pruebas viejas con httpd en una zona) siguen en línea, con el mismo
+  `accept(lfd, 6000)` de siempre.
+- **Al salir**, en modo fork: `httpd hijos fork=F recogidos=R vivos=0 max=M
+  mudos=U muertos=K en-linea=L forkfail=E` (F = R: ningún zombi; M el máximo de
+  hijos a la vez; U los que salieron sin petición; K los muertos por una
+  excepción, con su línea `httpd hijo pid=P muerto code=C`).
+
+Un hijo nuevo cuesta sus tablas y las páginas que escribe (COW): 8 marcos
+mientras contesta `/estado`, que vuelven todos al salir (`exit pid=N
+freed=14`: las 14 páginas del mapa, compartidas o propias). Un hijo en una zona
+con cuota cuenta en el cupo de páginas y de procesos de la zona.
+
+**Arranque: `tcp_reset`.** `kmain` llama a `tcp_reset()` después de
+`zone_init`. La `.bss` dejaba `tc_own` en 0 («el fd de la ranura 0») en los 8
+TCB, y `net socks` contaba `bad=8` en un arranque limpio hasta que `tcp test` o
+un cierre los reiniciaba; ahora un TCB libre tiene `tc_own = -1` desde el
+arranque y `net socks` da `bad=0` antes y después de usar TCP.
 
 ## IP locales (ZONAS-IP)
 
@@ -1185,14 +1254,15 @@ QEMU propio, `hostfwd` de un puerto del host al 80. `fs format`, `tcp plant`,
 | (a) `GET /` | 200, `text/html; charset=utf-8`, `Content-Length` igual a los bytes del cuerpo, `<h1>LapageriaOS</h1>` y el lema exacto `LapageriaOS: Seguro por diseño. Observable. Escrito por un copihue.` |
 | (b) bordes | `HEAD /` con el mismo `Content-Length` y 0 bytes de cuerpo; `/nada` 404; `POST` 501 con `Allow: GET, HEAD`; 400 para `HOLA`, `HTTP/2.0`, ruta sin `/` y 3000 bytes sin línea en blanco; `/?a=1` con `\n\n` da 200; una conexión que no manda nada no recibe respuesta, se cierra a los 5 s y el `GET` que esperaba en la cola se atiende |
 | (c) `/estado` | dos lecturas con 2 s del host: `ticks` avanza entre 100 y 600 (se vio 202), `segundos` = `ticks / 100`, `mem_libre_kib` = 4 × páginas, la memoria libre es igual en las dos, `zona_ticks_cobrados` no baja ni pasa de `ticks`, `peticiones` = respuestas que vio el host |
-| (d) carga y salida | 20 `GET /estado?i=N` seguidos dan 200; a los 60 s sin conexiones `httpd fin peticiones=32` (las que contó el host), `exec ok`, `exit ... freed=13` (10 antes de HTTP-02: los búferes nuevos suman 3 páginas), `tcp stat` con `used 0 lst 0 bad 0` |
+| (d) carga y salida | 20 `GET /estado?i=N` seguidos dan 200; a los 60 s sin conexiones `httpd fin peticiones=32` (las que contó el host), `exec ok`, `exit ... freed=14` (10 antes de HTTP-02, 13 antes de HTTP-03: el texto de httpd pasa a 5 páginas), `tcp stat` con `used 0 lst 0 bad 0` |
 | (e) zona | `zone create w 16`, `zone net w`, `zone exec w httpd`: `/` da 200, `/estado` 503 con `syscall 7 = -13`, la zona termina con `niega` > 0 y `pag=0` |
 
 La memoria libre se cruza con la del arranque (`pmm free=` del registro):
-arranque 31456 = `/estado` 31417 + 13 de httpd + 26 que tomaron `fs format`,
-`tcp plant` y `net up`. Ese 26 salió igual en dos corridas; la prueba lo
-imprime pero solo exige que no sea negativo. Dura unos 2 min 15 s (dos esperas
-de 60 s).
+arranque 31456 = `/estado` 31408 + 14 de httpd + 34 (HTTP-03; 31417, 13 y 26
+antes). Los 34 son los 26 que tomaron `fs format`, `tcp plant` y `net up` y 8
+del hijo que contesta `/estado` (sus tablas y las páginas que ya copió por
+COW). Salió igual en las corridas; la prueba lo imprime pero solo exige que no
+sea negativo. Dura unos 2 min 15 s (dos esperas de 60 s).
 
 ### HTTP-02: `/www`, `/zonas` y `/fs`, `tests/qemu_http02_test.sh`
 
@@ -1216,6 +1286,32 @@ los valores esperados y al final `fs corrupt /www/roto.txt`.
 Contra la base `a33aacb` (imagen armada antes de los cambios) falla en (a):
 `GET /` da la página fija, no `/www/index.html` (salida 1). Dura unos 3 min
 (dos esperas de 60 s).
+
+### HTTP-03: `accept()` + `fork()`, `tests/qemu_http03_test.sh`
+
+QEMU propio con tres `hostfwd`: al 80 del invitado (`exec httpd`, zona
+global), al 80 de 10.0.2.16 (zona hz) y al 80 de 10.0.2.17 (zona hq). Desde el
+shell: `/www/index.html`, `/www/hola.txt`, `/www/sub/a.txt`, un secreto en
+`/etc/zonas`, `tcp plant`, `net up`, y `fork plant` + `exec fwait` (el primer
+proceso del arranque toma para siempre la PDPT y la PD compartidas de la mitad
+del kernel, 2 marcos, `shared_init`); después `ps` vacío y `fork cow` da los
+marcos libres F0.
+
+| Paso | Qué se exige |
+|---|---|
+| (a) | un cliente lento manda solo `GET /hola.txt HTTP/1.0\r\n` y retiene la conexión 4 s; mientras tanto `curl --max-time 2` pide `/`, `/zonas` y `/hola.txt`: 200 con el cuerpo exacto (`/zonas`: `zonas_vivas 1` y la línea de la global), y el lento sigue retenido sin respuesta; después completa la petición y recibe 200 con `/hola.txt` exacto |
+| (b) | 6 `curl` a la vez (`/`, `/hola.txt`, `/sub/a.txt`) y una conexión muda: los 6 dan 200 con el cuerpo exacto; la muda se cierra sin respuesta |
+| (c) | `/../etc/zonas`, `/..`, `/%2e%2e/etc/zonas`, `/a\b`, `//`, `/sub//a.txt`, `/hola.txt?x=1`, `/.hola`: 400 sin contenido; `/sub` 403; `/noexiste` y `/etc/zonas` 404 sin el secreto; `POST` 501 con `Allow`; `HEAD /` sin cuerpo |
+| (d) | `/estado`: `mem_libre_paginas` igual que antes de (a) (31408 y 31408: ningún marco de los hijos ni de sus copias COW quedó tomado) y `peticiones` = las respuestas que vio el host (25) |
+| (e) | `httpd hijos fork=26 recogidos=26 vivos=0 max=3 mudos=1 muertos=0 en-linea=0 forkfail=0`, `httpd fin peticiones=25`, `exec ok`; `ps` sin procesos ni zombis; `net socks` en cero (`bad=0`); `fork cow` con los mismos `free` (31430) y `shared=0` que antes de `exec`; `lock` limpio; `tcp stat used 0` |
+| (f) | zona hz (`program=httpd mem=96 procs=6 ip=10.0.2.16`, `syscalls=...,29,31,33`, `zone boot hz bg`): `httpd modo fork tope=4`; cliente lento retenido mientras `/hola.txt` (el de `/zonas/hz/www`) y `/` dan 200; ráfaga de 6: 200; después, desde el shell, `ps` con un solo proceso (`ps 0 pid=1 zona=1 estado=duerme`) y ningún zombi, `net socks` con solo el escuchador (`tcp held=1 refs=1 fds=1`, `bad=0`); `zone halt hz` con `pag=0`, `ps` vacío, `net socks` en cero, `fork cow free` igual que antes de `zone boot`, `lock` limpio |
+| (g) | zona hq (la 29 y la 31, pero `procs=1`): `fork` da -43 (`FORK_E_NPROC`) dos veces, `httpd fork -43 en linea`, y las dos peticiones dan 200 con el cuerpo exacto; `zone halt hq` con `pag=0`, `net socks` en cero, `lock` limpio, `tcp stat used 0` |
+
+Contra la base `8707278` (worktree temporal compilado con el mismo binario de
+Copihue, borrado después) **falla** en (a), salida 1: `FAIL: GET /: curl no
+terminó en 2 s (rc=28)`; el segundo cliente queda detrás del lento
+(`docs/http03-vs-base-8707278.log`). En `http-03` **pasa**: 8 `ok`
+(`docs/http03-vs-http-03.log`). Dura unos 2 min 30 s (una espera de 60 s).
 
 ### RED-04: `tests/qemu_red04_test.sh`
 
