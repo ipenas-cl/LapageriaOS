@@ -31,6 +31,7 @@
 #   qemu-sched-test  Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh).
 #   qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh).
 #   qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh).
+#   qemu-red05-test  Solo los sockets heredados en fork con conteo de referencias (tests/qemu_red05_test.sh).
 #   qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona
 #              (tests/qemu_fs2_test.sh).
 #   qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh;
@@ -687,7 +688,6 @@ $(DAG_IMG): src/user/dag.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 	scripts/chksizes.sh $(BUILD_DIR)/dag.sizes entry=0x400000 data_at=0x401000
 	scripts/mkaxe.sh -a $(DAG_AXE) $@ dag_fill
 
-# Agrupa todas las imágenes de usuario (*_img.lap) en un único archivo para
 # RED-05: sockets heredados en fork con conteo de referencias. rsrv (servidor
 # TCP con accept + fork), rudp (un socket UDP en padre e hijo), rciclo (ciclos
 # de fork, close, salida, fallo y exec sin fugas; el tope SOCK_REFMAX), rzona
@@ -730,6 +730,7 @@ $(RSALTA_IMG): src/user/rsalta.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHU
 	scripts/chksizes.sh $(BUILD_DIR)/rsalta.sizes entry=0x400000
 	scripts/mkaxe.sh -a $(RSALTA_AXE) $@ rsalta_fill
 
+# Agrupa todas las imágenes de usuario (*_img.lap) en un único archivo para
 # que kernel.lap se mantenga muy por debajo del tope de 64 fuentes de Copihue.
 USER_IMG_SRCS = \
 	$(EXEC_IMG) $(GRANDE_IMG) $(PAG2_IMG) $(ATK2_IMG) $(CAL_IMG) $(CHK_IMG) \
@@ -871,6 +872,7 @@ qemu-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_shellpreempt_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red04_test.sh $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_obs02_test.sh $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_red05_test.sh $(OS_IMAGE)
 	$(MAKE) uefi-pe-test
 	@if [ -n "$(OVMF_CODE)$(OVMF_BIOS)" ]; then $(MAKE) qemu-uefi-test qemu-uefi-blk-test; \
 	  else echo "SKIP qemu-uefi-test, qemu-uefi-blk-test: no hay firmware UEFI (OVMF_CODE/OVMF_BIOS); el kernel NO se arrancó por UEFI"; fi
@@ -948,6 +950,13 @@ qemu-shellpreempt-test: $(OS_IMAGE)
 .PHONY: qemu-red04-test
 qemu-red04-test: $(OS_IMAGE)
 	$(TESTS_DIR)/qemu_red04_test.sh $(OS_IMAGE)
+
+# RED-05: sockets heredados en fork con conteo de referencias: servidor
+# accept + fork, UDP compartido, ciclos sin fugas, tope y zonas
+# (tests/qemu_red05_test.sh).
+.PHONY: qemu-red05-test
+qemu-red05-test: $(OS_IMAGE)
+	$(TESTS_DIR)/qemu_red05_test.sh $(OS_IMAGE)
 
 # Etapa 4: fork, wait y exec desde anillo 3 (tests/qemu_fork_test.sh).
 .PHONY: qemu-fork-test
@@ -1134,6 +1143,7 @@ help:
 	@echo "  make qemu-sched-test   Solo el planificador apropiativo, las N ranuras y wait bloqueante (tests/qemu_sched_test.sh)."
 	@echo "  make qemu-shellpreempt-test  Solo el shell apropiable en comandos y los candados (tests/qemu_shellpreempt_test.sh)."
 	@echo "  make qemu-red04-test  Solo el candado LK_NET y los comandos de red con zonas en segundo plano (tests/qemu_red04_test.sh)."
+	@echo "  make qemu-red05-test  Solo los sockets heredados en fork con conteo de referencias (tests/qemu_red05_test.sh)."
 	@echo "  make qemu-fs2-test  Solo directorios, archivos grandes, scrub y raíz por zona (tests/qemu_fs2_test.sh)."
 	@echo "  make qemu-fs3-test  Solo fs migrate, fs snap rm y fs rm -r (tests/qemu_fs3_test.sh)."
 	@echo "  make qemu-fs03-test  Solo fs diff, fs snap del y fs stat sin ruta (tests/qemu_fs03_test.sh)."
