@@ -6,6 +6,36 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+PIN47, pin de Copihue v0.45.44 → v0.45.47 (`2fe96b5`), desde `5237a0a`
+(PR 94, ZONA-NET-01). Salta v0.45.45 y v0.45.46. El árbol compila sin
+errores con v0.45.47; no hizo falta cambiar código del kernel.
+
+- v0.45.45 (hallazgos 167 a 173): en bits 16/32 `cpuid()`, `inl()`,
+  `rdmsr()` y `read_cr0()`..`read_cr4()` son `u32` (168). El
+  `(cpuid(0x80000000) as u32) < 0x80000001` de PIN44 en `stage2.lap:277` ya
+  no hace falta: se quita el cast (`cpuid(0x80000000) < 0x80000001`) y
+  `stage2.bin` sale idéntico byte a byte con y sin él (`jae`). Las demás reglas
+  (literales de 32 bits, `i64` que toma un `u32`, escritura angosta del
+  acumulador) no alcanzan al árbol.
+- v0.45.46 (174 a 176): en bits 16/32 una operación de literales es el
+  literal de su valor. En `stage2.lap:278` `1 << 29` pasa de un `shl` en
+  ejecución a `mov eax, 536870912`: `stage2.bin` 2521 → 2490 B. En 64 bits
+  `rdmsr()` es `u64` (176): los usos del kernel (`nx.lap`, `usermode.lap`) son
+  `&`, `|` y `wrmsr`, con el mismo código.
+- v0.45.47 (177 a 180): sin tope de 64 archivos ni de nombres `mod__item`
+  (el kernel son 29 archivos, `kernel.lap` y 28 `import`, lejos del tope;
+  `user_imgs.lap` sigue agrupado en un solo archivo como hasta ahora). En 64 bits `read_cr0()`..`read_cr4()` son `u64` (179): cambia una
+  instrucción, `sar` → `shr` en `cr3_root` (`paging.lap:81`,
+  `(read_cr3() >> 12) << 12`), 1 byte de `kernel.bin`; CR3 no tiene bits
+  altos al leerlo, el valor es el mismo. Los demás usos de `read_cr2()`/
+  `read_cr3()` (`hh.lap`, `idt.lap`, `nx.lap`, `net.lap`, `sched.lap`,
+  `shell.lap`, `vm.lap`, `usermode.lap`) se guardan en `i64`, se pasan, se
+  comparan con `==`/`!=` o se reescriben con `write_cr3`: mismo código.
+- `boot.bin`, el cargador UEFI (`loader.bin`, `BOOTX64.EFI`) y todos los
+  `.axe`, `.sizes` y `*_img.lap` de usuario son idénticos byte a byte a los de
+  `5237a0a` con v0.45.44. `kernel.bin` sigue en 1015723 B, `.bss` 1137345 B y
+  fin de imagen `0x60da6c`.
+
 RED-05, sockets heredados en fork() con conteo de referencias, desde `5237a0a`
 (PR 94, ZONA-NET-01; pin de Copihue v0.45.44, sin cambiarlo). docs/red.md
 «Sockets heredados en fork (RED-05)».

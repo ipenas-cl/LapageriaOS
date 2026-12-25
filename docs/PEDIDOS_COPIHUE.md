@@ -2,8 +2,9 @@
 
 Lapageria rosea es el nombre científico del copihue; antes AtomicOS.
 
-Compilador fijado en el Makefile: v0.45.44, commit
-`676307499c3db5d97347c2c25448efca2934e490` (PIN44). Hasta PIN44 el pin era v0.45.34,
+Compilador fijado en el Makefile: v0.45.47, commit
+`2fe96b56e598cf22156ccd65b377dfa706eb23ad` (PIN47). Hasta PIN47 el pin era v0.45.44,
+commit `676307499c3db5d97347c2c25448efca2934e490` (PIN44). Hasta PIN44 el pin era v0.45.34,
 commit
 `bd1650abd8a710b4a2719677eb194a569e8ba5ff` (PIN34). Hasta PIN29 el pin era v0.45.29
 (`5fefc56b7c84d6d36856468501250d60842c049c`). Hasta PIN28 el pin era v0.45.28
@@ -38,6 +39,17 @@ pidió nada: `syscall fn` con 6 parámetros, `syscall(n, a1..a5)` en anillo
 Sin `asm()` nuevo. Una función de 7 parámetros (`udp_recv`; el séptimo es
 el plazo) compila y la prueba de plazo la ejerce; `udp_park` usa globales
 por prudencia, no porque haya fallado algo.
+
+## PIN47 (pin v0.45.47)
+
+Pin de Copihue v0.45.44 → v0.45.47 (`2fe96b56e598cf22156ccd65b377dfa706eb23ad`),
+desde `5237a0a` (salta v0.45.45 y v0.45.46). Sin errores de compilación. El
+`as u32` de PIN44 en `stage2.lap:277` se quita: desde v0.45.45 (hallazgo 168)
+`cpuid()` es `u32` en bits 16/32 y `stage2.bin` sale igual con y sin el cast.
+Cambios de código generado, ambos esperados: `1 << 29` en `stage2.lap:278`
+se pliega a un `mov` (174, −31 B) y `cr3_root` (`paging.lap:81`) pasa de
+`sar` a `shr` porque `read_cr3()` es `u64` en 64 bits (179). No hay pedido
+nuevo a Copihue.
 
 ## PIN44 (pin v0.45.44)
 
