@@ -1,3 +1,101 @@
+# ACPI-01: RSDP, RSDT/XSDT y MADT por BIOS y por UEFI
+
+Rama `acpi-01`, desde `25745ba` (main, PR 102: APIC-01). Sin push ni PR.
+Pin de Copihue sin cambios (`COPIHUE_COMMIT ?= v0.45.47`). Sin Python: kernel
+y cargador UEFI en Copihue, prueba en bash. Un archivo fuente nuevo,
+`src/kernel/copihue/acpi.lap` (31 `.lap` versionados en
+`src/kernel/copihue`), importado después de `apic.lap`; cambios en
+`kernel.lap`, `shell.lap`, `stage2.lap` y `loader.lap`. Detalle en
+`docs/acpi.md`.
+
+## Qué hay
+
+- **Bootinfo** en `0x81C0` (magic `"LPBI"`, versión 1, RSDP, GUID,
+  firmware): la etapa 2 lo escribe con firmware 1 y RSDP 0; el cargador UEFI
+  con firmware 2 y el RSDP de la ConfigurationTable. El kernel lo copia al
+  entrar a `kmain`.
+- **BIOS**: `"RSD PTR "` alineado a 16 en el primer KiB de la EBDA (segmento
+  en `0x40E`) y en `0xE0000..0xFFFFF`. QEMU/SeaBIOS: `0x000f52e0`, rev 0,
+  OEM `BOCHS`, RSDT con 4 entradas.
+- **UEFI**: GUID de ACPI 2.0 y, de respaldo, 1.0 en
+  `EFI_SYSTEM_TABLE.ConfigurationTable`. QEMU/OVMF (`-m 256`): `0x0f77e014`,
+  rev 2, XSDT con 6 entradas. El kernel no barre la ROM por UEFI.
+- **Mapeo**: ventana de 32 páginas en `0x3FFC0000`, CR3 `0x1000`, solo
+  lectura, NX y sin usuario; vacía después del arranque.
+- **Validación**: firma, checksum de 20 bytes y, con rev >= 2, `length >= 36`
+  y checksum extendido del RSDP; firma, `36 <= length <= 64 KiB` y suma 0 mod
+  256 de la RSDT/XSDT y la MADT; raíz con entradas enteras y no nulas;
+  subentradas de la MADT con `length >= 2`, dentro de la tabla y con el
+  mínimo de su tipo (8, 12, 10).
+- **MADT**: `lapic=0xfee00000`, `PCAT_COMPAT`; CPUs (1 con `-smp 1`, 2 con
+  `-smp 2`: `apic_id` 0 y 1, enabled); I/O APIC 0 en `0xfec00000`, GSI base 0;
+  5 ISO (IRQ 0 -> GSI 2; 5, 9, 10, 11 con flags `0xd`). Topes 16/4/16, con el
+  total y lo guardado por separado.
+- **Comandos**: `acpi` y `acpitest` (27 casos de error por el mismo parser).
+
+## Estados y errores (regla `sshhole`)
+
+| `acpi_state` | Causa |
+|---|---|
+| 0 `unprobed` | todavía no se probó |
+| 1 `ok` | RSDP, raíz y MADT válidos |
+| 2 `notfound` | sin RSDP (EBDA/ROM por BIOS; el cargador no lo dio por UEFI) |
+| 3 `checksum` | suma distinta de 0 (`where`: rsdp, rsdp_ext, rsdt, xsdt, madt) |
+| 4 `length` | length fuera de rango o tabla truncada |
+| 5 `map` | `acpi_map` falló (`range`, `window` o un `MAP_E_*`) |
+| 6 `nomadt` | la raíz no tiene tabla `APIC` |
+| 7 `signature` | firma distinta de la esperada |
+| 8 `entry` | subentrada de la MADT mal formada (`off`, `type`, `len`) |
+| 9 `noroot` | RSDT y XSDT en 0 |
+| 10 `nullptr` | entrada nula en la RSDT/XSDT |
+| 11 `bootinfo` | sin bootinfo válido |
+
+| Código | Causa |
+|---|---|
+| `acpi fail 1 args` | `acpi` con palabras de más; no imprime estado |
+
+## `tests/qemu_acpi01_test.sh`
+
+`make qemu-acpi01-test`, también en `make qemu-test`. BIOS `-smp 1`, BIOS
+`-smp 2` y UEFI (OVMF) `-smp 2`; sin firmware falla salvo `ACPI01_NO_UEFI=1`.
+**10 `ok` en cada arranque (30) y `PASS qemu_acpi01_test (BIOS -smp 1, BIOS
+-smp 2 y UEFI -smp 2)`.** Comprueba la línea de arranque, el RSDP (alineado y
+en EBDA/ROM por BIOS; igual al que imprimió el cargador por UEFI), la raíz,
+la MADT (`lapic` = base de `apic`, `PCAT_COMPAT`), las CPUs, el I/O APIC, los
+ISO (IRQ 0 -> GSI 2), `acpi fail 1 args`, los 27 casos de `acpitest` y que
+`acpi` no cambia tras el re-parseo.
+
+**Contra la base `25745ba`** (`git archive` en `/tmp/acpi01-base`, compilado
+con `build/copihue/copihue` v0.45.47 reutilizado, borrado después) **falla**
+con salida 1 (`docs/acpi01-vs-base-25745ba.log`):
+
+```
+FAIL: [bios-smp1] el kernel no imprimió la línea 'acpi: ...' al arrancar
+```
+
+En `acpi-01` pasa (`docs/acpi01-vs-acpi-01.log`, salida 0).
+
+## Batería
+
+`make qemu-test` (OVMF de Homebrew, UEFI incluido, `/usr/sbin` en el PATH):
+**526 `ok`, 13 `PASS:` más `PASS qemu_apic01_test (BIOS y UEFI)` y `PASS
+qemu_acpi01_test (...)`, 0 `FAIL`, 0 `SKIP`**, salida 0; 30 `ok` son de
+`qemu_acpi01_test.sh`. Las únicas apariciones de «FAIL» están dentro de
+líneas `ok` (las `uefi: FAIL step=...` esperadas). Cuenta: `grep -c '^ok'`,
+`grep -c 'PASS:'`, `grep -c '^FAIL'`, `grep -c SKIP`.
+
+## Tamaños
+
+| | base `25745ba` | `acpi-01` |
+|---|---|---|
+| `boot.bin` | 512 B | 512 B |
+| `stage2.bin` | 2490 B | 2566 B |
+| `kernel.bin` | 1174770 B (2295 sectores) | 1197170 B (2339 sectores) |
+| `.bss` | 1182328 B en `0x51f000` | 1186424 B en `0x525000` |
+| fin de imagen | `0x63fa78` | `0x646a78` (tope `0x800000`) |
+| `loader.bin` (UEFI) | 7368 B | 8506 B |
+| `lapageriaos.img` | 4198912 B | 4198912 B |
+
 # APIC-01: Local APIC (xAPIC) y timer del LAPIC calibrado contra el PIT
 
 Rama `apic-01`, desde `981dad0` (main, PR 99: ZONA-SVC-01). Sin push ni PR.
