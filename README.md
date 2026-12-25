@@ -104,6 +104,7 @@ Los textos exactos están en `tests/qemu_shell_test.sh`. La prueba exige:
 - ZONA-QUOTA-01 (`tests/qemu_zquota_test.sh`, `make qemu-zquota-test`, en `make qemu-test`): cuota de bloques en disco por zona (`zone dquota <nombre> <bloques>`, 0 = sin tope). Con cuota 6, fsw (modo `q`) escribe un archivo que entra justo y el siguiente da -122 (`ZONE_E_DQUOTA`) con `niega` y un `zone-deny` `b` = 6, sin tocar el archivo anterior ni el disco (`fs scrub` limpio). `zone save` guarda `dquota=6`; tras reiniciar QEMU sobre el mismo disco la cuota vuelve (`zone ls`, `fs stat`) y se sigue aplicando; subirla o ponerla en 0 deja pasar la escritura. Manifiestos sin `dquota` (los de antes) cargan sin cuota; un valor malo da 80. Ver [docs/zonas.md](docs/zonas.md);
 - SHELL-PREEMPT (`tests/qemu_shellpreempt_test.sh`, en `make qemu-test`): httpd contesta 200 durante `rep` de comandos reales (fs, zone list, ps, disk rd; no spin); dos zonas y el shell escriben el fs a la vez sin corrupción (byte a byte y `fs scrub`); `regs` en 0 tras esperar un candado; `cputot` con el shell ocupado; bordes con un candado tomado (cputot, fallo de anillo 3, `zone halt` de un proceso que espera). Ver [docs/zonas.md](docs/zonas.md);
 - RED-04 (`tests/qemu_red04_test.sh`, `make qemu-red04-test`, en `make qemu-test`): dos zonas con httpd en segundo plano y tráfico del host mientras el shell corre `net ping`, `net arp`, `net|udp|tcp stat`, `udp plant` y un `rep` de red sin `shell busy`; `net`, `net up/down/hold`, `udp|tcp test` y `tcp fault` siguen exclusivos; `lock hold net` hace esperar a las syscalls de red; `zone halt` de una zona que espera `LK_NET` y un zred que lo espera y sale con exit lo dejan libre (`bug=0`, `viejos=0`, `desorden=0`); `net live`, `trace count` y el pcap cuadran. Ver [docs/red.md](docs/red.md);
+- HTTP-02 (`tests/qemu_http02_test.sh`, `make qemu-http02-test`, en `make qemu-test`): `/www/index.html` y `/hola.txt` exactos; `/zonas` y `/fs` con los datos de `zone ls` y `fs stat`, sin que `/www/zonas` o `/www/fs` los tapen; 404, 403 (directorio) y 500 (CRC malo) distintos; 26 rutas malas (`..`, `//`, `\`, `%2e`, NUL, control...) dan 400 sin fuga de `/etc/zonas`; una zona sin la 33 da 403 en archivos y una con `syscalls=...,33` ve solo su `/zonas/<nombre>/www`; `/zonas` y `/fs` 403 fuera de la global. Ver [docs/red.md](docs/red.md);
 - SCHED (`tests/qemu_sched_test.sh`, en `make qemu-test`): httpd en una zona en segundo plano contesta 200 durante `spin 600`; dos procesos CPU-bound avanzan los dos; `cputot` detiene una zona durante `spin`; tabla de procesos llena (-41, 66, -66, 67) y `procs=`; wait bloqueante sin otro proceso listo (y sus bordes). Ver [docs/zonas.md](docs/zonas.md);
 - ZONAS-IP (`tests/qemu_zoneip_test.sh`, en `make qemu-test`): una IP por zona, dos zonas con httpd en el 80 a la vez (curl a cada IP por `hostfwd`), -99/-101/-1/-100 distintos, bordes de `ip=` (60, 61, 62), códigos 52, 53, 54, 57 y 58, `zone boot <nombre> bg` y `zone halt` desde el shell con la zona en marcha, ARP y origen de cada zona en el pcap. Ver [docs/zonas.md](docs/zonas.md);
 - `net`: con `-nic none -netdev user,id=n0 -device e1000,netdev=n0`, el kernel pide ARP a `10.0.2.2` (`net arp ok`), manda ICMP echo a esa puerta (`net ping ok`) y descarta una trama cuyo largo IP no cabe en el buffer (`net drop ok`). Si QEMU no tiene esa red, el script falla al tiro y no espera el ping. Ver [docs/red.md](docs/red.md);
@@ -219,6 +220,7 @@ tests/repeat.sh               repite una prueba N veces en paralelo, con -icount
 scripts/chksizes.sh           compara la salida de copihue --sizes con lo esperado (pag2 y atk2)
 tests/mkaxe_test.sh           scripts/mkaxe.sh en el anfitrión (make mkaxe-test)
 tests/qemu_ahci_test.sh       AHCI (CRC de lectura contra gzip, escritura verificada en el anfitrión), nvme none/found y ATA intacto (make qemu-ahci-test)
+tests/qemu_http02_test.sh     httpd: /www, /zonas, /fs y rutas malas 400 (make qemu-http02-test, HTTP-02)
 tests/qemu_fs03_test.sh       fs diff (+ - M T), fs snap del y fs stat de uso por vivo, snapshots y zonas (make qemu-fs03-test, FS-03)
 tests/qemu_zquota_test.sh     cuota de disco por zona (zone dquota), -122, persistencia y reinicio (make qemu-zquota-test, ZONA-QUOTA-01)
 tests/qemu_ahci_fs_test.sh    disk y fs sobre el disco SATA por blk, elección de backend y fallo limpio (make qemu-ahci-fs-test, HR-03)
@@ -373,6 +375,16 @@ estricto `LK_FS` → `LK_ZONE` → `LK_NET` → `LK_CON` (`desorden=0` en `lock`
 Siguen exclusivos `net`, `net up`, `net down`, `net hold`, `udp test`,
 `tcp test` y `tcp fault`. Prueba: `tests/qemu_red04_test.sh`. Detalle en
 `docs/red.md` («Candado LK_NET»).
+
+HTTP-02: httpd sirve archivos estáticos de `/www` (FS v2; `GET /` es
+`/www/index.html` si existe) y dos páginas en vivo, `/zonas` y `/fs`, solo
+para la zona global. Cada hecho con su código: ruta mala (`..`, `//`, `\`,
+control, NUL, `%`, consulta en un archivo, demasiado larga) 400, directorio o
+fuera de la global 403, no existe 404, error de disco 500. Una zona que pide
+la 33 en su manifiesto lee solo su propia `/zonas/<nombre>/www`. Syscalls
+nuevas 33 (`www_read`) y 34
+(`obs`), con `LK_FS | LK_ZONE`. Prueba: `tests/qemu_http02_test.sh`. Detalle
+en `docs/red.md` («HTTP-02»).
 
 Falta de la etapa 7 (verificado contra el fuente de OB-03, nada de esto está en la imagen):
 
