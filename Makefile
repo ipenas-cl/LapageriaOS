@@ -161,6 +161,8 @@ COPIHUE       ?= $(COPIHUE_DIR)/copihue
 
 # kernel.lap importa estos archivos, en este orden, y es el que se compila.
 # `copihue --flat` coloca fn _start al inicio del binario.
+USER_IMGS = $(KERNEL_SRC)/copihue/user_imgs.lap
+
 COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/keyboard.lap \
                      $(KERNEL_SRC)/copihue/pmm.lap \
@@ -176,49 +178,13 @@ COPIHUE_KERNEL_SRC = $(KERNEL_SRC)/copihue/console.lap \
                      $(KERNEL_SRC)/copihue/ata.lap \
                      $(KERNEL_SRC)/copihue/blk.lap \
                      $(KERNEL_SRC)/copihue/fs.lap \
-                     $(KERNEL_SRC)/copihue/exec_img.lap \
-                     $(KERNEL_SRC)/copihue/grande_img.lap \
-                     $(KERNEL_SRC)/copihue/pag2_img.lap \
-                     $(KERNEL_SRC)/copihue/atk2_img.lap \
-                     $(KERNEL_SRC)/copihue/cal_img.lap \
-                     $(KERNEL_SRC)/copihue/chk_img.lap \
+                     $(USER_IMGS) \
                      $(KERNEL_SRC)/copihue/exec.lap \
-                     $(KERNEL_SRC)/copihue/fork_img.lap \
-                     $(KERNEL_SRC)/copihue/fwait_img.lap \
-                     $(KERNEL_SRC)/copihue/fexec_img.lap \
-                     $(KERNEL_SRC)/copihue/fhijo_img.lap \
-                     $(KERNEL_SRC)/copihue/regs_img.lap \
-                     $(KERNEL_SRC)/copihue/gasta_img.lap \
-                     $(KERNEL_SRC)/copihue/ptab_img.lap \
-                     $(KERNEL_SRC)/copihue/wblk_img.lap \
-                     $(KERNEL_SRC)/copihue/fsw_img.lap \
-                     $(KERNEL_SRC)/copihue/falla_img.lap \
-                     $(KERNEL_SRC)/copihue/cow_img.lap \
-                     $(KERNEL_SRC)/copihue/cowq_img.lap \
                      $(KERNEL_SRC)/copihue/fork.lap \
-                     $(KERNEL_SRC)/copihue/zone_img.lap \
-                     $(KERNEL_SRC)/copihue/atk_img.lap \
-                     $(KERNEL_SRC)/copihue/par_img.lap \
-                     $(KERNEL_SRC)/copihue/parcpu_img.lap \
-                     $(KERNEL_SRC)/copihue/zctl_img.lap \
-                     $(KERNEL_SRC)/copihue/zred_img.lap \
                      $(KERNEL_SRC)/copihue/zone.lap \
                      $(KERNEL_SRC)/copihue/zman.lap \
-                     $(KERNEL_SRC)/copihue/zpget_img.lap \
                      $(KERNEL_SRC)/copihue/zpersist.lap \
                      $(KERNEL_SRC)/copihue/net.lap \
-                     $(KERNEL_SRC)/copihue/udpeco_img.lap \
-                     $(KERNEL_SRC)/copihue/udpdos_img.lap \
-                     $(KERNEL_SRC)/copihue/udpwait_img.lap \
-                     $(KERNEL_SRC)/copihue/tcpeco_img.lap \
-                     $(KERNEL_SRC)/copihue/tcpcli_img.lap \
-                     $(KERNEL_SRC)/copihue/tcpmulti_img.lap \
-                     $(KERNEL_SRC)/copihue/tcphog_img.lap \
-                     $(KERNEL_SRC)/copihue/tcpsnd_img.lap \
-                     $(KERNEL_SRC)/copihue/httpd_img.lap \
-                     $(KERNEL_SRC)/copihue/traza_img.lap \
-                     $(KERNEL_SRC)/copihue/dtz_img.lap \
-                     $(KERNEL_SRC)/copihue/dag_img.lap \
                      $(KERNEL_SRC)/copihue/udp.lap \
                      $(KERNEL_SRC)/copihue/tcp.lap \
                      $(KERNEL_SRC)/copihue/trace.lap \
@@ -328,7 +294,7 @@ $(DATA_IMG): | $(BUILD_DIR)
 # los vuelve a leer. Ver docs/exec.md. exec_img.lap no se versiona.
 USER_BIN = $(BUILD_DIR)/hola.bin
 USER_AXE = $(BUILD_DIR)/hola.axe
-EXEC_IMG = $(KERNEL_SRC)/copihue/exec_img.lap
+EXEC_IMG = $(BUILD_DIR)/exec_img.lap
 
 $(EXEC_IMG): src/user/hola.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(USER_BIN) src/user/hola.lap
@@ -338,7 +304,7 @@ $(EXEC_IMG): src/user/hola.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # `exec bigplant` lo reempaca como AXE2 de 3 páginas más bss. Ver docs/exec.md.
 GRANDE_BIN = $(BUILD_DIR)/grande.bin
 GRANDE_AXE = $(BUILD_DIR)/grande.axe
-GRANDE_IMG = $(KERNEL_SRC)/copihue/grande_img.lap
+GRANDE_IMG = $(BUILD_DIR)/grande_img.lap
 
 $(GRANDE_IMG): src/user/grande.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(GRANDE_BIN) src/user/grande.lap
@@ -352,7 +318,7 @@ $(GRANDE_IMG): src/user/grande.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # `exec axe2plant` lo escribe como pag2.
 PAG2_AXE = $(BUILD_DIR)/pag2.axe
 PAG2_SIZES = $(BUILD_DIR)/pag2.sizes
-PAG2_IMG = $(KERNEL_SRC)/copihue/pag2_img.lap
+PAG2_IMG = $(BUILD_DIR)/pag2_img.lap
 
 $(PAG2_IMG): src/user/pag2.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(PAG2_AXE) src/user/pag2.lap > $(PAG2_SIZES)
@@ -365,7 +331,7 @@ $(PAG2_IMG): src/user/pag2.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 # `exec axe2plant` lo escribe como atk2 (y atk2w, con 2 páginas de texto).
 ATK2_AXE = $(BUILD_DIR)/atk2.axe
 ATK2_SIZES = $(BUILD_DIR)/atk2.sizes
-ATK2_IMG = $(KERNEL_SRC)/copihue/atk2_img.lap
+ATK2_IMG = $(BUILD_DIR)/atk2_img.lap
 
 $(ATK2_IMG): src/user/atk2.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ATK2_AXE) src/user/atk2.lap > $(ATK2_SIZES)
@@ -378,7 +344,7 @@ $(ATK2_IMG): src/user/atk2.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 # correr la imagen. `exec axe2plant` lo escribe como cal; `exec cal` lo corre.
 CAL_AXE = $(BUILD_DIR)/cal.axe
 CAL_SIZES = $(BUILD_DIR)/cal.sizes
-CAL_IMG = $(KERNEL_SRC)/copihue/cal_img.lap
+CAL_IMG = $(BUILD_DIR)/cal_img.lap
 
 $(CAL_IMG): src/user/cal.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(CAL_AXE) src/user/cal.lap > $(CAL_SIZES)
@@ -391,7 +357,7 @@ $(CAL_IMG): src/user/cal.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 # que se compila con --checked. `exec axe2plant` lo escribe como chk.
 CHK_AXE = $(BUILD_DIR)/chk.axe
 CHK_SIZES = $(BUILD_DIR)/chk.sizes
-CHK_IMG = $(KERNEL_SRC)/copihue/chk_img.lap
+CHK_IMG = $(BUILD_DIR)/chk_img.lap
 
 $(CHK_IMG): src/user/chk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --checked --sizes -o $(CHK_AXE) src/user/chk.lap > $(CHK_SIZES)
@@ -404,13 +370,13 @@ $(CHK_IMG): src/user/chk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 # en el disco; tests/qemu_fork_test.sh los corre. Los datos (`let` con valor)
 # van en la página que sigue al texto: data_at=0x401000.
 FORK_AXE = $(BUILD_DIR)/fork.axe
-FORK_IMG = $(KERNEL_SRC)/copihue/fork_img.lap
+FORK_IMG = $(BUILD_DIR)/fork_img.lap
 FWAIT_AXE = $(BUILD_DIR)/fwait.axe
-FWAIT_IMG = $(KERNEL_SRC)/copihue/fwait_img.lap
+FWAIT_IMG = $(BUILD_DIR)/fwait_img.lap
 FEXEC_AXE = $(BUILD_DIR)/fexec.axe
-FEXEC_IMG = $(KERNEL_SRC)/copihue/fexec_img.lap
+FEXEC_IMG = $(BUILD_DIR)/fexec_img.lap
 FHIJO_AXE = $(BUILD_DIR)/fhijo.axe
-FHIJO_IMG = $(KERNEL_SRC)/copihue/fhijo_img.lap
+FHIJO_IMG = $(BUILD_DIR)/fhijo_img.lap
 
 $(FORK_IMG): src/user/fork.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FORK_AXE) src/user/fork.lap > $(BUILD_DIR)/fork.sizes
@@ -436,7 +402,7 @@ $(FHIJO_IMG): src/user/fhijo.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 # compilador (sin datos: el espacio de la foto está en la pila). `fork plant`
 # lo escribe como regs; tests/qemu_fork_test.sh lo corre.
 REGS_AXE = $(BUILD_DIR)/regs.axe
-REGS_IMG = $(KERNEL_SRC)/copihue/regs_img.lap
+REGS_IMG = $(BUILD_DIR)/regs_img.lap
 
 $(REGS_IMG): src/user/regs.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe1 --sizes -o $(REGS_AXE) src/user/regs.lap > $(BUILD_DIR)/regs.sizes
@@ -447,11 +413,11 @@ $(REGS_IMG): src/user/regs.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 # (wait bloqueante), AXE2 del compilador. `fork plant` los escribe en el disco;
 # tests/qemu_sched_test.sh los corre.
 GASTA_AXE = $(BUILD_DIR)/gasta.axe
-GASTA_IMG = $(KERNEL_SRC)/copihue/gasta_img.lap
+GASTA_IMG = $(BUILD_DIR)/gasta_img.lap
 PTAB_AXE = $(BUILD_DIR)/ptab.axe
-PTAB_IMG = $(KERNEL_SRC)/copihue/ptab_img.lap
+PTAB_IMG = $(BUILD_DIR)/ptab_img.lap
 WBLK_AXE = $(BUILD_DIR)/wblk.axe
-WBLK_IMG = $(KERNEL_SRC)/copihue/wblk_img.lap
+WBLK_IMG = $(BUILD_DIR)/wblk_img.lap
 
 $(GASTA_IMG): src/user/gasta.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(GASTA_AXE) src/user/gasta.lap > $(BUILD_DIR)/gasta.sizes
@@ -472,7 +438,7 @@ $(WBLK_IMG): src/user/wblk.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 # AXE2 del compilador. `fork plant` lo escribe; tests/qemu_shellpreempt_test.sh
 # (ZONA-QUOTA-01: el modo q, tests/qemu_zquota_test.sh).
 FSW_AXE = $(BUILD_DIR)/fsw.axe
-FSW_IMG = $(KERNEL_SRC)/copihue/fsw_img.lap
+FSW_IMG = $(BUILD_DIR)/fsw_img.lap
 
 $(FSW_IMG): src/user/fsw.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FSW_AXE) src/user/fsw.lap > $(BUILD_DIR)/fsw.sizes
@@ -481,7 +447,7 @@ $(FSW_IMG): src/user/fsw.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 
 # SHELL-PREEMPT: falla (muere por un #PF de anillo 3 sin tocar fs ni zonas).
 FALLA_AXE = $(BUILD_DIR)/falla.axe
-FALLA_IMG = $(KERNEL_SRC)/copihue/falla_img.lap
+FALLA_IMG = $(BUILD_DIR)/falla_img.lap
 
 $(FALLA_IMG): src/user/falla.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(FALLA_AXE) src/user/falla.lap > $(BUILD_DIR)/falla.sizes
@@ -494,9 +460,9 @@ $(FALLA_IMG): src/user/falla.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 # escribe; tests/qemu_cow_test.sh los corre. cow tiene `val` en la página de
 # datos y `kbuf` sola en la de bss (align(4096)).
 COW_AXE = $(BUILD_DIR)/cow.axe
-COW_IMG = $(KERNEL_SRC)/copihue/cow_img.lap
+COW_IMG = $(BUILD_DIR)/cow_img.lap
 COWQ_AXE = $(BUILD_DIR)/cowq.axe
-COWQ_IMG = $(KERNEL_SRC)/copihue/cowq_img.lap
+COWQ_IMG = $(BUILD_DIR)/cowq_img.lap
 
 $(COW_IMG): src/user/cow.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(COW_AXE) src/user/cow.lap > $(BUILD_DIR)/cow.sizes
@@ -511,7 +477,7 @@ $(COWQ_IMG): src/user/cowq.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 # Programa de la zona. Misma cabecera AXE1; zone plant lo escribe como ztest.
 ZONE_BIN = $(BUILD_DIR)/zona.bin
 ZONE_AXE = $(BUILD_DIR)/zona.axe
-ZONE_IMG = $(KERNEL_SRC)/copihue/zone_img.lap
+ZONE_IMG = $(BUILD_DIR)/zone_img.lap
 
 $(ZONE_IMG): src/user/zona.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(ZONE_BIN) src/user/zona.lap
@@ -526,7 +492,7 @@ $(ZONE_IMG): src/user/zona.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # data=0 y bss=0 (la cabecera AXE1 no separa texto y datos).
 ATK_AXE = $(BUILD_DIR)/ataque.axe
 ATK_SIZES = $(BUILD_DIR)/ataque.sizes
-ATK_IMG = $(KERNEL_SRC)/copihue/atk_img.lap
+ATK_IMG = $(BUILD_DIR)/atk_img.lap
 
 $(ATK_IMG): src/user/ataque.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe1 --sizes -o $(ATK_AXE) src/user/ataque.lap > $(ATK_SIZES)
@@ -538,7 +504,7 @@ $(ATK_IMG): src/user/ataque.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) 
 # Ver docs/zonas.md.
 PAR_BIN = $(BUILD_DIR)/par.bin
 PAR_AXE = $(BUILD_DIR)/par.axe
-PAR_IMG = $(KERNEL_SRC)/copihue/par_img.lap
+PAR_IMG = $(BUILD_DIR)/par_img.lap
 
 $(PAR_IMG): src/user/par.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(PAR_BIN) src/user/par.lap
@@ -548,7 +514,7 @@ $(PAR_IMG): src/user/par.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # lo escribe como parcpu y `zone pair za zb parcpu` corre dos copias.
 PARCPU_BIN = $(BUILD_DIR)/parcpu.bin
 PARCPU_AXE = $(BUILD_DIR)/parcpu.axe
-PARCPU_IMG = $(KERNEL_SRC)/copihue/parcpu_img.lap
+PARCPU_IMG = $(BUILD_DIR)/parcpu_img.lap
 
 $(PARCPU_IMG): src/user/parcpu.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(PARCPU_BIN) src/user/parcpu.lap
@@ -558,7 +524,7 @@ $(PARCPU_IMG): src/user/parcpu.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # zone_ctl desde la zona global. AXE2 del compilador; `zone ctl` lo escribe
 # como zctl y tests/qemu_zones_test.sh lo corre con `exec zctl`.
 ZCTL_AXE = $(BUILD_DIR)/zctl.axe
-ZCTL_IMG = $(KERNEL_SRC)/copihue/zctl_img.lap
+ZCTL_IMG = $(BUILD_DIR)/zctl_img.lap
 
 $(ZCTL_IMG): src/user/zctl.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZCTL_AXE) src/user/zctl.lap > $(BUILD_DIR)/zctl.sizes
@@ -569,7 +535,7 @@ $(ZCTL_IMG): src/user/zctl.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 # a una ajena, zona sin IP). AXE2 del compilador; `zone red` lo escribe como
 # zred y tests/qemu_zoneip_test.sh lo corre como programa de un manifiesto.
 ZRED_AXE = $(BUILD_DIR)/zred.axe
-ZRED_IMG = $(KERNEL_SRC)/copihue/zred_img.lap
+ZRED_IMG = $(BUILD_DIR)/zred_img.lap
 
 $(ZRED_IMG): src/user/zred.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZRED_AXE) src/user/zred.lap > $(BUILD_DIR)/zred.sizes
@@ -581,7 +547,7 @@ $(ZRED_IMG): src/user/zred.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) |
 # AXE2 del compilador; `zone pget` lo escribe como zpget y
 # tests/qemu_zpersist_test.sh lo corre como programa de la zona pz.
 ZPGET_AXE = $(BUILD_DIR)/zpget.axe
-ZPGET_IMG = $(KERNEL_SRC)/copihue/zpget_img.lap
+ZPGET_IMG = $(BUILD_DIR)/zpget_img.lap
 
 $(ZPGET_IMG): src/user/zpget.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(ZPGET_AXE) src/user/zpget.lap > $(BUILD_DIR)/zpget.sizes
@@ -592,7 +558,7 @@ $(ZPGET_IMG): src/user/zpget.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 # udpeco. Ver docs/red.md.
 UDPECO_BIN = $(BUILD_DIR)/udpeco.bin
 UDPECO_AXE = $(BUILD_DIR)/udpeco.axe
-UDPECO_IMG = $(KERNEL_SRC)/copihue/udpeco_img.lap
+UDPECO_IMG = $(BUILD_DIR)/udpeco_img.lap
 
 $(UDPECO_IMG): src/user/udpeco.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(UDPECO_BIN) src/user/udpeco.lap
@@ -602,7 +568,7 @@ $(UDPECO_IMG): src/user/udpeco.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # `udp plant` los escribe como udpdos y udpwait.
 UDPDOS_BIN = $(BUILD_DIR)/udpdos.bin
 UDPDOS_AXE = $(BUILD_DIR)/udpdos.axe
-UDPDOS_IMG = $(KERNEL_SRC)/copihue/udpdos_img.lap
+UDPDOS_IMG = $(BUILD_DIR)/udpdos_img.lap
 
 $(UDPDOS_IMG): src/user/udpdos.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(UDPDOS_BIN) src/user/udpdos.lap
@@ -610,7 +576,7 @@ $(UDPDOS_IMG): src/user/udpdos.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 
 UDPWAIT_BIN = $(BUILD_DIR)/udpwait.bin
 UDPWAIT_AXE = $(BUILD_DIR)/udpwait.axe
-UDPWAIT_IMG = $(KERNEL_SRC)/copihue/udpwait_img.lap
+UDPWAIT_IMG = $(BUILD_DIR)/udpwait_img.lap
 
 $(UDPWAIT_IMG): src/user/udpwait.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(UDPWAIT_BIN) src/user/udpwait.lap
@@ -620,7 +586,7 @@ $(UDPWAIT_IMG): src/user/udpwait.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # como tcpeco y tcpcli. Ver docs/red.md.
 TCPECO_BIN = $(BUILD_DIR)/tcpeco.bin
 TCPECO_AXE = $(BUILD_DIR)/tcpeco.axe
-TCPECO_IMG = $(KERNEL_SRC)/copihue/tcpeco_img.lap
+TCPECO_IMG = $(BUILD_DIR)/tcpeco_img.lap
 
 $(TCPECO_IMG): src/user/tcpeco.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TCPECO_BIN) src/user/tcpeco.lap
@@ -628,7 +594,7 @@ $(TCPECO_IMG): src/user/tcpeco.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 
 TCPCLI_BIN = $(BUILD_DIR)/tcpcli.bin
 TCPCLI_AXE = $(BUILD_DIR)/tcpcli.axe
-TCPCLI_IMG = $(KERNEL_SRC)/copihue/tcpcli_img.lap
+TCPCLI_IMG = $(BUILD_DIR)/tcpcli_img.lap
 
 $(TCPCLI_IMG): src/user/tcpcli.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TCPCLI_BIN) src/user/tcpcli.lap
@@ -638,7 +604,7 @@ $(TCPCLI_IMG): src/user/tcpcli.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # `tcp plant` los escribe como tcpmulti y tcphog. Ver docs/red.md.
 TCPMULTI_BIN = $(BUILD_DIR)/tcpmulti.bin
 TCPMULTI_AXE = $(BUILD_DIR)/tcpmulti.axe
-TCPMULTI_IMG = $(KERNEL_SRC)/copihue/tcpmulti_img.lap
+TCPMULTI_IMG = $(BUILD_DIR)/tcpmulti_img.lap
 
 $(TCPMULTI_IMG): src/user/tcpmulti.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TCPMULTI_BIN) src/user/tcpmulti.lap
@@ -646,7 +612,7 @@ $(TCPMULTI_IMG): src/user/tcpmulti.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR
 
 TCPHOG_BIN = $(BUILD_DIR)/tcphog.bin
 TCPHOG_AXE = $(BUILD_DIR)/tcphog.axe
-TCPHOG_IMG = $(KERNEL_SRC)/copihue/tcphog_img.lap
+TCPHOG_IMG = $(BUILD_DIR)/tcphog_img.lap
 
 $(TCPHOG_IMG): src/user/tcphog.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TCPHOG_BIN) src/user/tcphog.lap
@@ -656,7 +622,7 @@ $(TCPHOG_IMG): src/user/tcphog.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # para la prueba de retransmisión rápida. `tcp plant` lo escribe como tcpsnd.
 TCPSND_BIN = $(BUILD_DIR)/tcpsnd.bin
 TCPSND_AXE = $(BUILD_DIR)/tcpsnd.axe
-TCPSND_IMG = $(KERNEL_SRC)/copihue/tcpsnd_img.lap
+TCPSND_IMG = $(BUILD_DIR)/tcpsnd_img.lap
 
 $(TCPSND_IMG): src/user/tcpsnd.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TCPSND_BIN) src/user/tcpsnd.lap
@@ -667,7 +633,7 @@ $(TCPSND_IMG): src/user/tcpsnd.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # Ver docs/red.md, «Servidor HTTP».
 HTTPD_AXE = $(BUILD_DIR)/httpd.axe
 HTTPD_SIZES = $(BUILD_DIR)/httpd.sizes
-HTTPD_IMG = $(KERNEL_SRC)/copihue/httpd_img.lap
+HTTPD_IMG = $(BUILD_DIR)/httpd_img.lap
 
 $(HTTPD_IMG): src/user/httpd.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --checked --sizes -o $(HTTPD_AXE) src/user/httpd.lap > $(HTTPD_SIZES)
@@ -678,7 +644,7 @@ $(HTTPD_IMG): src/user/httpd.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE)
 # traza y `traza ...` lo corre. Ver docs/trace.md.
 TRAZA_BIN = $(BUILD_DIR)/traza.bin
 TRAZA_AXE = $(BUILD_DIR)/traza.axe
-TRAZA_IMG = $(KERNEL_SRC)/copihue/traza_img.lap
+TRAZA_IMG = $(BUILD_DIR)/traza_img.lap
 
 $(TRAZA_IMG): src/user/traza.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 -o $(TRAZA_BIN) src/user/traza.lap
@@ -688,7 +654,7 @@ $(TRAZA_IMG): src/user/traza.lap scripts/mkaxe.sh $(COPIHUE) | $(BUILD_DIR)
 # la global; negación y syscalls conocidas en una zona). AXE2 del compilador;
 # `trace plant` lo escribe como dtz y tests/qemu_dtrace_test.sh lo corre.
 DTZ_AXE = $(BUILD_DIR)/dtz.axe
-DTZ_IMG = $(KERNEL_SRC)/copihue/dtz_img.lap
+DTZ_IMG = $(BUILD_DIR)/dtz_img.lap
 
 $(DTZ_IMG): src/user/dtz.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(DTZ_AXE) src/user/dtz.lap > $(BUILD_DIR)/dtz.sizes
@@ -699,12 +665,26 @@ $(DTZ_IMG): src/user/dtz.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 # syscall 23: bordes en la global, -70 en una zona). AXE2 del compilador;
 # `trace plant` lo escribe como dag y tests/qemu_dtrace2_test.sh lo corre.
 DAG_AXE = $(BUILD_DIR)/dag.axe
-DAG_IMG = $(KERNEL_SRC)/copihue/dag_img.lap
+DAG_IMG = $(BUILD_DIR)/dag_img.lap
 
 $(DAG_IMG): src/user/dag.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
 	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(DAG_AXE) src/user/dag.lap > $(BUILD_DIR)/dag.sizes
 	scripts/chksizes.sh $(BUILD_DIR)/dag.sizes entry=0x400000 data_at=0x401000
 	scripts/mkaxe.sh -a $(DAG_AXE) $@ dag_fill
+
+# Agrupa todas las imágenes de usuario (*_img.lap) en un único archivo para
+# que kernel.lap se mantenga muy por debajo del tope de 64 fuentes de Copihue.
+USER_IMG_SRCS = \
+	$(EXEC_IMG) $(GRANDE_IMG) $(PAG2_IMG) $(ATK2_IMG) $(CAL_IMG) $(CHK_IMG) \
+	$(FORK_IMG) $(FWAIT_IMG) $(FEXEC_IMG) $(FHIJO_IMG) $(REGS_IMG) $(GASTA_IMG) \
+	$(PTAB_IMG) $(WBLK_IMG) $(FSW_IMG) $(FALLA_IMG) $(COW_IMG) $(COWQ_IMG) \
+	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) \
+	$(ZPGET_IMG) $(UDPECO_IMG) $(UDPDOS_IMG) $(UDPWAIT_IMG) $(TCPECO_IMG) $(TCPCLI_IMG) \
+	$(TCPMULTI_IMG) $(TCPHOG_IMG) $(TCPSND_IMG) $(HTTPD_IMG) $(TRAZA_IMG) $(DTZ_IMG) \
+	$(DAG_IMG)
+
+$(USER_IMGS): $(USER_IMG_SRCS) | $(BUILD_DIR)
+	cat $(USER_IMG_SRCS) > $@.tmp && mv $@.tmp $@
 
 # UEFI (HR-01 stub, HR-02 cargador). Una aplicación EFI en Copihue
 # (src/uefi/loader.lap) envuelta en PE32+ por src/uefi/pe.asm. Lee kernel.bin de
@@ -1028,7 +1008,7 @@ debug: $(OS_IMAGE) $(DATA_IMG)
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_SRC)/copihue/exec_img.lap $(KERNEL_SRC)/copihue/grande_img.lap $(KERNEL_SRC)/copihue/pag2_img.lap $(KERNEL_SRC)/copihue/atk2_img.lap $(KERNEL_SRC)/copihue/cal_img.lap $(KERNEL_SRC)/copihue/zone_img.lap $(KERNEL_SRC)/copihue/atk_img.lap $(KERNEL_SRC)/copihue/par_img.lap $(KERNEL_SRC)/copihue/parcpu_img.lap $(KERNEL_SRC)/copihue/udpeco_img.lap $(KERNEL_SRC)/copihue/udpdos_img.lap $(KERNEL_SRC)/copihue/udpwait_img.lap $(KERNEL_SRC)/copihue/tcpeco_img.lap $(KERNEL_SRC)/copihue/tcpcli_img.lap $(KERNEL_SRC)/copihue/tcpmulti_img.lap $(KERNEL_SRC)/copihue/tcphog_img.lap $(KERNEL_SRC)/copihue/tcpsnd_img.lap $(KERNEL_SRC)/copihue/httpd_img.lap $(KERNEL_SRC)/copihue/traza_img.lap $(KERNEL_SRC)/copihue/dtz_img.lap $(KERNEL_SRC)/copihue/dag_img.lap $(KERNEL_SRC)/copihue/zctl_img.lap $(KERNEL_SRC)/copihue/zred_img.lap $(KERNEL_SRC)/copihue/zpget_img.lap
+	rm -f $(USER_IMGS) $(KERNEL_SRC)/copihue/*_img.lap
 
 help:
 	@echo "LapageriaOS $(VERSION) — kernel y arranque en Copihue $(COPIHUE_COMMIT)"
