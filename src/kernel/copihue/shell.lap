@@ -34,18 +34,105 @@ fn shell_reprompt() -> i64 {
     return 0;
 }
 
+// OBS-02: historial de comandos. Un anillo fijo en la .bss: HIST_N líneas de
+// hasta 79 bytes (el largo máximo de `line`), sin memoria dinámica. shell_run
+// guarda cada línea no vacía (no solo espacios) que no sea igual a la
+// inmediatamente anterior, antes de correrla; con el anillo lleno se pisa la
+// más vieja. Solo lo toca el shell (read_line y `history`): no lleva candado.
+// Entrada k (0 la más vieja, hist_cnt - 1 la más nueva): ranura
+// (hist_head - hist_cnt + k) & (HIST_N - 1).
+const HIST_N = 16;
+let hist_buf: [u8; 1280];
+let hist_len: [i64; 16];
+let hist_cnt: i64 = 0;
+let hist_head: i64 = 0;
+
+fn hist_slot(k: i64) -> i64 {
+    return (hist_head - hist_cnt + k) & (HIST_N - 1);
+}
+
+fn hist_add() -> i64 {
+    let i = 0;
+    while (i < line_len && line[i] == ' ') { i++; }
+    if (i >= line_len) { return 0; }
+    if (hist_cnt > 0) {
+        let s = hist_slot(hist_cnt - 1);
+        if (hist_len[s] == line_len) {
+            let j = 0;
+            while (j < line_len && hist_buf[s * 80 + j] == line[j]) { j++; }
+            if (j == line_len) { return 0; }
+        }
+    }
+    let d = hist_head;
+    let k = 0;
+    while (k < line_len) {
+        hist_buf[d * 80 + k] = line[k];
+        k++;
+    }
+    hist_len[d] = line_len;
+    hist_head = (hist_head + 1) & (HIST_N - 1);
+    if (hist_cnt < HIST_N) { hist_cnt++; }
+    return 0;
+}
+
+// Borra la línea a medio teclear, en pantalla y en el búfer.
+fn line_erase() -> i64 {
+    while (line_len > 0) {
+        line_len--;
+        putc(8);
+    }
+    return 0;
+}
+
+// La línea pasa a ser la entrada k del historial (y se ve en pantalla).
+fn hist_load(k: i64) -> i64 {
+    line_erase();
+    let s = hist_slot(k);
+    let n = hist_len[s];
+    while (line_len < n) {
+        line[line_len] = hist_buf[s * 80 + line_len];
+        putc(line[line_len]);
+        line_len++;
+    }
+    return 0;
+}
+
+// Flechas (keyboard.lap): KBD_UP va a la entrada anterior; en la más vieja se
+// queda. KBD_DOWN va a la siguiente; desde la más nueva (o sin recorrer el
+// historial) deja la línea vacía. Enter corre lo que quedó en la línea.
 fn read_line() -> i64 {
     line_len = 0;
+    // Entradas hacia atrás desde la más nueva: 0 = línea propia, 1 = la más
+    // nueva, hist_cnt = la más vieja.
+    let back = 0;
     while (1) {
         let c = kbd_getc();
         if (c == '\n') {
             putc('\n');
             return line_len;
         }
+        if (c == KBD_UP) {
+            if (back < hist_cnt) {
+                back++;
+                hist_load(hist_cnt - back);
+            }
+            continue;
+        }
+        if (c == KBD_DOWN) {
+            if (back > 1) {
+                back--;
+                hist_load(hist_cnt - back);
+            } else {
+                back = 0;
+                line_erase();
+            }
+            continue;
+        }
         if (c == 8) {
             if (line_len > 0) { line_len--; putc(8); }
             continue;
         }
+        if (c >= 0x80) { continue; }
         if (line_len < 79) {
             line[line_len] = c as u8;
             line_len++;
@@ -82,6 +169,9 @@ fn cmd_help() -> i64 {
     puts("  irqs            keyboard IRQs, chars queued, chars lost\n");
     puts("  spin <ticks>    el shell gasta n ticks (los procesos en bg siguen)\n");
     puts("  ps              tabla de procesos y cambios de contexto\n");
+    puts("  top             ticks, marcos, zonas y procesos en una pantalla\n");
+    puts("  history [clear] comandos anteriores (flechas arriba/abajo los recorren)\n");
+    puts("  uptime          tiempo desde el arranque\n");
     puts("  rep <n> <cmd>   el comando n veces seguidas (procesos en bg siguen)\n");
     puts("  lock [hold|run] candados del kernel; hold|run <fs|zone|net> <ticks> [cmd]\n");
     puts("  disk rd <l> <n> lee n sectores del disco de datos (CRC)\n");
@@ -490,6 +580,8 @@ fn bg_cmd_ok() -> i64 {
     if (cmd_is("help") || cmd_is("echo") || cmd_is("ticks") || cmd_is("irqs")) { return 1; }
     // SCHED: `spin` (el shell gasta ticks con los procesos corriendo) y `ps`.
     if (cmd_is("spin") || cmd_is("ps")) { return 1; }
+    // OBS-02: `history` (solo el shell lo toca), `uptime` y `top` (LK_ZONE).
+    if (cmd_is("history") || cmd_is("uptime") || cmd_is("top")) { return 1; }
     if (cmd_is("zone")) {
         if (fs_scan(4, fs_sub) < 0) { return 0; }
         if (fs_is("list") || fs_is("ls") || fs_is("halt") || fs_is("boot")) { return 1; }
@@ -564,6 +656,7 @@ fn cmd_locks() -> i64 {
     if (cmd_is("fs")) { return LKB_FS; }
     if (cmd_is("disk")) { return LKB_FS; }
     if (cmd_is("ps")) { return LKB_ZONE; }
+    if (cmd_is("top")) { return LKB_ZONE; }
     if (cmd_is("net")) { return LKB_NET; }
     if (cmd_is("udp") || cmd_is("tcp")) {
         if (fs_scan(3, fs_sub) >= 0 && fs_is("plant")) { return LKB_FS; }
@@ -741,6 +834,262 @@ fn cmd_disk_rd() -> i64 {
     return 0;
 }
 
+// OBS-02: `history` lista el historial, una línea por entrada, de la más
+// vieja a la más nueva (la última es el mismo `history`):
+//   history <n> <línea>
+// o `history vacio`. `history clear` lo vacía: `history clear ok`. Errores,
+// uno por causa (ninguno toca el historial):
+//   history fail 1 subcomando-desconocido (uso: history [clear])
+//   history fail 2 sobra-argumento (uso: history [clear])
+fn hist_fail(c: i64) -> i64 {
+    puts("history fail ");
+    put_int(c);
+    if (c == 1) { puts(" subcomando-desconocido"); }
+    if (c == 2) { puts(" sobra-argumento"); }
+    puts(" (uso: history [clear])\n");
+    return c;
+}
+
+fn cmd_history() -> i64 {
+    let pos = fs_scan(7, fs_sub);
+    if (pos < 0) { return hist_fail(1); }
+    if (fs_sub[0] == 0) {
+        if (hist_cnt == 0) {
+            puts("history vacio\n");
+            return 0;
+        }
+        let k = 0;
+        while (k < hist_cnt) {
+            let s = hist_slot(k);
+            puts("history ");
+            put_int(k + 1);
+            putc(' ');
+            let j = 0;
+            while (j < hist_len[s]) {
+                putc(hist_buf[s * 80 + j]);
+                j++;
+            }
+            putc('\n');
+            k++;
+        }
+        return 0;
+    }
+    if (fs_is("clear") == 0) { return hist_fail(1); }
+    while (pos < line_len && line[pos] == ' ') { pos++; }
+    if (pos < line_len) { return hist_fail(2); }
+    hist_cnt = 0;
+    hist_head = 0;
+    puts("history clear ok\n");
+    return 0;
+}
+
+// OBS-02: `uptime`: tiempo desde el arranque con el PIT a 100 Hz.
+//   uptime <s>.<cc>s ticks=<ticks>
+// Con un argumento: `uptime fail 1 sobra-argumento (uso: uptime)`.
+fn cmd_uptime() -> i64 {
+    let p = 6;
+    while (p < line_len && line[p] == ' ') { p++; }
+    if (p < line_len) {
+        puts("uptime fail 1 sobra-argumento (uso: uptime)\n");
+        return 1;
+    }
+    let t = ticks;
+    puts("uptime ");
+    put_int(t / 100);
+    putc('.');
+    if (t % 100 < 10) { putc('0'); }
+    put_int(t % 100);
+    puts("s ticks=");
+    put_int(t);
+    putc('\n');
+    return 0;
+}
+
+// OBS-02: `top`, una instantánea compacta del sistema. Con LK_ZONE (como `ps`
+// y `zone list`, cmd_locks): la tabla de zonas no cambia debajo. Lo que sí se
+// mueve con los procesos corriendo (ticks del PIT, marcos libres, páginas de
+// cada zona, estado y ticks de cada proceso) se copia de una vez con IF = 0 y
+// después se imprime: las tres partes son del mismo instante.
+//   top ticks=<t> up=<s>.<cc>s marcos=<libres>/<total> zonas=<vivas>
+//     activas=<running> procesos=<vivos>
+//    ZONA NOMBRE           ESTADO      PROCS  PAG/CUOTA DQUOTA
+//   <una línea por zona viva; cuota - sin tope; dquota - sin cuota de disco>
+//     PID ZONA ESTADO        TICKS
+//   <una línea por proceso vivo, o `    (sin procesos)`>
+// Con un argumento: `top fail 1 sobra-argumento (uso: top)`.
+let top_zlive: [i64; 8];
+let top_zst: [i64; 8];
+let top_znp: [i64; 8];
+let top_zpg: [i64; 8];
+let top_zcap: [i64; 8];
+let top_zdq: [i64; 8];
+let top_pst: [i64; NPROC];
+let top_ppid: [i64; NPROC];
+let top_pz: [i64; NPROC];
+let top_ptk: [i64; NPROC];
+
+fn top_digits(n: i64) -> i64 {
+    let d = 1;
+    if (n < 0) { d = 2; n = 0 - n; }
+    while (n >= 10) {
+        n = n / 10;
+        d++;
+    }
+    return d;
+}
+
+fn top_sp(n: i64) -> i64 {
+    while (n > 0) {
+        putc(' ');
+        n--;
+    }
+    return 0;
+}
+
+// n alineado a la derecha en w columnas.
+fn top_int(n: i64, w: i64) -> i64 {
+    top_sp(w - top_digits(n));
+    put_int(n);
+    return 0;
+}
+
+// s alineado a la izquierda en w columnas.
+fn top_str(s: *u8, w: i64) -> i64 {
+    let i = 0;
+    while (s[i] != 0) {
+        putc(s[i]);
+        i++;
+    }
+    top_sp(w - i);
+    return 0;
+}
+
+fn top_zname(z: i64, w: i64) -> i64 {
+    let i = 0;
+    while (i < 16 && (zone_name[z].b[i] & 255) != 0) {
+        putc(zone_name[z].b[i] & 255);
+        i++;
+    }
+    top_sp(w - i);
+    return 0;
+}
+
+fn top_zstate(z: i64, s: i64) -> *u8 {
+    if (z == 0) { return "global"; }
+    if (s == ZS_DEFINED) { return "defined"; }
+    if (s == ZS_RUNNING) { return "running"; }
+    if (s == ZS_EXITED) { return "exited"; }
+    if (s == ZS_HALTED) { return "halted"; }
+    if (s == ZS_CPUSTOP) { return "cpu-stopped"; }
+    return "sin-manifiesto";
+}
+
+fn cmd_top() -> i64 {
+    let p = 3;
+    while (p < line_len && line[p] == ' ') { p++; }
+    if (p < line_len) {
+        puts("top fail 1 sobra-argumento (uso: top)\n");
+        return 1;
+    }
+    let fl: u64 = irq_save();
+    let t = ticks;
+    let fr = pmm_free;
+    let z = 0;
+    while (z < 8) {
+        top_zlive[z] = zone_live[z];
+        top_zst[z] = zone_st[z];
+        top_znp[z] = zone_nproc[z];
+        top_zpg[z] = zone_pages[z];
+        top_zcap[z] = zone_cap[z];
+        top_zdq[z] = zone_dquota[z];
+        z++;
+    }
+    let i = 0;
+    while (i < NPROC) {
+        top_pst[i] = proc_state[i];
+        top_ppid[i] = proc_pid[i];
+        top_pz[i] = proc_zone[i];
+        top_ptk[i] = proc_ticks[i];
+        i++;
+    }
+    irq_restore(fl);
+    let nz = 0;
+    let nrun = 0;
+    z = 0;
+    while (z < 8) {
+        if (top_zlive[z] != 0) {
+            nz++;
+            if (z > 0 && top_zst[z] == ZS_RUNNING) { nrun++; }
+        }
+        z++;
+    }
+    let np = 0;
+    i = 0;
+    while (i < NPROC) {
+        if (top_pst[i] != 0) { np++; }
+        i++;
+    }
+    puts("top ticks=");
+    put_int(t);
+    puts(" up=");
+    put_int(t / 100);
+    putc('.');
+    if (t % 100 < 10) { putc('0'); }
+    put_int(t % 100);
+    puts("s marcos=");
+    put_int(fr);
+    putc('/');
+    put_int(pmm_total);
+    puts(" zonas=");
+    put_int(nz);
+    puts(" activas=");
+    put_int(nrun);
+    puts(" procesos=");
+    put_int(np);
+    putc('\n');
+    puts(" ZONA NOMBRE           ESTADO      PROCS  PAG/CUOTA DQUOTA\n");
+    z = 0;
+    while (z < 8) {
+        if (top_zlive[z] != 0) {
+            top_int(z, 5);
+            putc(' ');
+            top_zname(z, 16);
+            putc(' ');
+            top_str(top_zstate(z, top_zst[z]), 11);
+            putc(' ');
+            top_int(top_znp[z], 5);
+            putc(' ');
+            // PAG/CUOTA en 10 columnas, alineado a la derecha en la barra.
+            let cw = 1;
+            if (top_zcap[z] > 0) { cw = top_digits(top_zcap[z]); }
+            top_int(top_zpg[z], 10 - cw - 1);
+            putc('/');
+            if (top_zcap[z] > 0) { put_int(top_zcap[z]); } else { putc('-'); }
+            putc(' ');
+            if (top_zdq[z] > 0) { top_int(top_zdq[z], 6); } else { top_str("     -", 6); }
+            putc('\n');
+        }
+        z++;
+    }
+    puts("  PID ZONA ESTADO       TICKS\n");
+    if (np == 0) { puts("    (sin procesos)\n"); }
+    i = 0;
+    while (i < NPROC) {
+        if (top_pst[i] != 0) {
+            top_int(top_ppid[i], 5);
+            putc(' ');
+            top_int(top_pz[i], 4);
+            putc(' ');
+            top_str(ps_state(top_pst[i]), 8);
+            putc(' ');
+            top_int(top_ptk[i], 9);
+            putc('\n');
+        }
+        i++;
+    }
+    return 0;
+}
+
 fn run_command_locked() -> i64 {
     if (cmd_is("help")) { cmd_help(); return 0; }
     if (cmd_is("echo")) {
@@ -788,6 +1137,10 @@ fn run_command_locked() -> i64 {
         return 0;
     }
     if (cmd_is("ps")) { cmd_ps(); return 0; }
+    // OBS-02: historial, tiempo desde el arranque e instantánea del sistema.
+    if (cmd_is("history")) { cmd_history(); return 0; }
+    if (cmd_is("uptime")) { cmd_uptime(); return 0; }
+    if (cmd_is("top")) { cmd_top(); return 0; }
     // SHELL-PREEMPT: `rep <n> <comando>[;...]` y `lock [hold|run ...]` (lock.lap).
     if (cmd_is("rep")) { cmd_rep(); return 0; }
     if (cmd_is("lock")) { cmd_lock(); return 0; }
@@ -907,6 +1260,7 @@ fn shell_run() -> i64 {
     while (1) {
         shell_prompt();
         read_line();
+        hist_add();
         run_command();
     }
     return 0;
