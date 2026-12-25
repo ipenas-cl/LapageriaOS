@@ -6,6 +6,38 @@ Las notas de las versiones Tempo (hasta v5.2.2) están en el historial de git,
 en el commit `355f4ec7438239f0062988512a5c9f585da8cc57`. La etiqueta propuesta
 para ese commit es `legacy-tempo`.
 
+PIN50, pin de Copihue v0.45.47 → v0.45.50 (`cc5652c`), desde `6b062e0`
+(PR 100, HTTP-03). Salta v0.45.48 y v0.45.49. El árbol compila sin errores
+ni avisos con v0.45.50; no hizo falta cambiar código del kernel.
+
+- v0.45.48 (181, 182): nombres de más de 95 bytes sin cortar en operandos de
+  globales y en el ensamblador propio; mensajes de rango de constantes con la
+  expresión del fuente. El nombre más largo del árbol (también en
+  `kernel.asm` y `loader.asm`) tiene 28 bytes: no cambia nada.
+- v0.45.49 (183, 184): en bits 16 es error nombrar una etiqueta sobre
+  `0xFFFF`; `boot.lap` (`--boot`) y `stage2.lap` (`--flat 0x8200`, 2490 B)
+  compilan sin error y salen iguales. Tipos escritos de más de 159 bytes sin
+  corte y mensajes de cast de constante: no alcanzan al árbol.
+- v0.45.50 (183, 186, 188): `--flat` de 64 bits sale del ensamblador propio
+  de Copihue. Lo usan los programas de usuario (`--flat 0x400000`, con y sin
+  `--axe2`) y el cargador UEFI (`--flat 0x1000 --pic`): mismos bytes. El
+  kernel se sigue armando con `-S` + `nasm` (sin tocar el Makefile);
+  `copihue --flat 0xFFFFFFFF80400000` directo sobre `kernel.lap` da también
+  el mismo `kernel.bin`. `**T`, `[*T; N]` con nombres largos y genéricos
+  anidados no aparecen en el árbol; ningún `asm("...")` de bits 16 nombra
+  etiquetas sobre `0xFFFF` (sin aviso).
+- `boot.bin` (512 B), `stage2.bin` (2490 B), `kernel.bin` (1152964 B, 2252
+  sectores), `lapageriaos.img`, el cargador UEFI (`loader.bin` 7368 B,
+  `BOOTX64.EFI` 8704 B) y todos los `.axe`, `.sizes`, `.bin` de usuario son
+  idénticos byte a byte (`cmp`) a los de `6b062e0` con v0.45.47; `kernel.asm`
+  y `loader.asm` difieren solo en la cabecera. `.bss` 1141368 B en
+  `0x51a000`, fin de imagen `0x630a78`, como en la base.
+- `make qemu-test` completo con UEFI: **462 `ok`**, 13 `PASS:`, 0 `FAIL`, 0
+  `SKIP`, salida 0 (log en `docs/pin50-qemu-test.log`); una corrida anterior
+  se cortó en `qemu_zoneip_test` por `FAIL: falta tcpdump` (el PATH de la
+  sesión no tenía `/usr/sbin`; sin fallos de prueba hasta ahí).
+  `make copihue-gaps-test` 3 `ok`, salida 0.
+
 FS-05, `fs send` y `fs recv` de snapshots con verificación de integridad al
 estilo de ZFS, desde `676a757` (PR 98, PIN47; Copihue v0.45.47, sin cambiar
 el pin). docs/fs.md, «Send y recv (FS-05)».

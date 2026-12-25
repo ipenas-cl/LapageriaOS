@@ -1,0 +1,545 @@
+tests/mkaxe_test.sh
+ok   AXE1 de 300 bytes sin opciones: cabecera de 16 bytes, entrada 0x400000
+ok   4080 bytes es AXE1; 4081 es AXE2
+ok   AXE2 de solo texto (10000 bytes, 3 páginas): imagen = texto = memoria
+ok   texto de 100 bytes + 4096 de datos: datos en el offset 4096 de la imagen, relleno en cero
+ok   datos + 5000 bytes de bss: memoria 13192 (4 páginas), la bss no ocupa archivo
+ok   texto + bss sin datos: la bss queda en su propia página (memoria 4196)
+ok   AXE2: el .lap limpia el buffer y escribe solo palabras no nulas (31)
+ok   texto de 1 página + 15 de bss = 16 páginas: aceptado (memoria 65536)
+ok   más de 16 páginas, texto de 65537 y datos que desbordan: rechazados
+ok   payload vacío, datos vacíos o ausentes, bss malo, opción y nombre malos: rechazados
+ok   -a: el AXE2 del compilador queda tal cual y el .lap lo reproduce (4140 bytes)
+ok   -a: entrada 0x401000 con 2 páginas de texto: aceptada
+ok   -a: entrada fuera del texto, reservado, memoria corta, texto largo, magic AXE1, más de 16 páginas, archivo corto, -b y archivo ausente: rechazados
+ok   -a: build/fwait.axe, AXE2 sin .data ni .bss, imagen = texto = 4096 (relleno en cero), validada
+ok   -a: el mismo AXE2 con la imagen sin rellenar (1652) sigue rechazado: texto de 4096 con imagen de 1652
+ok   -a: build/pag2.axe, salida real de copihue --axe2, validada
+ok   -a: build/atk2.axe, salida real de copihue --axe2, validada
+ok   -a AXE1: 300 bytes y borde de 4080 aceptados; entrada fuera, 4081 bytes, entrada bajo 0x400000 y archivo corto rechazados
+ok   -a: build/ataque.axe, salida real de copihue --axe1, validada
+mkaxe_test: todo bien
+dd if=/dev/zero of=build/data.img bs=512 count=2048 status=none
+tests/qemu_shell_test.sh build/lapageriaos.img
+ok   ticks 100 -> 200 in 1107 ms
+ok   sendkey k shift-b shift-1 -> 'kB!' on COM1
+ok   'echo hello from copihue' -> 'hello from copihue'
+ok   'add 40 2' -> '42'
+ok   'mul 6 -7' -> '-42'
+ok   'version' -> 'Copihue'
+ok   'help' -> 'echo <text>'
+ok   'nosuchcmd' -> 'unknown command'
+ok   ticks still growing (200 -> 501)
+ok   keyboard IRQ count=163
+ok   cr3=0x1000 pml4=0x2023 pdpt=0x3023
+ok   pf -> (np read kernel) cr2=0x0000000000200000, demanda en la zona de heap
+ok   pf resumed 0x00000000 after mul 6 -7
+ok   e820 n=7
+ok   pmm free=31456 base=0x0000000000100000 end=0x0000000007fe0000
+ok   gdt ok
+ok   nx fetch=0x00000011 write=0x00000003 user=0x00000015 audit wx=0 leaves=2008 code=276 nx=1732
+ok   hh rip rsp low=#PF user wx=0 leaves=2008 code=276 nx=1732
+ok   pmm ok, high page 0x00201000
+ok   user syscall, #PF on kernel read, returned to shell
+ok   pmm edge: notowned (marco 0, imagen, hueco E820 0x0000000007fff000), align, range, double, quota y nomem distintos; refcount COW-01 (shared, refmax sin vuelta, double tras el último unref); 31445 marcos agotados y devueltos
+ok   vm map: exists, notmapped, badva, nodir, huge, nomem; unmap devuelve el marco, #PF tras unmap (invlpg), tabla alta sin bit U; pmm free=31445
+ok   vm null: #PF (np read kernel) cr2=0, la página 0 sigue sin mapa, demand_map la niega (badva)
+ok   vm kguard: 24 guardas sin hoja (7 en la identidad baja, la del shell también en la vista alta, 16 de las pilas de las 8 ranuras en la .bss), #PF en la guarda de la ranura 1, #DF con IST1
+ok   per-process PML4, shared kernel half, write_cr3
+ok   cross-process read and write #PF
+ok   A/B interleaved (ababbaababab)
+ok   round-robin timer=28 yield=4
+ok   exit freed 8+7 pages, pmm back to 31445
+ok   sched ok
+trace counters ok
+ok   ata ok, blk ok, blk corrupt detected
+ok   fs format, snap v1, live v2, rollback, two blocks
+trace syscall ok
+trace off ok
+ok   exec desde disco, missing, bad magic, bad size, corrupt
+ok   zone fs, denied, syscall, quota mem 31445, escape
+ok   zone attacks: fs create denied, 64 syscalls denied, 5 escapes, quota held (max=12), 1-page zone, disk intact
+ok   ring 3 vs kernel memory: 16 attacks (read/write kernel, exec kernel, exec NX stack and page, write own code, non-canonical, unmapped) each killed only the process
+ok   kernel pointers as syscall arguments denied; AXE1 entry in kernel rejected (exec bad entry)
+ok   net arp, ping, drop
+trace overflow ok
+ok   ud2 (anillo 0, sonda): exception: vector 6 #UD invalid opcode rip=0xffffffff804184b5 (0f0b en kernel.bin), vuelve al comando y el shell responde
+ok   fs persist v2, snap v1, corrupt detected
+tests/qemu_vm_test.sh build/lapageriaos.img
+ok   NULL en anillo 0 sin sonda: #PF (np read kernel) cr2=0, demand_map la niega (badva), kernel halted, sin prompt ni triple fault
+ok   desborde de la pila del kernel: cae en la guarda 0xffffffff80086000, #DF en la pila IST1, kernel halted, sin triple fault
+tests/qemu_udp_test.sh build/lapageriaos.img
+ok   net por IRQ: arp, ping y descarte sin sondeo
+ok   udp test: checksum a mano 0x5C2D, 0 sin checksum, descartes, cola, envío, punteros del kernel
+ok   eco UDP: socat -> hostfwd -> e1000 (IRQ) -> socket de anillo 3 -> e1000 -> socat, punteros malos denegados
+ok   recepción solo por interrupción (isr=3 poll=0)
+ok   datagrama a puerto sin socket descartado (nosock 0 -> 1)
+ok   zona sin red: udp denied y niega>0
+ok   zona con red (zone net): eco UDP, punteros malos denegados
+ok   el puerto se libera al terminar el proceso
+ok   dos procesos a la vez (exec2): 3 ecos, 3 sockets, dormidos 3, despertados por llegada 1
+ok   recv con plazo: -110 a los 50 ticks, el proceso durmió
+ok   recv dormido: lo despertó el datagrama (antes del plazo de 600 ticks)
+ok   ráfaga de 64 datagramas: 64 entregados en orden, full +0, mpc 0, rxo 0
+ok   port-unreachable visto desde el host (tcpdump): 10.0.2.15 udp port 7999 unreachable, checksums bien
+ok   anillo lleno (31 descriptores listos de 31): 32 de 40 atendidas, mpc 8, ICMP 20 enviados y 12 por el tope
+ok   net down, shell vivo
+tests/qemu_big_test.sh build/lapageriaos.img
+ok   exec bigplant: grande, grandew y 4 cabeceras malas en el disco
+ok   exec grande: imagen de 3 páginas + bss en anillo 3, lee y escribe la segunda, E/S en 0x410800, freed=10
+ok   la syscall 6 con la página de E/S nueva dejó gdat = big
+ok   exec grandew: escribir en una página de texto mata solo al proceso (#PF de escritura)
+ok   cabeceras AXE2 malas: bad size x3, bad entry; el shell sigue
+ok   exec2 grande hola: AXE2 y AXE1 a la vez, 10 y 6 páginas devueltas
+ok   zone exec g grande: cupo 16, sin fugas, el archivo cae en la raíz de la zona
+ok   zona de 8 páginas: zone fail 6 y pag=0 (nada tomado)
+ok   las páginas se reciclan: exec grande otra vez, shell vivo
+tests/qemu_axe2_test.sh build/lapageriaos.img
+ok   exec axe2plant: pag2 (AXE2 del compilador: texto + datos + bss) en el disco
+ok   exec pag2: AXE2 del compilador, lee los marcadores del archivo, escribe su página de datos y bss, corre where en la segunda página de texto (0x401000), E/S en 0x410000, freed=9
+ok   las páginas se reciclan: exec pag2 otra vez, shell vivo
+ok   exec cal: const N en [T; N] y align(4096) let (datos en 0x401000, bss en 0x402000), freed=9
+ok   exec chk (--checked): el trap de límites es ud2, #UD vector 6 rip=0x0000000000400039 (0f0b en chk.axe), muere solo el proceso y el shell responde
+ok   zona de 9 páginas: pag2 corre sin fugas; zona de 8: zone fail 6 y pag=0
+ok   cabeceras AXE2 malas: tamaños, páginas fuera de 1..16, texto > imagen, entradas fuera del texto, reservado, magic y archivo corto rechazados; los bordes válidos pasan (29 casos)
+ok   ring 3 vs un AXE2: 23 ataques (escribir texto, ejecutar datos/bss/E-S/pila/pág. pedida, leer y escribir fuera de sus páginas, desbordar la pila contra la guarda, tocar la guarda, rsp en la guarda y bajo la E/S, kernel, no canónica, escribir texto de 2 páginas) mataron solo al proceso
+ok   desborde de pila con otro proceso vivo (exec2 atk2 pag2 y pag2 atk2): muere solo atk2 en la guarda, pag2 dice pag2 ok y devuelve 9 páginas, el shell sigue
+ok   marco local de 8 KiB (atk2 y): el sondeo de pila de v0.44.2 cae en la guarda (0x411xxx) antes de que el cuerpo de la función corra, mata solo al proceso
+ok   control: escribir la segunda página de atk2 (datos) funciona; solo en atk2w, con texto de 2 páginas, la matan
+ok   punteros malos (texto, hueco, fin de imagen, tope de pila, kernel, enormes) negados con -14 en un AXE2; los rangos válidos cruzan de página
+ok   tras los ataques: zona k con pag=0 y sin procesos, exec pag2 sigue dando pag2 ok, shell vivo
+tests/qemu_atk1_test.sh build/lapageriaos.img
+ok   ud2 anillo 3: exception: vector 6 #UD invalid opcode rip=0x00000000004006a6, user killed pid=1 vec=6, el shell responde
+ok   ring 3 vs AXE1: 17 ataques (leer/escribir kernel, ejecutar kernel, ejecutar pila y página NX, escribir su código, no canónica, sin mapa, #UD, #DE x3, int 3, hlt) mataron solo al proceso
+ok   guarda de la pila AXE1 (0x40E000): recursión sin fin, leer la guarda, push con rsp en ella y marco local de 8 KiB con el sondeo de v0.44.2 (4 ataques) mataron solo al proceso, zona k sin páginas
+ok   desborde de pila AXE1 con otro proceso vivo (exec2 zatk hola y hola zatk): muere solo zatk en la guarda, hola dice 'desde disco' y devuelve 7 páginas, el shell sigue
+ok   punteros del kernel como argumento negados; AXE1 con entrada en el kernel rechazado (exec bad entry)
+tests/qemu_tcp_test.sh build/lapageriaos.img
+ok   tcp test: handshake, datos, ACK, retransmisión con timer, FIN/TIME_WAIT, RST, ventana
+ok   tcp test (RD-03): cola fuera de orden (c), RTT/RTO RFC 6298, congestión RFC 5681 (arranque lento, evitación, timeout, retransmisión rápida), agotamiento de bloques (d), fallas inyectadas
+ok   (a) eco TCP de 64 KiB: socat -> hostfwd -> e1000 -> anillo 3 -> e1000 -> socat, idéntico (cmp); suma de bytes 8346799 igual en host e invitado; FIN del cliente y cierre del servidor
+ok   (a) segunda conexión: eco y cierre iniciado por el invitado (socat ve el FIN)
+ok   (a) contadores tras las dos conexiones: rx 77 tx 167 retx 0 dup 0 est 2
+ok   números de secuencia iniciales aleatorios: 1a59278b 395c4c7e(distintos, > 65535)
+ok   (a) 4 conexiones de eco simultáneas de 64 KiB, dos servidores con exec2 (2+2): las 4 salidas son idénticas a su entrada (cmp); el invitado contó las mismas sumas de bytes; máximo de bloques ocupados a la vez: 6
+ok   (b) pérdida a mitad de ráfaga: 3 segmentos con datos perdidos en el TCP del invitado (2 recibidos y 1 enviado); eco de 64 KiB idéntico (cmp, suma 8336591); retransmisiones del invitado +1 (timeout +1, rápida +0); segmentos adelantados encolados +2
+ok   (c) reordenamiento: un segmento con datos retenido y entregado después del siguiente (fswap +1); eco de 64 KiB idéntico (cmp); segmentos adelantados encolados +1
+ok   (d) agotamiento: peak 8 de 8 bloques; el SYN sin bloque recibió RST|ACK (full +1, visto en el pcap desde el puerto 7004); al cerrar, used 0 (bklog +0)
+ok   (b) el kernel conecta (guestfwd), envía 3000 bytes con el enlace caído (retx +3), el host los recibe intactos (suma 379332), responde y cierra; connect a puerto cerrado dio -111 (rstin +1)
+ok   (c) RST a puerto cerrado visto en el pcap (tcpdump: Flags [R.], checksums bien); rstout +1
+ok   (d) zona sin red: tcp denied y niega>0
+ok   (d) zona con red (zone net): eco TCP, punteros malos denegados
+ok   (e) cierre limpio: used 0, lst 0, tw 0, bad 0, giveup 0; páginas liberadas por proceso: 7
+     tcp stat final: tcp rx 559 bad 0 tx 1161 retx 4 rstout 7 rstin 1 rstdrop 0 est 18 closed 35 dup 10 blk 78 tmo 4 giveup 0 used 0 lst 0 tw 0 iss 1941593826 ooo 3 oodrop 0 fast 0 rtos 4 full 1 bklog 0 recyc 0 rtts 230 rtt 0 rto 20 cwmax 68457 fdrop 3 peak 8 fswap 1
+ok   net down, shell vivo
+tests/qemu_http_test.sh build/lapageriaos.img
+ok   (a) GET / con curl: 200, text/html, Content-Length 443 igual al cuerpo, lema presente
+ok   (b) HEAD sin cuerpo; 404; 501 con Allow; 400 (línea, versión, ruta sin /, 3000 bytes); consulta ignorada; conexión muda cerrada a los 5 s y el siguiente GET atendido
+ok   (c) /estado: ticks 984 -> 1185 (201 en 2 s del host), segundos = ticks/100, kib = 4*páginas, memoria libre 31408 páginas en las dos lecturas, zona_ticks_cobrados 530 -> 731, peticiones 11 -> 12
+ok   (d) 20 peticiones seguidas a /estado: 200
+ok   (d) 60 s sin conexiones: httpd fin peticiones=32 (las que vio el host), exec ok, freed=14, tcp stat used 0 lst 0
+ok   (e) zona con red: GET / 200, /estado 503 (syscall 7 @estado = -13), niega>0, pag=0
+ok   /estado memoria: arranque 31456 = libre 31408 + httpd 14 + 34 (fs, tcp plant, net up); shell vivo, used 0
+tests/qemu_http02_test.sh build/lapageriaos.img
+ok   (a) GET / sirve /www/index.html: 200 text/html, 23 bytes exactos; HEAD / sin cuerpo
+ok   (b) GET /hola.txt y /sub/a.txt: 200 text/plain, contenido exacto
+ok   (c) /zonas: 2 vivas, global y [zona 1 w estado=sin-manifiesto pag=0/16 max=0 proc=0/2 niega=0 fuga=0 cpu=0/20 ticks=0 tope=- ip=- bg=0]; /fs: total=1024 usados=110 libres=914 snaps=1 (= fs stat) y snap s1; /estado con ticks; ningún archivo sombra
+ok   (d) /noexiste, /etc/zonas (fuera de /www), /sub/noexiste.txt, /hola.txt/x: 404; /sub: 403 (directorio); /roto.txt: 500 (CRC)
+ok   (e) 26 rutas malas (.., ., //, '\', %2e, consulta, '#', control, NUL, 0x7f, >= 0x80, 64 bytes, nombre de 16...): todas 400, sin fuga
+ok   (f) httpd fin peticiones=40, exec ok; lock: candados libres, viejos=0 bug=0 desorden=0
+ok   (g) zona w (sin la 33): /hola.txt 403 sin contenido, / con el lema, /zonas y /fs 403; niega=5, pag=0
+ok   (h) zona ww (manifiesto con la 33, 10.0.2.16, bg): /hola.txt de /zonas/ww/www, /index.html y /sub/a.txt (globales) 404, / con el lema, /zonas y /fs 403, '..' y '//' 400; niega=3, halted pag=0, lock limpio, tcp used 0
+tests/qemu_http03_test.sh build/lapageriaos.img
+ok   (a) cliente lento retenido 4 s; mientras tanto /, /zonas ([zona 0 global estado=global pag=0/- max=0 proc=3/8 niega=0 fuga=0 cpu=0/20 ticks=129 tope=- ip=- bg=0]) y /hola.txt: 200 con el cuerpo exacto en menos de 2 s cada uno; después el lento: 200 /hola.txt
+ok   (b) ráfaga de 6 curl a la vez (/, /hola.txt, /sub/a.txt): todos 200 con el cuerpo exacto; la conexión muda se cerró sin respuesta
+ok   (c) 8 rutas malas (.., %2e, '\', //, consulta, '.x'): 400 sin contenido; /sub 403; /noexiste y /etc/zonas 404 sin el secreto; POST 501 con Allow; HEAD / sin cuerpo
+ok   (d) /estado: mem_libre_paginas 31408 antes de (a) y 31408 ahora (ningún marco de los hijos ni COW quedó tomado); peticiones=25 = las del host
+ok   (e) [httpd hijos fork=26 recogidos=26 vivos=0 max=3 mudos=1 muertos=0 en-linea=0 forkfail=0], httpd fin peticiones=25; ps sin procesos; net socks en cero; fork cow free=31430 shared=0 como antes; lock limpio; tcp used 0
+ok   (f) zona hz con fork (bg, 10.0.2.16): lento retenido y /hola.txt y / a la vez; ráfaga de 6: 200; después: ps [ps 0 pid=1 zona=1 estado=duerme ticks=0], net socks solo el escuchador [net socks udp used=0 refs=0 fds=0 bad=0 tcp held=1 refs=1 fds=1 orphan=0 bad=0 max=6 dup=70 unref=70 forkfail=0]; halt pag=0, ps vacío, socks en cero, free=31430 como antes, lock limpio
+ok   (g) zona hq (procs=1): fork -43 (FORK_E_NPROC) dos veces, httpd atendió en línea: 200 con el cuerpo exacto; halt pag=0, net socks en cero, lock limpio, tcp used 0
+ok   http03: accept()+fork() concurrente, cosecha sin zombis, sin fugas de sockets ni de marcos
+tests/qemu_fast_test.sh build/lapageriaos.img
+ok   32768 bytes del invitado al host, en orden y completos (patrón y suma 4177920 iguales en los dos lados) con un segmento perdido
+ok   contadores: fast +1, rtos +0, retx +1, fdrop +1 (tcp stat: tcp rx 132 bad 0 tx 131 retx 1 rstout 0 rstin 0 rstdrop 0 est 1 closed 3 dup 0 blk 7 tmo 0 giveup 0 used 0 lst 0 tw 0 iss 294237500 ooo 0 oodrop 0 fast 1 rtos 0 full 0 bklog 0 recyc 0 rtts 19 rtt 0 rto 20 cwmax 20303 fdrop 1 peak 2 fswap 0)
+ok   trazas: un solo tcp-retx con b=0 (tc_nre sin tocar: no fue timeout): t 653 tcp-retx pid 1 a 1 b 0 z 0 c 6738346000
+ok   captura: ack 294242365 repetido 3 veces por el host (+ el original) y el segmento seq 294242365 reenviado después del tercero
+ok   retransmisión rápida con pérdida real (3 ACK repetidos, sin timeout), shell vivo
+tests/qemu_burst_test.sh build/lapageriaos.img
+ok   base: 32768 bytes sin pérdida, 128 segmentos con datos; fast +0 rtos +0 retx +0 fdrop +0
+ok   par: 2 segmentos perdidos en la ráfaga, 32768 bytes íntegros; fast +1 rtos +0 retx +1 fdrop +2; 1 tcp-retx, todos con b=0
+ok   sep: 2 segmentos perdidos en la ráfaga, 32768 bytes íntegros; fast +1 rtos +0 retx +1 fdrop +2; 1 tcp-retx, todos con b=0
+ok   tanda: 4 segmentos perdidos en la ráfaga, 32768 bytes íntegros; fast +1 rtos +0 retx +1 fdrop +4; 1 tcp-retx, todos con b=0
+ok   lejos: 2 segmentos perdidos en la ráfaga, 32768 bytes íntegros; fast +1 rtos +0 retx +2 fdrop +2; 2 tcp-retx, todos con b=0
+ok   cola: cola de la ráfaga perdida (2 segmentos), 32768 bytes íntegros; recuperación por timer: fast +0 rtos +1 retx +1 fdrop +2
+ok   pérdida de varios segmentos en una ráfaga (par, separados, tanda, cola), shell vivo
+tests/qemu_trace_test.sh build/lapageriaos.img
+ok   traza ls: 21 sondas (syscalls, IRQ, red, zonas), todas apagadas al arrancar
+ok   punteros del kernel, de código y cruzando el final dan -14; args malos -22; sonda inexistente rechazada
+ok   sys-enter/sys-exit: exec hola deja 13 entradas y 12 salidas (la de exit no vuelve); cada sonda prende y apaga sola
+ok   filtros: pid=2 -> 25 eventos, pid=1 ev=sys-exit -> 12, ev=sys-enter zone=0 -> 26 (13 por pid), zone=1 -> 0, n=3 -> los 3 últimos
+ok   irq-kbd: 24 IRQ al teclear 'trace count' (11 teclas y ret, make y break), scancodes 37 y 165 de la 'k' de 'trace off irq-kbd'
+ok   anillo de 1024: dio la vuelta (lost 36) y los últimos 32 pit son ticks consecutivos
+ok   rdtsc: c positiva y creciente en los 32 pit (de 31732513000 a 32041481000, 308968000 ciclos en 31 ticks), y trace dump también lo imprime
+ok   UDP: udp-rx 6 == udp stat +6, udp-tx 3 == +3, irq-net 3; largos 12 4 5 al puerto 7777, envío desde el pid 1
+ok   TCP: tcp-state 12 (ESTABLISHED 2 == est +2, 772 y LISTEN vistos), tcp-retx 1 == retx +1, tcp-rst 1 == rstout +1 y rstin +0; lost 0
+ok   zone-deny: 96 eventos (niega 91 (syscalls y rutas) + fuga 5), todos de la zona 1; zone=0 no ve ninguno
+ok   zone-switch: un proceso de la zona 0 pasa a la zona 1 (a 0 b 1) y su syscall 23 queda negada por el trazador (-70, zone-deny a 23 b 5)
+ok   traza off all: con las 21 sondas apagadas no se grabó ningún evento
+ok   net down, shell vivo
+tests/qemu_dtrace_test.sh build/lapageriaos.img
+ok   (a) inicial: trace stat on rec=0 ... used=0/1024 sin filtro (zone=- pid=- ev=-), 21 sondas apagadas con zone-state
+ok   (b) dtz en la zona 1 (pid 1): 36 syscalls (35 sys-exit), 23 x6 y 24 x2 con -70, switch in 1 out 1; exit 42; caracteres = lo impreso; zone-state 0>1 1>2 2>3; dtz no cambió el trazador
+ok   (c) dg (zona 2, pid 1) y dc (zona 3, pid 2): 76 switch (18 entre procesos), dg 0>1 1>2 2>4 4>0 , dc 0>1 1>2 2>5 
+ok   (d1) filtro zone 1: 82 eventos, todos de la zona 1; filtered=186 (exec dtz de la global) no ocupó lugar
+ok   (d2) filtro ev sys-exit,zone-state: 92 sys-exit y ningún otro tipo; filtered=93 (los sys-enter, switch y zone-deny)
+ok   (d3) filtro pid 1: 81 eventos, todos del pid 1, filtered=2; filtro pid 0 (el shell, no 'sin filtro'): 2 eventos, todos del shell
+ok   (e) desborde: rec=1636 dropped=612 (= rec - 1024) nested=0 used=1024/1024; las 1024 que quedan, completas y en orden; dump 5 = las últimas 5
+ok   (f) bordes: -72 sonda, -71 zona, -22 argumento (pid negativo, listas, dump 0/-4/x), dump enorme = todo, el filtro no cambió; dtz g ok (23/24: -22, -14, -71, -72; estado intacto); traza ptr ok; desde una zona -70 (no -1 de la máscara)
+ok   shell vivo, nadie muerto por un fallo, sin fugas
+tests/qemu_dtrace2_test.sh build/lapageriaos.img
+ok   (a) inicial: trace agg con 21 sondas y 8 zonas en 0; trace agg hist n=0 min=- max=- con los 24 cubos [0,2) [2,4) ... [8388608,inf)
+ok   (r1) ráfaga de 6 comandos (169 teclas en bloques de 8, hold 5 ms): cada línea entera y su respuesta
+ok   (r2) tecleo anticipado durante spin 400 con pit e irq-kbd prendidas (pit=500, irq-kbd=254): 86 teclas, las 3 líneas enteras
+ok   (r3) 343 caracteres tecleados = kbd_chars +343, kbd_lost +0, kbd_irqs +686 (2 por tecla): 0 caracteres perdidos; reintentos de conexión al monitor: 0
+ok   (r4) desborde a propósito: 140 teclas con el shell en spin, entraron 127 y kbd_lost subió 13 (contado, no silencioso)
+ok   (b) dag en la zona 1 (pid 1): trace agg = el anillo (82 eventos por sonda, zona, sonda/zona y syscall/zona), hist = pares del dump (n=34, sum=3739000 min=0 max=1732000); ops 9 y 10 desde la zona: -70 x7 con zone-deny, las agregaciones no se vaciaron
+ok   (c) trace clear vacía el anillo y deja las agregaciones; trace agg clear las vacía y deja el anillo (rec=185, dump de 185)
+ok   (d1) maestro apagado: exec dtz y dag en la zona no mueven trace agg ni el hist (81 eventos)
+ok   (d2) filtro zone 1: agg zone 1 = rec = 80, las otras 7 en 0, filtered=186 no entró; hist = pares de la zona
+ok   (d3) filtro pid 1: 79 eventos, trace agg y hist (n=34) = los del pid
+ok   (d4) filtro ev sys-exit: 34 sys-exit, 0 sys-enter, hist n=0 y unmatched=34 (sin entrada no hay latencia)
+ok   (e) exec dag (global): bordes de las ops 9 y 10 (-22, -71, -72, -73) bien; foto [81 81 34 34] = trace agg; op 10 vació las agregaciones y dejó el anillo (rec=81)
+ok   (f) trace agg nada / hist x / clear x -> trace fail -22 argumento
+ok   shell vivo, nadie muerto por un fallo, sin fugas
+tests/qemu_zswitch_test.sh build/lapageriaos.img
+ok   zonas za/zb: yield=12 timer=1, n=14 cambios de contexto, chg=14 (todos cambian la zona); sondas switch=13 zone-switch=14
+ok   trazas: 13 switch, 14 zone-switch, la salida al final; cadena de zonas continua, cada switch con su zone-switch del mismo pid, c no baja
+ok   misma zona: n=14 cambios de contexto (yield=12 timer=1), chg=0 y ninguna zone-switch (switch=13)
+ok   global/zb: 14 de 14 cambios cambian la zona (0 -> 2 ... 2 -> 0; yield=12 timer=1), registrados con a 0 y b 0
+ok   zonas sin procesos ni páginas al terminar, shell vivo
+tests/qemu_iso_test.sh build/lapageriaos.img
+ok   zonas za/zb: 13 comprobaciones por proceso, todas como se esperaba (negados: 25 y 26 del otro con -3 y b 4; 23 x6 y 24 x4, propias y ajenas, con -70 y b 5; permitido: verse); zone-deny=24
+ok   misma zona: se ven (25), la traza se le niega con -70 (un zone-deny), el pid 1 mata al pid 2 (kill pid=2 by pid=1) y después ya no lo ve; sin fugas
+ok   zona global: ve a la zona za, lee solo sus eventos (z 1) y los de todas, lee un contador y la mata; sin zone-deny, sin fugas
+ok   zonas sin procesos ni páginas al terminar, shell vivo
+tests/qemu_fs2_test.sh build/lapageriaos.img
+ok   disco sin formato: fs fail 8, el shell sigue
+ok   fs format, scrub ok bloques=3 en disco vacío
+ok   mkdir anidado de 3 niveles, archivo profundo, errores 7/11/13/14, rm
+ok   archivo de 64 KiB: escrito y leído con checksum 0x911714c9; 72 KiB (tope) ok; 73 KiB fail 9
+ok   30 archivos en un directorio de 2 bloques, ls, rm y reescritura
+ok   snapshot + cambio profundo + rollback; s2 sostiene el archivo borrado (scrub bloques=205)
+ok   reinicio con el mismo data.img: árbol, 64 KiB, 30 archivos, snapshots y scrub ok bloques=205
+ok   sector de datos (5) e inodo (8) pisados: scrub los nombra y lecturas fallan
+ok   scrub: leak 5 detectado, bloque 4 usado y marcado libre detectado
+ok   disco versión 1: fs old version (sin caerse); fs format lo deja en versión 2
+ok   zona: escribe y lee en su raíz (n, d/n); .., ../c, /x, /zonas/zb/x, a/../b, x//y negados (niega=91), raíz global intacta
+ok   zone destroy: busy con un proceso vivo (syscall 27 desde la global), destroyed sin él, ranura reutilizada, archivos quedan
+ok   rm -r: /, /zonas, /zonas/<nombre> (existente o no), .., ., // y rutas absolutas desde la zona se niegan con mensaje; el disco no cambia (raíces y scrub iguales)
+ok   rm -r dentro de la zona: zone rm a d y fs rm -r /zonas/a/n borran su contenido; la raíz de a sigue ahí y lo de afuera no se toca
+PASS: qemu_fs2_test
+tests/qemu_fs3_test.sh build/lapageriaos.img
+ok   disco v1 (mkv1 std): ls/write/scrub/snap dicen fs old version y no tocan el disco
+ok   migrar std: files=10 snaps=2, scrub ok bloques=36 (contado a mano), superbloques v2, vivo y snapshots intactos, CRC de big igual al de mkv1
+ok   migrado: segundo migrate sin efecto, fs v2 escribe, sobrevive al reinicio, rollback a un snapshot migrado
+ok   migrar full: 8 snapshots + vivo (9 raíces), files=15, scrub ok bloques=50, cada snapshot conserva su versión
+ok   migrar rechaza un nombre que v2 no acepta (fs fail 11) y un bloque con CRC malo (fs fail 5); el disco sigue siendo v1 y los superbloques no cambiaron
+ok   migrar en un disco sin formato: fs fail 8
+ok   snap rm: liberó 2, 44 y 44 bloques (los que solo usaba cada uno), lo compartido sigue leyéndose, scrub igual al de control (116), sin fugas
+ok   snap rm: 8 snapshots, borrar uno del medio libera su lugar (el noveno entra), todos se pueden borrar, scrub 116
+ok   rm -r: árbol de 325 bloques (subcarpetas, 64 y 72 KiB, directorio de 2 bloques) borrado, scrub vuelve a 6, sin fugas
+ok   rm -r con snapshot: lo que el snapshot usa sigue (rollback lo trae intacto, 64 y 72 KiB con su patrón), y al borrar el snapshot se libera todo (scrub 6)
+ok   fs rm sin -r: negado en /, /zonas, /zonas/ y /zonas/zq (con o sin / final), disco intacto; dentro de la zona sigue borrando archivos
+ok   fs3: migración, snap rm y rm -r
+tests/qemu_fs03_test.sh build/lapageriaos.img
+ok   fs stat sin ruta en un disco nuevo (total 1024, usados 5, vivo 1); fs stat <ruta> igual que antes
+ok   diff sin cambios: snap1 contra el vivo, contra live, live contra live y snap1 contra snap1 dan (sin cambios) y cambios=0
+ok   diff snap1 snap2: - (archivo y directorio con hijos), M (mismo tamaño y distinto), + (archivo y directorio anidado), T (archivo<->directorio); al revés invierte + y -
+ok   diff contra el vivo: M /keep (otro tamaño), M /same/s (mismo texto reescrito: inodo nuevo), - /d/b
+ok   errores distintos: argumentos 11, snapA inexistente 16, snapB inexistente 17; live y del reservados; snap del sin nombre 11, inexistente 7
+ok   snap del snap1: libres +17 y solo_snaps -17 (contado a mano), vivo igual, snap2 y el vivo se leen intactos, scrub ok antes y después
+ok   fs stat por zona: z1 46, z2 8, z3 1; con un snapshot, borrar g de z1 pasa 48 bloques a solo_snaps; snap del sz los libera
+ok   un inodo de directorio pisado desde afuera: fs diff da fs fail 5 (E/S), distinto de 16/17/11
+ok   un bloque en uso marcado libre: fs stat da fs fail 8 y no inventa cuentas
+ok   fs03: diff, snap del y stat de uso
+tests/qemu_fs04_test.sh build/lapageriaos.img
+ok   (A1) fs cp chico: contenido exacto, inodo y bloque propios, un commit, +3 bloques (inodo, dato, primer bloque de /b); cambiar copia u origen no toca al otro ni al snapshot
+ok   (A2) fs cp de 14 KiB con indirecto: mismo CRC, 28 bloques propios, un commit, +30; cambiar la copia o el origen no toca al otro; el snapshot (diff, rollback) sigue con el patrón de antes
+ok   (A3) fs cp sobre un archivo existente lo reemplaza en un commit y libera el viejo
+ok   (A4) fs cp rechaza con códigos distintos (7 34 35 41 42 21 22 23 31 32 33 30 40 11) sin publicar ni filtrar bloques
+ok   (A5) directorio con 64 entradas: cp y mv dan 43; renombrar adentro y pisar un archivo de adentro, sí
+ok   (A6) disco lleno (libres<6): cp y mv dan 6 sin-espacio, la generación y el scrub no cambian, huerfanos=0; liberado, mv anda
+ok   (B1) fs mv de archivo (mismo inodo, +1) y de directorio con 12 KiB entre subdirectorios (+4 con snapshot), renombre: un commit cada uno; m1 intacto (diff exacto)
+ok   (B2) fs mv rechaza con códigos distintos (21 38 36 37 14 7 41 42 22 31 32 23 33 30 40 11) sin publicar; sobre sí mismo no hace nada
+ok   (B3) fs mv pisa un directorio vacío, sube un directorio a la raíz; todo persiste tras reiniciar QEMU con el mismo scrub
+ok   (C) fs rm -r con snapshot: libera solo los 6 bloques no compartidos, solo_snaps=52, snapshot intacto (diff, snap, rollback 20 KiB); al borrarlo vuelve a 6; / /zonas .. e inexistente rechazados sin publicar
+ok   (D) cuota de zona: cp y mv que no caben dan 44 sin publicar; dentro de la zona y hacia afuera pasan; con más cuota, entra
+ok   FS-04: fs cp, fs mv y fs rm -r
+tests/qemu_ata_test.sh build/lapageriaos.img
+ok   corrida 1 (icount shift=4)
+ok   corrida 2 (icount shift=4)
+ok   corrida 3 (icount shift=4)
+ok   corrida 4 (icount shift=4)
+ok   corrida 5 (icount shift=4)
+ok   corrida 6 (icount shift=4)
+ok   6 corridas con -icount shift=4, en paralelo de a 6, sin FAIL
+tests/qemu_ahci_test.sh build/lapageriaos.img
+ok   ahci sector 0 por DMA: crc=0xf480857b, termina en 55aa
+ok   ahci sector 9 (primer sector del kernel): crc=0x4b632261
+ok   ahci LBA 8201 fuera del disco -> ahci read fail 4
+ok   ahci w 2000 171: escrito por DMA y releído por AHCI, crc=0x61ac8c79, byte a byte
+ok   ahci 2000 (orden de lectura aparte) devuelve lo escrito: crc=0x61ac8c79
+ok   sobrescritura con otro patrón: crc=0x445d8e72
+ok   ahci w 8201 (fuera del disco) -> ahci write fail 4
+ok   disk (ATA PIO + blk) sigue verde con AHCI presente
+ok   el anfitrión lee el sector 2000 del disco SATA = patrón; el resto del disco (MBR, kernel) idéntico a la imagen
+ok   sin AHCI: ahci none y el disco ATA funciona
+ok   sin NVMe: nvme none
+ok   NVMe detectado (0x00001b36:0x00000010 vs=0x00010400 mqes=2047 to=15), el disco ATA sigue funcionando
+ok   qemu_ahci_test
+tests/qemu_ahci_fs_test.sh build/lapageriaos.img
+ok   blk sin argumento: ATA (el camino BIOS no cambia con un SATA presente), sectors=2048
+ok   blk ahci fuerza el backend AHCI y blk lo conserva: sectors=2048
+ok   disk sobre AHCI: ahci ok, blk ok, blk corrupt detected (sin ata ok)
+ok   fs format, mkdir, write, cat y scrub sobre el disco SATA (scrub ok bloques=8)
+ok   el anfitrión ve AFS1 en el LBA 4 y ABLK en el LBA 5 del SATA; el IDE de datos sigue en cero
+ok   sin elegir AHCI, fs usa el IDE (en cero: fs fail 8); el SATA no se toca solo
+ok   el archivo persiste en el SATA tras reiniciar: fs live ahci-hola
+ok   fs corrupt por AHCI y fs cat da fs corrupt detected (CRC de blk sobre SATA)
+ok   sin controlador: blk ahci -> blk fail 3, el shell sigue
+ok   sin AHCI: blk y disk usan el ATA
+ok   qemu_ahci_fs_test
+tests/qemu_fork_test.sh build/lapageriaos.img
+ok   fork plant: fork, fwait, fexec y fhijo en el disco
+ok   fork: hijo pid=9 ve 0 y val=33, escribe 22; el padre ve su pid, val sigue en 33 (0x401000 distinta), con la tabla llena (8 ranuras: padre, hijo y 6 zombis) fork -41, 6 zombis recogidos, wait=9 y rdx=7 (syscall2), pool igual (31450)
+ok   wait: sin hijos -60, inexistente -62, no hijo -63, pid malo -65, vivo -61, todos con rdx=-1; wait(-1) da 16 y rdx=7; después -60 con rdx=-1; getpid rdx=0
+ok   exec: nada -50, malo -51, gordo -52, puntero al kernel -55, la imagen sigue; exec fhijo: pid 1, datos 44, pila en 0, 8 páginas viejas liberadas, nada de fexec después
+ok   fork sin memoria: FORK_E_NOMEM (-40), el padre sigue y sale, el pool vuelve (31450)
+ok   zona sin la syscall 29: fork da -1 (negación de la zona), distinto de -40..-44
+ok   zona sin la syscall 31: wait da -1 con rdx=-1 (sin código), distinto de -60..-65; getpid negado -1 con rdx=0
+ok   zone fork: en una zona con cupo el hijo 18 corre y sale con 7; con 9 páginas FORK_E_QUOTA (-42), el padre sigue y la zona queda en pag=0
+ok   regs: tras las syscalls 28, 0, 32 y wait(99), rbx rsi r10 r8 r9 rdi (y rdx salvo en wait) vuelven en 0; wait da (-62, -1)
+tests/qemu_cow_test.sh build/lapageriaos.img
+ok   fork plant: cow y cowq en el disco
+ok   (a) tras fork val tiene 2 referencias, fork gastó solo las 4 tablas del hijo, 4 marcos compartidos; escribir copia una página (anillo 0: trace_ctl en kbuf; anillo 3: val)
+ok   (b) el hijo escribe y el padre sigue en 33 (kbuf en 0); el padre escribe 55 y el hijo sigue en 44; con 1 referencia no hay copia
+ok   (e) tres hijos escriben la misma página compartida (101, 102, 103) y un nieto (200): cada uno ve lo suyo, el padre sigue en 55
+ok   (d) con padre, hijos y nieto fuera: pool igual (31450), 0 marcos compartidos, 13 copias COW
+ok   (c) cuota llena al copiar: cow deny why=quota, el hijo 15 muere con 270, el padre sigue en 33 y escribe sin copiar; zona en pag=0, pool igual (31450)
+ok   cow: el shell sigue
+tests/qemu_zones_test.sh build/lapageriaos.img
+ok   (a) manifiesto de 3 líneas con fs append; zone create /m/mq: zone created 1 mq defined; zone list: estado=defined mem=0/12 prog=ztest ip=-
+ok   (b) raíz: ztest escribe /zonas/mq/n, ../c y 12 rutas más dan -13 (zone fs denied/create), c da -7; n no está en la raíz global
+ok   (c) memoria: pasar mem=12 da -42 (zone quota ok) y 40 pedidos más también (hold); max=12, mem=0/12 al terminar; estado exited
+ok   (b) base=/img: /zonas/hog nace como clon (q con el mismo inodo 27, sin copiar bloques)
+ok   (c) CPU: parcpu en hog (cpu=10, cputot=30) pide 90 ticks y el kernel la detiene en 30: estado cpu-stopped, mem=0/16
+ok   (c) zone boot reanuda una zona cpu-stopped con el contador en 0 (q=y: sale sola, exited, ticks=2/30); /img/q sigue en k9 (copy-on-write)
+ok   (e) manifiesto: inexistente 31, ilegible 32, largo 33, sin '=' 34, clave desconocida 35 y repetida 36, no numérico 37 (abc, -1, lista vacía), falta name 38 y program 39
+ok   (e) límites: nombre de 9 o con '.' 40; mem 0 / cpu 0 / cputot 0 dan 42; mem 4097 / 20 cifras, cpu 21, cputot 100001 dan 43; syscall 9 o 32 da 49; ip=10.0.2 da 60 (el 48 quedó retirado, ZONAS-IP); programa con '/' 47; base inexistente 56
+ok   (e) nombre de 8 y mem=4096 (el máximo) se aceptan; otra vez: 41 nombre-duplicado; halt de una zona defined: 45
+ok   (e) sin manifiesto (lz, global) 50; programa inexistente 51; mem=1 no alcanza para armar el proceso 55 y la zona sigue defined; zone exec sobre una zona con manifiesto 59
+ok   (c) halt: zctl arranca hz (running), boot otra vez -44, halt 0 (halted, pag=0), halt otra vez -45, nada -30, global y lz -50, op 9 -22; reboot 0 y hz termina sola (exited)
+ok   (e) 8 ranuras ocupadas: 46 sin-ranuras; destroy libera la ranura y el mismo manifiesto entra
+ok   zone list: global y zonas sin manifiesto con su estado; shell vivo
+PASS: qemu_zones_test
+tests/qemu_zpersist_test.sh build/lapageriaos.img
+ok   (1) bordes: zone disk/load sin /etc/zonas (total=0, cargadas=0); unsave inexistente 68, nombre inválido 40; save de zona inexistente 30, global y zona sin manifiesto 50
+ok   (1) zone save pz: /etc/zonas/pz = lzm=1, los 8 campos, autoboot=0 y crc=2011789f (el mismo CRC que gzip), 118 bytes
+ok   (1) zone autoboot pz on reescribe el manifiesto (autoboot=1); quizas o sin palabra: 63; zone show y zone disk lo reflejan
+ok   (1) pz (zpget): leer /etc/zonas/pz -13, ../../etc/zonas -13, etc/zonas/pz -7 (dentro de su raíz), escribir /etc/zonas/pz y ../../etc/zonas -13; lee f y escribe g en su raíz; el manifiesto sigue intacto
+ok   (1) base=/etc/zonas, /etc o etc/zonas/pz: 77 base-protegida (una zona no nace con copia de los manifiestos); /etcx sigue siendo 56
+ok   (1) zone disk: E/S 69, sin cabecera 70, versión 2 71, sin línea crc 72, CRC malo 73, nombre distinto (CRC bueno) 74, syscall 23 y 24 (CRC bueno) 49, autoboot=2 79, directorio 75
+ok   (1) primer arranque listo; QEMU apagado (el fs publica cada cambio con su superbloque)
+ok   (2) al arrancar: pz y qz cargadas desde /etc/zonas, 10 manifiestos malos rechazados con su código y sin zona; pz (autoboot=1) arranca sola en segundo plano y lee f del arranque 1
+ok   (2) zone show pz/qz iguales a los del arranque 1 (cuota, procs, cpu, cputot, máscara, ip, programa, autoboot); zone list y zone ls; la raíz /zonas/pz sigue con f
+ok   (2) zone load no repite las definidas (ya=2); zone destroy qz deja el manifiesto y zone load la vuelve a cargar igual
+ok   (2) zone unsave qz borra solo el archivo (la zona sigue definida); otra vez: 68; fs rollback s1 devuelve el manifiesto
+ok   (2) pz vuelve a arrancar a mano; zone autoboot pz off; los malos se borran con zone unsave; fs scrub ok
+ok   (3) con autoboot=0 pz se carga defined y no arranca; shell vivo
+PASS: qemu_zpersist_test
+tests/qemu_zquota_test.sh build/lapageriaos.img
+ok   (1) zone dquota: zona inexistente 30, global 50, abc/1025/5x/dos valores/-1 80 dquota-invalida; sin cuota: usados=1 cuota=- (la raíz vacía es su inodo)
+ok   (1) cuota 6 con 4 usados: la zona escribe a (2 bloques) y queda justo en 6/6; a se lee bien
+ok   (1) b pasaría a 8/6: -122 (ZONE_E_DQUOTA), niega=1, un zone-deny a 6 b 6; b no existe, a intacto, fs scrub ok y el uso del disco no cambió (ni un bloque asignado)
+ok   (1) reescribir a (no crece) pasa aunque la zona esté en 6/6
+ok   (1) zone save zq: el manifiesto lleva dquota=6 (después de autoboot, dentro del CRC); zone show lo muestra
+ok   (1) manifiestos guardados: sin dquota (formato de antes) se lee; dquota=abc, 0, -, 2000: 80 dquota-invalida; clave extra o dquota repetida: 73
+ok   (1) zone create con dquota=4 la toma (zone ls); dquota=x o 0: 80; fs scrub ok; QEMU apagado
+ok   (2) al arrancar: zq vuelve con dquota=6 (zone ls, zone dquota, fs stat, zone show); old (manifiesto sin dquota) sin cuota; los 6 malos rechazados con su código
+ok   (2) tras reiniciar la cuota se sigue aplicando: b da -122, niega=1, a intacto, fs scrub ok
+ok   (2) cuota 8: b pasa (8/8) y se lee bien; c se niega; cuota 0 (sin tope): c pasa (10 bloques)
+ok   (2) zone save sin cuota: el manifiesto es byte a byte el formato de antes (sin línea dquota, crc=3743d75f); fs scrub ok
+PASS: qemu_zquota_test
+tests/qemu_smf01_test.sh build/lapageriaos.img
+ok   (0) zone policy/stat/clear: inexistente 30, global 50, política inválida 86, max inválido (65, x, -1, de más) 87, clear sin maintenance 89; por defecto never 0/3 last_exit=-
+ok   (1) on-failure 2: falla corre 3 veces (2 reinicios automáticos, last_exit=270) y f queda maintenance (zone stat, zone ls, zone list restarts=2/2); zone-state [0>1 1>2 2>3 3>2 2>3 3>2 2>6 ]
+ok   (2) maintenance: zone boot (y bg) 88; zone clear -> defined restarts=0; otra vez 89; inexistente 30; b (falla) en segundo plano se reinicia sola sin teclado y pasa a maintenance, sin fuga (zone bg fin mem=31450 antes=31450)
+ok   (3) on-failure con exit 0 (zpget y hola): exited, sin reinicio, restarts=0/2 last_exit=0
+ok   (4) always 5 + zone halt: g queda halted (halt=1, last_exit=301), ningún reinicio, zone-state [0>1 1>2 2>4 ]
+ok   (5) zone save p/f: restart=on-failure y max_restarts=2 después de autoboot (zone show); a mano: sin claves se lee, restart=sometimes 86, max_restarts=99 87, fuera de orden 73
+ok   (6) tras reiniciar QEMU: p y f con on-failure max 2, old (sin claves) con never 3; f vuelve a dar 2 reinicios y maintenance
+PASS: qemu_smf01_test
+tests/qemu_zonasvc01_test.sh build/lapageriaos.img
+ok   (f) zona de un programa (u): svc list con su único servicio, zone boot/stat/show como antes, /etc/zonas/u byte a byte (104 bytes, sin service=)
+ok   (m) zone create: program= repetido en service= (antes o después) 93, service= repetido 93, '/' o vacío 47, cuarto extra 92; m = gasta + gastb (svc list, zone show con service=gastb)
+ok   (a) zone svc add/list/del: alta al final, baja corre los siguientes
+ok   (b) códigos: inexistente 30, global 90, sin manifiesto 50, duplicado 93, cupo 92, del inexistente 94, del del único 95, inválido 47, subcomando 97
+ok   (c) zone boot m bg: gasta y gastb a la vez en m (ps pid=1 y pid=2 en zona 2, svc list running, stat proc=2 svcs=2 vivos=2, ls proc=2/3, pag=14); en marcha: add/del 91
+ok   (e) zone halt m retira gasta y gastb: bg end halted pag=0, zone bg fin mem=31450 antes=31450, fork free 31450 = 31450, ps sin procesos de m, stat proc=0 vivos=0
+ok   (q) cuotas: cputot=40 de c retira a sus 2 servicios (cpu-stopped, sin fuga); procs=1 con 2 servicios 96; segundo programa inexistente 51; mem=8 para uno solo 55: sin procesos ni marcos (31450 = 31450)
+ok   (s) primer plano: r (hola + zpget) corre los dos y termina exited; f2 (falla + fallb, on-failure 1) se reinicia una vez relanzando los dos (4 'falla va') y queda maintenance
+ok   (d) zone save m: service=gastb al final dentro del CRC (byte a byte, autoboot=1); a mano: service= repetido 93, cuatro extra 92, '/' 47, fuera de orden 73, sg bueno
+ok   (g) tras reiniciar QEMU: m arranca sola (autoboot) con gasta y gastb (svc list, ps, stat svcs=2 vivos=2, show service=gastb); u igual; sg (a mano) corre sus dos servicios; zone halt m sin fuga
+PASS: qemu_zonasvc01_test
+tests/qemu_zoneip_test.sh build/lapageriaos.img
+ok   (a) /zonas/r58 es un archivo: zone create da 58 raiz-error-fs (el fs no pudo crear el directorio raíz)
+ok   (b) ip: 10.0.2.15 (la global) 61; 0.0.0.0, 255.255.255.255, 127.0.0.1, 224.0.0.1, 10.0.2.2 (la puerta) 62; 10.0.2.256, 10.0.2, 10.0.2.16.1, 010.0.2.16, 22 bytes, vacía, letras, octeto vacío 60
+ok   (b) ip=10.0.2.16 y 10.0.2.17 aceptadas (zone list ip=...); la misma IP en otra zona 61; zona sin ip: ip=-; la global ip=10.0.2.15
+ok   (a) program es un directorio: 52 programa-ilegible; un archivo que no es AXE: 53 programa-mal-formado; base con /zonas/<nombre> ya creado: 57 raiz-existe
+ok   (c) red apagada: bind y listen de una zona con IP dan -100
+ok   (c) zona con IP: bind 0, mismo puerto -98, 10.0.2.15 y 10.0.2.17 -99, su IP explícita 1; listen 80 0, otra vez -98, 10.0.2.16:80 -99
+ok   (c) zona sin IP: bind, listen y connect dan -101 (zona sin IP), aunque la red está prendida
+ok   (c) zona con IP sin las syscalls de red en su manifiesto: -1 (negación). -1, -99, -100 y -101 son cuatro resultados distintos
+ok   (d) wa (10.0.2.16) y wb (10.0.2.17) con httpd en el 80 a la vez: 200 con sitio: zona-wa y sitio: zona-wb; 10.0.2.18 no contesta; /estado en wa 503
+ok   (e) zone halt wa desde el shell con httpd en accept: halted, pag=0; wb sigue contestando y wa no; segundo halt 45; zone boot sin bg con zonas en segundo plano da 67; exec: shell busy
+ok   (e) wa vuelve a arrancar en segundo plano y contesta; halt de wb y de wa seguidos: zone bg fin mem=31430 antes=31430, sin zone leak; el shell vuelve a arrancar zonas en primer plano
+ok   (f) pcap: ARP reply del invitado por 10.0.2.16 y 10.0.2.17 y no por 10.0.2.18; el TCP del 80 sale de 10.0.2.16 y de 10.0.2.17, nada de 10.0.2.18 ni de 10.0.2.15:80
+PASS: qemu_zoneip_test
+tests/qemu_zonanet01_test.sh build/lapageriaos.img
+ok   (a) za y zb de manifiestos sin ip=: zone ip za da ip=- local=- y zone list ip=-
+ok   (b) códigos: 30 sin nombre o zona inexistente, 85 la global, 61 la IP de la global, 62 reservadas (puerta, 0.0.0.0, difusión, loopback, multicast), 60 mal formadas, 63 argumento de más; ninguno cambió la IP
+ok   (b) zone ip za 10.0.2.21 y zb 10.0.2.22: la de za en zb 61, repetir la propia sirve, un manifiesto con 10.0.2.22 61; zone ip, zone list, zone ls y net stat (viva=0, defined)
+ok   (c) zc sin manifiesto: sin zone net ip=- local=-; con zone net local=10.0.2.15; zone ip zc 10.0.2.23: udpeco contesta por 10.0.2.23 (viva=1); zone ip zc off: vuelve a la global y 10.0.2.23 calla
+ok   (d) za y zb running con zeco en 7777: cambiar o quitar la IP de una zona en marcha da 84 (la IP no cambia); net stat viva=1
+ok   (d) el 7777 en 10.0.2.21, 10.0.2.22 y 10.0.2.15 a la vez: 10.0.2.21 lo contesta solo za (za:...), 10.0.2.22 solo zb, 10.0.2.15 llega solo al socket de la global (udp kq n=1) y a ninguna zona; 10.0.2.24 no contesta; net ip drop=0
+ok   (d) zone halt za: viva=0 y 10.0.2.21 calla (nadie más recibe lo suyo); zb sigue contestando; halt de zb; sin zone leak
+ok   (e) zone save za con ip=10.0.2.21; zone ip zb off y save con ip=-; un manifiesto guardado sin línea ip= (zv) pasa zone disk
+ok   (e) reinicio real sobre el mismo disco: za vuelve con 10.0.2.21 (zone ip, zone show; zb no la puede tomar: 61) y zeco contesta por ella; zb (ip=-) y zv (sin línea ip=) cargan sin IP; zone ip za off la limpia
+ok   (f) pcap: ARP reply por 10.0.2.21, 10.0.2.22 y 10.0.2.23, no por 10.0.2.24; za:... sale de 10.0.2.21, zb:... de 10.0.2.22, udpeco de zc de 10.0.2.23; nada de 10.0.2.15:7777 ni de 10.0.2.24
+PASS: qemu_zonanet01_test
+tests/qemu_sched_test.sh build/lapageriaos.img
+ok   (a) httpd en una zona en segundo plano contesta 200 durante 'spin 600' (el shell ocupado 6 s): spin fin ticks=600 shell=600 procs=0 cambios=2
+ok   (b) dos gasta (CPU-bound) en g1 y g2: ticks g1 46 -> 99, g2 22 -> 76; switch timer 20 -> 48
+ok   (c) cputot=400 detiene gt (en segundo plano) mientras el shell corre spin 1200: cpu-stopped en la línea 133, entre spin begin (131) y spin fin (137)
+ok   (d) tabla llena: fork -41 con 7 hijos (NPROC=8), -43 con procs=3; syscall 32: -1 en una zona, -66 en la global; zone boot bg 66, zone boot 67; procs=9 43 y procs=0 42; wait libera una ranura y fork vuelve a andar
+ok   (e) exec wblk: con el hijo dormido en recv y nadie más listo, wait(-1) duerme y despierta con pid=28 y rdx=42; bordes -60, -65 (0 y -5), -62, -63, -61, cada uno con rdx=-1
+ok   (e) wblk en una zona en segundo plano (ranuras 4 y 5, con cuatro gasta corriendo): el padre duerme en wait y el shell contesta 'ticks' (línea 414, entre 412 y 417); despierta con 42
+ok   (f) cierre: zone bg fin mem=31430 antes=31430, sin zone leak ni procesos muertos por un fallo
+PASS: qemu_sched_test
+tests/qemu_shellpreempt_test.sh build/lapageriaos.img
+ok   (a) httpd en una zona en segundo plano contesta 200 a 3 curl (rc: 0 0 0) durante 'rep 250' de fs bigr/ls/cat, zone list, ps y disk rd: 3 respuestas entre rep begin y rep fin; rep fin n=250 ticks=5014 cambios=3 parks=3
+ok   (b) dos fsw (300 rondas de escribir y releer 3 archivos) y el shell (rep 150 de fs write/cat/bigr) a la vez: mal=0, archivos byte a byte, fs scrub ok; parks fs 3 -> 300, muertos=4
+ok   (c) regs en segundo plano con el candado de zonas del shell: [lock run zone ticks=150 espera=1 pendientes=0]; t28 t0 w31 t32 con rbx rsi r10 r8 r9 rdi en 0, w31 (-62, -1); parks zone 0 -> 1
+ok   (d) cputot=300 detiene gt mientras el shell corre 'rep 400' de comandos: cpu-stopped en la línea 4392, entre rep begin (2911) y rep fin (5900)
+ok   (e1) cputot con el candado de zonas tomado: [lock hold zone ticks=600 espera=0 pendientes=1], retiro después de soltarlo (línea 5929 > 5927) con ticks=150/150
+ok   (e2) fallo de anillo 3 con el candado de zonas tomado: [lock run zone ticks=300 espera=0 pendientes=1], 'user killed ... vec=14' en la línea 5954, después de soltarlo (5952)
+ok   (e3) zone halt con el proceso esperando el candado del fs: [lock hold fs ticks=200 espera=1 pendientes=0], halted pag=0, esperas-muertas 0 -> 1, fs scrub ok
+ok   (e4) errores: candado inexistente (1), ticks (2), run sin comando (3), usage, rep anidado o vacío, comando no permitido: líneas distintas; fs diff y fs stat con bg, fs snap del no
+ok   (f) cierre: zone bg fin mem=31430 antes=31430, sin zone leak; candados libres, bug=0, viejos=0; solo falla murió por un fallo
+PASS: qemu_shellpreempt_test
+tests/qemu_red04_test.sh build/lapageriaos.img
+ok   preparación: net up; net ping y net arp sin zonas: ok; lock hold xx: 1 candado-desconocido; lock foo: usage con net; trazas net-tx y net-rx prendidas
+ok   (a) con wa y wb en segundo plano y 60 páginas del host a la vez: net ping, net arp, net/udp/tcp stat, udp plant y rep 20 de ping;arp;stat sin shell busy ni fail (rep fin n=20 ticks=30 cambios=4 parks=4); 60 páginas (ok=60 rst-tabla-llena=0), ninguna de otra zona ni colgada
+ok   (b) siguen exclusivos con zonas en segundo plano: net, net up, net down, net hold, udp test, tcp test, tcp fault (y una suborden desconocida): shell busy; el chip sigue prendido
+ok   (c) lock hold net 150 con páginas pedidas: [lock hold net ticks=150 espera=2 pendientes=0], [lock hold fin net parks=2]; las páginas pedidas durante el hold llegan (ok=29 rst-tabla-llena=0), ninguna colgada; parks net 4 -> 6; todo libre, bug=0, viejos=0, desorden=0
+ok   (d) lock hold net 200 zone halt wa con su httpd esperando LK_NET: [lock hold net ticks=200 espera=1 pendientes=0], halted pag=0, esperas-muertas 0 -> 1; LK_NET libre, bug=0, viejos=0; wb sigue y wa no
+ok   (e) lock run net 100 zone boot zr bg: [lock run net ticks=100 espera=1 pendientes=0], [lock run fin net parks=1]; zred sigue al soltarlo (b0 después de fin), su IP 10.0.2.19: b0 0, b1 -98, b2 b3 -99 (la global y la de wb), l0 0 (el 80 de su IP), l2 -99 (el 80 de wa); estado=exited pag=0
+ok   (f) cierre: zone bg fin mem=31430 antes=31430, sin zone leak ni fallos; lock fs=libre zone=libre net=libre con=libre parks fs=1 zone=0 net=8 con=0 muertos=2 esperas-muertas=1 viejos=0 bug=0 desorden=0 pausas=44 diferidos=0 cmd=6 cede=7 espera=0; [net live arp 22 arpok 22 ping 22 pingok 22]; trace net-tx=645 (>= 643) net-rx=645; el shell vuelve a arrancar zonas en primer plano
+ok   (f) pcap: eco ICMP 10.0.2.15 <-> 10.0.2.2; el TCP del 80 sale de 10.0.2.16 y 10.0.2.17, nada de 10.0.2.15:80 ni de 10.0.2.19
+PASS: qemu_red04_test
+tests/qemu_obs02_test.sh build/lapageriaos.img
+ok   A. history clear vacía; echo/version/uptime/uptime(repetida)/history numerados en orden, sin duplicado consecutivo
+ok   B1. up + ret vuelve a correr 'history' (el comando anterior) y no lo guarda dos veces
+ok   B2. up up corre uptime; 20 x up se queda en la más vieja (echo primero); up up up down corre la de al lado (uptime)
+ok   B3. up down y 'echo nada' + down dejan la línea vacía (no corre ni se guarda); historial exacto
+ok   B4. kbd_lost 0; el anillo guarda 16 entradas y pisa las más viejas (echo r6 .. echo r20, history)
+ok   C. history foo (1), history clear x (2, sin vaciar), top x, uptime x: cada error con su línea
+ok   D. top sin zonas: encabezado (marcos=31452/31456), zona global, sin procesos
+ok   E1. top con g1 en segundo plano: zonas=2 activas=1 procesos=1, g1 running 1 proc pag/16 dquota 50, pid 1 ticks 48 -> 89, marcos 31452/31456 -> 31443/31456
+ok   E2. history, up + ret y rep 30 top;history;ps con g1 corriendo, sin shell busy ni deadlock; lock libre, bug=0 viejos=0 desorden=0
+ok   E3. zone halt g1: pag=0; top halted, procesos=0
+ok   qemu_obs02_test
+tests/qemu_red05_test.sh build/lapageriaos.img
+ok   (a) udp test y tcp test con las referencias (fork_dup, close parcial, tope FORK_E_SOCK, release); net socks en cero, max=6
+ok   (b) rsrv accept()+fork(): 3 clientes seguidos y 3 a la vez (contestados en orden inverso con los otros hijos vivos); padre close=0 recv=-9, hijo close=0 accept=-9, cada hijo contesta y cierra, códigos 1..6; relisten=0; net socks sin fugas (dup=12 unref=12)
+ok   (c) rudp: el hijo cierra y el padre sigue recibiendo y contestando; el padre cierra primero (bind -98) y el hijo sigue; libre (rebind=0) solo cuando cierran los dos
+ok   (d) rciclo: 24 fork con UDP+TCP abiertos (close, salida, #PF, exec), cada ciclo reabre los puertos con fd 0; 4+4 fd; tope: fork -45 deshace la referencia ya sumada (rollback=0); net socks sin fugas, forkfail=1
+ok   (e) rzona en zr (10.0.2.25): accept()+fork() en la zona, el hijo hereda zona e IP (global -99, bind 0), contesta por la conexión heredada; el 7350 de la global no contesta; sin fugas
+ok   (f) rsalta: el hijo en zr con el socket de la global: recv -99, send -99, lo que llega se descarta (drop +3); el padre recibe después lo nuevo y no lo descartado; sin fugas
+ok   (g) captura: las respuestas del 7350 (zr) salen de 10.0.2.25 y desde 10.0.2.15:7350 solo un RST; los del 7300 y el 7360 de 10.0.2.15
+ok   qemu_red05_test: sockets heredados en fork con conteo de referencias
+/Library/Developer/CommandLineTools/usr/bin/make uefi-pe-test
+bash tests/uefi_pe_test.sh build/uefi/esp/EFI/BOOT/BOOTX64.EFI build/uefi/loader.bin build/uefi/loader.asm
+ok   sección .text rva=0x1000 vsize=7368 raw=7680 @0x200
+ok   sección .reloc rva=0x3000 vsize=12 raw=512 @0x2000
+ok   PE32+ x86-64, subsistema 10, entry 0x1000, 8704 bytes
+ok   el stub no tiene globales ni operandos absolutos
+ok   uefi_pe_test
+bash tests/qemu_uefi_test.sh build/uefi/esp
+ok   OVMF cargó el cargador de Copihue (BOOTX64.EFI)
+ok   kernel.bin leído de la ESP: 1152964 bytes (el mismo tamaño que en el anfitrión)
+ok   kernel en físico 0x400000 y páginas bajas 0x1000-0x9ffff reservadas al firmware
+ok   GetMemoryMap + ExitBootServices (uefi: memmap entries=0x00000065 uefi: e820 entries=0x00000010 )
+ok   el kernel arrancó: banner LapageriaOS 0.8 (x86-64) por COM1
+ok   pmm.lap leyó el mapa convertido: e820 n=16 pmm free=31240 base=0x0000000000100000 end=0x0000000008000000 
+       e820[0] type=1 base=0x0000000000000000 len=0x00000000000a0000 acpi=1
+       e820[1] type=1 base=0x0000000000100000 len=0x0000000000700000 acpi=1
+       e820[2] type=2 base=0x0000000000800000 len=0x0000000000008000 acpi=1
+       e820[3] type=1 base=0x0000000000808000 len=0x0000000000003000 acpi=1
+       e820[4] type=2 base=0x000000000080b000 len=0x0000000000001000 acpi=1
+       e820[5] type=1 base=0x000000000080c000 len=0x0000000000005000 acpi=1
+       e820[6] type=2 base=0x0000000000811000 len=0x00000000000ef000 acpi=1
+       e820[7] type=1 base=0x0000000000900000 len=0x000000000e142000 acpi=1
+       e820[8] type=2 base=0x000000000ea42000 len=0x00000000000c1000 acpi=1
+       e820[9] type=1 base=0x000000000eb03000 len=0x00000000009ea000 acpi=1
+       e820[10] type=2 base=0x000000000f4ed000 len=0x0000000000312000 acpi=1
+       e820[11] type=1 base=0x000000000f7ff000 len=0x00000000006b1000 acpi=1
+       e820[12] type=2 base=0x000000000feb0000 len=0x0000000000006000 acpi=1
+       e820[13] type=1 base=0x000000000feb6000 len=0x000000000003e000 acpi=1
+       e820[14] type=2 base=0x000000000fef4000 len=0x000000000010c000 acpi=1
+       e820[15] type=2 base=0x00000000e0000000 len=0x0000000010000000 acpi=1
+ok   el PIT del kernel corre (interrupciones bajo las tablas de páginas armadas por el cargador)
+ok   shell interactivo: echo uefi-ok por PS/2 contestado
+ok   sin kernel.bin: uefi: FAIL step=0x00000004 status=0x800000000000000e, apaga y no finge un arranque
+ok   uefi: kernel.bin empty / uefi: FAIL step=0x00000008 status=0x00000000, apaga, sin salto ni banner
+ok   uefi: kernel.bin too large, max=0x00400000 / uefi: FAIL step=0x00000008 status=0x00400001, apaga, sin salto ni banner
+ok   kernel.bin de 4194304 bytes (el tope): se lee entero, salta y RIP está en la carga
+ok   qemu_uefi_test
+bash tests/qemu_uefi_blk_test.sh build/uefi/esp
+ok   bajo UEFI (q35, sin IDE) blk elige AHCI solo: sectors=2048
+ok   disk bajo UEFI: ahci ok, blk ok, blk corrupt detected
+ok   fs format, mkdir, write, cat y scrub bajo UEFI sobre el SATA (scrub ok bloques=8)
+ok   el anfitrión ve AFS1 en el LBA 4 y ABLK en el LBA 5 del archivo SATA
+ok   sin disco SATA: blk fail 3, ata fail 3, fs fail 3 y el shell sigue
+ok   qemu_uefi_blk_test
+tests/qemu_cpu_test.sh build/lapageriaos.img
+ok   zone cpu: n de 0 a 20 en una zona normal; 21, letras, zona inexistente, global y sin nombre dan zone fail 11
+ok   control sin cuotas: cont za=40 zb=40 (parejo), thr 0 y 0, los dos terminan
+ok   cuota 2/20 en za, zb sin límite: cont za=8 zb=60 (za*4 <= zb), tot za=10 zb=60, thr za=5 zb=0; los dos terminan sin fuga
+ok   tope duro 5/20 con za sola: tot=40 solo=35 idle=104 en 8 ventanas (tot <= 5*ventanas), thr=8; termina sin fuga
+ok   zone ls: cuota y uso de CPU por zona (za cpu=5/20 tot=40, zb cpu=0/20 tot=0), iguales a zone cpu
+ok   tope de lecturas: n9 sale solo por tope y deja 0 en r1, sin esperar el plazo
+ok   zonas sin procesos ni páginas al terminar, shell vivo
+PASS: qemu_cpu_test
+tests/qemu_cpu_test.sh build/lapageriaos.img "-icount shift=4"
+ok   zone cpu: n de 0 a 20 en una zona normal; 21, letras, zona inexistente, global y sin nombre dan zone fail 11
+ok   control sin cuotas: cont za=40 zb=40 (parejo), thr 0 y 0, los dos terminan
+ok   cuota 2/20 en za, zb sin límite: cont za=8 zb=60 (za*4 <= zb), tot za=10 zb=60, thr za=5 zb=0; los dos terminan sin fuga
+ok   tope duro 5/20 con za sola: tot=40 solo=35 idle=103 en 8 ventanas (tot <= 5*ventanas), thr=8; termina sin fuga
+ok   zone ls: cuota y uso de CPU por zona (za cpu=5/20 tot=40, zb cpu=0/20 tot=1), iguales a zone cpu
+ok   tope de lecturas: n9 sale solo por tope y deja 0 en r1, sin esperar el plazo
+ok   zonas sin procesos ni páginas al terminar, shell vivo
+PASS: qemu_cpu_test
+COPIHUE=/Users/admin/lapageriaos-work/pin50/build/copihue/copihue tests/stage2_big_test.sh build
+ok   stage2 big: 8192 sectores (tope) cargados a 0x400000, el kernel real arranca y los últimos 1835008 bytes (28 trozos de 64 KiB) coinciden
+ok   stage2 big: 8192 sectores (tope) de una carga de alto copiados a 0x400000, los 64 trozos de 64 KiB coinciden y RIP está en la carga
+ok   stage2 marcador 1: se acepta, copia un sector y salta a la carga
+ok   stage2 marcador 0: 'Kernel empty!' en VGA, la etapa 2 se detiene (EIP=00008aa1), sin prompt ni hh on
+ok   stage2 marcador 8193: 'Kernel size!' en VGA, la etapa 2 se detiene (EIP=00008ab6), sin prompt ni hh on
+ok   stage2 marcador 65535: 'Kernel size!' en VGA, la etapa 2 se detiene (EIP=00008ab6), sin prompt ni hh on
+COPIHUE=/Users/admin/lapageriaos-work/pin50/build/copihue/copihue tests/qemu_bigkernel_test.sh build 4
+ok   kernel grande armado: relleno 1781 KiB, kernel.bin 2976708 bytes (5814 sectores), .bss 1141368, fin de imagen 0x7eda78 (tope 0x800000)
+ok   BIOS: kernel grande en el prompt, hh on, nx audit wx=0 huge=0 leaves=2007, bss 0x806d7000..0x807eda78, pmm edge (image, image-end) y vm map ok
+ok   BIOS: los 879556 bytes de kernel.bin por encima de 2 MiB (físico 0x600000..0x6d6bc4) están en memoria
+ok   UEFI: kernel grande en el prompt, hh on, nx audit wx=0 huge=0 leaves=2008, bss 0x806d7000..0x807eda78, pmm edge (image, image-end) y vm map ok
+ok   qemu_bigkernel_test
