@@ -1,0 +1,200 @@
+// rsrv: servidor TCP clásico de UNIX con accept() + fork() (RED-05). Se
+// compila con
+//
+//   copihue --flat 0x400000 --axe2 --sizes -o rsrv.axe rsrv.lap
+//
+// `net plant` lo escribe en el disco y tests/qemu_red05_test.sh lo corre con
+// `exec rsrv`. Escucha en el 7300 (IP de su zona) y atiende 6 clientes: por
+// cada uno hace accept y fork. El hijo hereda los dos fd (el escuchador y la
+// conexión), cierra el escuchador (el padre sigue escuchando), lee una línea,
+// contesta `r05 k=<k> <línea>` y cierra la conexión. El padre cierra su
+// referencia a la conexión (el hijo la sigue usando) y vuelve a accept. Al
+// final recoge a los hijos, cierra el escuchador y vuelve a escuchar en el
+// mismo puerto (no quedó nada abierto). Una línea por hecho:
+//
+//   rsrv listen=<fd>
+//   rsrv padre k=<k> pid=<pid hijo> close=<0> recv=<-9>
+//   rsrv hijo k=<k> close=<0> accept=<-9>   (el escuchador ya no es suyo)
+//   rsrv hijo k=<k> n=<bytes leídos> tx=<bytes enviados> close=<0>
+//   rsrv reap pid=<pid> code=<k>
+//   rsrv relisten=<fd> done=<clientes>
+//
+// Cada hijo sale con el código k (1..6). E/S en la página 0x410000 (AXE2):
+// lo recibido en + 0x100 y la respuesta en + 0x600.
+
+const NCLI = 6;
+const PORT = 7300;
+
+naked fn emit(c: i64) {
+    rax = 1;
+    syscall();
+}
+
+fn say(s: *u8) {
+    let i: i64 = 0;
+    while ((s[i] & 255) != 0) {
+        emit(s[i] & 255);
+        i = i + 1;
+    }
+}
+
+fn put_num(n: i64) {
+    let x: i64 = n;
+    if (x < 0) {
+        emit('-');
+        x = 0 - x;
+    }
+    if (x == 0) {
+        emit('0');
+        return;
+    }
+    let d: [u8; 24];
+    let k: i64 = 0;
+    while (x > 0 && k < 24) {
+        let q: i64 = x / 10;
+        d[k] = (48 + x - q * 10) as u8;
+        x = q;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        emit(d[k]);
+    }
+}
+
+fn kv(k: *u8, v: i64) {
+    say(k);
+    put_num(v);
+}
+
+fn b(a: i64) -> i64 {
+    let v: i64 = (*((a) as *u8)) as i64;
+    return v & 255;
+}
+
+fn setb(a: i64, v: i64) {
+    *((a) as *u8) = v as u8;
+}
+
+// Recoge hijos. flags 1: solo los que ya salieron; 0: espera a todos.
+fn reap(flags: i64) -> i64 {
+    let n: i64 = 0;
+    while (1) {
+        let (w, code) = syscall2(31, 0 - 1, flags);
+        if (w <= 0) { break; }
+        say("rsrv reap");
+        kv(" pid=", w);
+        kv(" code=", code);
+        emit(10);
+        n = n + 1;
+    }
+    return n;
+}
+
+// El hijo: lee hasta un salto de línea (o 200 bytes), contesta y cierra.
+fn serve(cfd: i64, k: i64) {
+    let n: i64 = 0;
+    while (n < 200) {
+        let r: i64 = syscall(21, cfd, 0x410100 + n, 200 - n, 1000);
+        if (r <= 0) { break; }
+        n = n + r;
+        if (b(0x410100 + n - 1) == 10) { break; }
+    }
+    // r05 k=<k> <línea>
+    let m: i64 = 0;
+    setb(0x410600, 'r');
+    setb(0x410601, '0');
+    setb(0x410602, '5');
+    setb(0x410603, ' ');
+    setb(0x410604, 'k');
+    setb(0x410605, '=');
+    setb(0x410606, 48 + k);
+    setb(0x410607, ' ');
+    m = 8;
+    let j: i64 = 0;
+    while (j < n) {
+        setb(0x410600 + m, b(0x410100 + j));
+        m = m + 1;
+        j = j + 1;
+    }
+    let sent: i64 = 0;
+    while (sent < m) {
+        let s: i64 = syscall(20, cfd, 0x410600 + sent, m - sent, 500);
+        if (s <= 0) {
+            sent = s;
+            break;
+        }
+        sent = sent + s;
+    }
+    let c: i64 = syscall(22, cfd);
+    say("rsrv hijo");
+    kv(" k=", k);
+    kv(" n=", n);
+    kv(" tx=", sent);
+    kv(" close=", c);
+    emit(10);
+}
+
+fn rsrv_main() {
+    let lfd: i64 = syscall(17, PORT);
+    kv("rsrv listen=", lfd);
+    emit(10);
+    if (lfd < 0) { return; }
+    let k: i64 = 1;
+    let done: i64 = 0;
+    while (k <= NCLI) {
+        let cfd: i64 = syscall(18, lfd, 6000);
+        if (cfd < 0) {
+            kv("rsrv accept=", cfd);
+            emit(10);
+            break;
+        }
+        let pid: i64 = syscall(29);
+        if (pid == 0) {
+            // Hijo: el escuchador heredado se cierra; ya no es suyo.
+            let c0: i64 = syscall(22, lfd);
+            let a0: i64 = syscall(18, lfd, 0);
+            say("rsrv hijo");
+            kv(" k=", k);
+            kv(" close=", c0);
+            kv(" accept=", a0);
+            emit(10);
+            serve(cfd, k);
+            syscall(5, k);
+        }
+        if (pid < 0) {
+            kv("rsrv fork=", pid);
+            emit(10);
+            syscall(22, cfd);
+            break;
+        }
+        // Padre: suelta su referencia a la conexión; el hijo la atiende.
+        let c1: i64 = syscall(22, cfd);
+        let r1: i64 = syscall(21, cfd, 0x410100, 16, 0);
+        say("rsrv padre");
+        kv(" k=", k);
+        kv(" pid=", pid);
+        kv(" close=", c1);
+        kv(" recv=", r1);
+        emit(10);
+        done = done + 1;
+        reap(1);
+        k = k + 1;
+    }
+    reap(0);
+    let c2: i64 = syscall(22, lfd);
+    let l2: i64 = syscall(17, PORT);
+    if (l2 >= 0) { syscall(22, l2); }
+    kv("rsrv close=", c2);
+    kv(" relisten=", l2);
+    kv(" done=", done);
+    emit(10);
+}
+
+naked fn _start() {
+    rsrv_main();
+    rax = 5;
+    rdi = 0;
+    syscall();
+    hlt();
+}

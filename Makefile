@@ -688,6 +688,48 @@ $(DAG_IMG): src/user/dag.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $
 	scripts/mkaxe.sh -a $(DAG_AXE) $@ dag_fill
 
 # Agrupa todas las imágenes de usuario (*_img.lap) en un único archivo para
+# RED-05: sockets heredados en fork con conteo de referencias. rsrv (servidor
+# TCP con accept + fork), rudp (un socket UDP en padre e hijo), rciclo (ciclos
+# de fork, close, salida, fallo y exec sin fugas; el tope SOCK_REFMAX), rzona
+# (accept + fork dentro de una zona con IP exclusiva) y rsalta (un socket
+# heredado no cruza de zona). AXE2 del compilador; `net plant` los escribe y
+# tests/qemu_red05_test.sh los corre.
+RSRV_AXE = $(BUILD_DIR)/rsrv.axe
+RSRV_IMG = $(BUILD_DIR)/rsrv_img.lap
+RUDP_AXE = $(BUILD_DIR)/rudp.axe
+RUDP_IMG = $(BUILD_DIR)/rudp_img.lap
+RCICLO_AXE = $(BUILD_DIR)/rciclo.axe
+RCICLO_IMG = $(BUILD_DIR)/rciclo_img.lap
+RZONA_AXE = $(BUILD_DIR)/rzona.axe
+RZONA_IMG = $(BUILD_DIR)/rzona_img.lap
+RSALTA_AXE = $(BUILD_DIR)/rsalta.axe
+RSALTA_IMG = $(BUILD_DIR)/rsalta_img.lap
+
+$(RSRV_IMG): src/user/rsrv.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(RSRV_AXE) src/user/rsrv.lap > $(BUILD_DIR)/rsrv.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/rsrv.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(RSRV_AXE) $@ rsrv_fill
+
+$(RUDP_IMG): src/user/rudp.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(RUDP_AXE) src/user/rudp.lap > $(BUILD_DIR)/rudp.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/rudp.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(RUDP_AXE) $@ rudp_fill
+
+$(RCICLO_IMG): src/user/rciclo.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(RCICLO_AXE) src/user/rciclo.lap > $(BUILD_DIR)/rciclo.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/rciclo.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(RCICLO_AXE) $@ rciclo_fill
+
+$(RZONA_IMG): src/user/rzona.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(RZONA_AXE) src/user/rzona.lap > $(BUILD_DIR)/rzona.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/rzona.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(RZONA_AXE) $@ rzona_fill
+
+$(RSALTA_IMG): src/user/rsalta.lap scripts/mkaxe.sh scripts/chksizes.sh $(COPIHUE) | $(BUILD_DIR)
+	$(abspath $(COPIHUE)) --flat 0x400000 --axe2 --sizes -o $(RSALTA_AXE) src/user/rsalta.lap > $(BUILD_DIR)/rsalta.sizes
+	scripts/chksizes.sh $(BUILD_DIR)/rsalta.sizes entry=0x400000
+	scripts/mkaxe.sh -a $(RSALTA_AXE) $@ rsalta_fill
+
 # que kernel.lap se mantenga muy por debajo del tope de 64 fuentes de Copihue.
 USER_IMG_SRCS = \
 	$(EXEC_IMG) $(GRANDE_IMG) $(PAG2_IMG) $(ATK2_IMG) $(CAL_IMG) $(CHK_IMG) \
@@ -696,7 +738,7 @@ USER_IMG_SRCS = \
 	$(ZONE_IMG) $(ATK_IMG) $(PAR_IMG) $(PARCPU_IMG) $(ZCTL_IMG) $(ZRED_IMG) $(ZECO_IMG) \
 	$(ZPGET_IMG) $(UDPECO_IMG) $(UDPDOS_IMG) $(UDPWAIT_IMG) $(TCPECO_IMG) $(TCPCLI_IMG) \
 	$(TCPMULTI_IMG) $(TCPHOG_IMG) $(TCPSND_IMG) $(HTTPD_IMG) $(TRAZA_IMG) $(DTZ_IMG) \
-	$(DAG_IMG)
+	$(DAG_IMG) $(RSRV_IMG) $(RUDP_IMG) $(RCICLO_IMG) $(RZONA_IMG) $(RSALTA_IMG)
 
 $(USER_IMGS): $(USER_IMG_SRCS) | $(BUILD_DIR)
 	cat $(USER_IMG_SRCS) > $@.tmp && mv $@.tmp $@

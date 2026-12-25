@@ -627,6 +627,8 @@ fn bg_cmd_ok() -> i64 {
     if (cmd_is("net")) {
         if (fs_scan(3, fs_sub) < 0) { return 0; }
         if (fs_is("stat") || fs_is("ping") || fs_is("arp")) { return 1; }
+        // RED-05: `net socks` solo lee (LK_NET); `net plant` escribe en el fs (LK_FS).
+        if (fs_is("socks") || fs_is("plant")) { return 1; }
         return 0;
     }
     if (cmd_is("udp") || cmd_is("tcp")) {
@@ -657,7 +659,10 @@ fn cmd_locks() -> i64 {
     if (cmd_is("disk")) { return LKB_FS; }
     if (cmd_is("ps")) { return LKB_ZONE; }
     if (cmd_is("top")) { return LKB_ZONE; }
-    if (cmd_is("net")) { return LKB_NET; }
+    if (cmd_is("net")) {
+        if (fs_scan(3, fs_sub) >= 0 && fs_is("plant")) { return LKB_FS; }
+        return LKB_NET;
+    }
     if (cmd_is("udp") || cmd_is("tcp")) {
         if (fs_scan(3, fs_sub) >= 0 && fs_is("plant")) { return LKB_FS; }
         return LKB_NET;

@@ -36,6 +36,10 @@ const FORK_E_NPROC = -43;
 // fork: el mapa del hijo falló por otra cosa que memoria (no debería pasar:
 // el hijo tiene las mismas tablas y páginas que el padre).
 const FORK_E_MAP = -44;
+// fork (RED-05): un socket UDP o TCP del padre ya tiene SOCK_REFMAX
+// referencias (net.lap) y el hijo no puede heredarlo. fork deshace lo que había
+// sumado: ningún socket queda con una referencia de más ni el hijo con un fd.
+const FORK_E_SOCK = -45;
 
 // exec: el archivo no está.
 const EXEC_E_NOENT = -50;
@@ -345,8 +349,18 @@ fn fork_space(pp: i64, ci: i64) -> i64 {
 // Syscall 29. El hijo es una copia del padre: las mismas páginas de usuario
 // (COW-01: compartidas con copia en escritura, fork_page), la misma zona,
 // las mismas regiones (proc_io, proc_uva, ...) y la salida por líneas si el
-// padre la tiene. No hereda sockets. Arranca en la instrucción que sigue al
-// `syscall`, con la misma pila y rbp, y rax = 0.
+// padre la tiene. Arranca en la instrucción que sigue al `syscall`, con la
+// misma pila y rbp, y rax = 0.
+//
+// RED-05: hereda los sockets. Cada fd UDP y TCP del padre (también un
+// escuchador y una conexión aceptada o conectada) queda en el hijo con el mismo
+// número, apuntando al mismo socket, que suma una referencia (udp_fork_dup,
+// tcp_fork_dup). La zona es la del padre, así que la IP de los sockets es la de
+// la zona del hijo. Se suman después de las tablas y antes de compartir las
+// páginas: si algo falla de ahí en adelante (FORK_E_SOCK, sin memoria, cuota),
+// release_proc del hijo cierra sus fd, que solo quita esas referencias. exec
+// (sys_exec) no toca los fd: un socket sigue abierto con la imagen nueva hasta
+// que el proceso lo cierra o termina.
 fn sys_fork() -> i64 {
     if (sched_on == 0) { return SYS_E_CTX; }
     let pp = cur_i;
@@ -381,6 +395,10 @@ fn sys_fork() -> i64 {
     charge_zone = z;
     let r = 0;
     if (proc_tables(ci) == 0) { r = fork_pmm_err(); }
+    // RED-05: los sockets del padre, con una referencia más cada uno.
+    if (r == 0) { r = udp_fork_dup(pp, ci); }
+    if (r == 0) { r = tcp_fork_dup(pp, ci); }
+    if (r == FORK_E_SOCK) { sock_forkfail = sock_forkfail + 1; }
     if (r == 0) {
         fork_root = proc_pml4[pp];
         r = fork_space(pp, ci);
@@ -397,6 +415,7 @@ fn sys_fork() -> i64 {
     forge(ci, uctx_rip, uctx_rsp, uctx_rfl | 0x202);
     let fr: *u64 = proc_ksp[ci] as *u64;
     fr[10] = urbp;
+    sock_dup_n = sock_dup_n + sock_nfd(ci);
     proc_state[ci] = 1;
     return proc_pid[ci];
 }
