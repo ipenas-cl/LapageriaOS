@@ -1,0 +1,63 @@
+# tests/qemu_http03_test.sh contra la base 8707278 (imagen compilada en el worktree temporal /tmp/http03-base con build/copihue/copihue, Copihue v0.45.44, borrado después)
+# resultado: exit=1 (el segundo cliente queda detrás del cliente lento: curl --max-time 2 vence, rc=28)
+FAIL: GET /: curl no terminó en 2 s (rc=28)
+--- serial ---
+LapageriaOS 0.8 (x86-64)
+Kernel in Copihue: VGA/COM1, IDT, PIT 100 Hz, PS/2, sched.
+Type 'help' for commands.
+pmm free=31456 base=0x0000000000100000 end=0x0000000007fe0000
+gdt load
+gdt ok
+nx efer on
+nx wp on
+hh on text=0xffffffff80400000
+timer: ticks=100
+timer: ticks=200
+lapageria> fs format
+fs format ok
+lapageria> fs mkdir /www
+fs mkdir ok
+lapageria> fs write /www/index.html <h1>hola desde www http03</h1>
+fs write ok
+lapageria> fs write /www/hola.txt hola mundo desde www
+fs write ok
+lapageria> fs mkdir /www/sub
+fs mkdir ok
+lapageria> fs write /www/sub/a.txt sub a
+fs write ok
+lapageria> fs mkdir /etc
+fs mkdir ok
+lapageria> fs mkdir /m
+fs mkdir ok
+lapageria> fs write /etc/zonas secretoetc
+fs write ok
+lapageria> tcp plant
+tcp plant ok
+lapageria> net up
+net up ok
+lapageria> fork plant
+fork plant ok
+lapageria> exec fwait
+run begin
+getpid 1
+fwait getpid=1 rdx=0
+fwait nochild=-60 rdx=-1
+fwait noent=-62 rdx=-1
+fwait notchild=-63 rdx=-1
+fwait arg=-65 rdx=-1
+fwait alive=-61 rdx=-1
+exit pid=9 freed=7
+fwait got=9 rdx=7
+fwait child=9
+fwait after=-60 rdx=-1
+exit pid=1 freed=7
+run end
+exec ok
+lapageria> ps
+ps switch timer=1 shell=0 yield=1 q=2 nproc=8
+lapageria> fork cow
+fork cow free=31430 shared=0 forked=3 copies=1 reuse=1 denied=0
+lapageria> exec httpd
+run begin
+httpd listen 80
+httpd 200 GET /estado

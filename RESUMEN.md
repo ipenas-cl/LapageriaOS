@@ -100,6 +100,136 @@ temporización que ya aparecía en la base de SMF-01. Sola pasó 3 de 3 (9
 | `.bss` | 1140456 B en `0x4fd000` | 1141240 B en `0x4fe000` |
 | fin de imagen | `0x6136e8` | `0x6149f8` (tope `0x800000`) |
 
+# HTTP-03: httpd concurrente con accept() + fork()
+
+Rama `http-03`, desde `8707278` (main, PR 97: RED-05). Sin push ni PR. Pin de
+Copihue sin cambios (v0.45.44). Detalle en `docs/red.md`, «HTTP-03: httpd
+concurrente con `accept()` + `fork()`».
+
+## Paso 0: cómo estaba en `8707278`
+
+- **httpd** (`src/user/httpd.lap`): un solo proceso, `accept(lfd, 6000)` y
+  `serve(c)` en línea; una conexión a la vez. Un cliente que no termina la
+  petición retiene al servidor hasta 5 s por cada `recv` (`RTMO`), y las demás
+  conexiones esperan en la cola del escuchador.
+- **fork** (29, `fork.lap`): COW-01; RED-05: el hijo hereda los fd UDP y TCP
+  con +1 referencia; tope `SOCK_REFMAX` = 6 por socket (-45 y reversión).
+  Errores -40 sin memoria, -41 tabla llena (`NPROC` = 8), -42 cuota de
+  páginas, -43 tope de procesos de la zona, -45 tope de referencias.
+- **wait** (31): `wait(pid, flags)` → `(pid, código)`; `flags & 1` no bloquea
+  (-61 `WAIT_E_ALIVE` con hijos vivos, -60 `WAIT_E_NOCHILD` sin hijos). Un
+  hijo que sale deja sus páginas en `exit` (`release_proc`) y queda zombi
+  (solo la ranura) hasta que el padre lo recoge.
+- **TCP** (`tcp.lap`): 8 TCB en total, 4 fd por proceso; `close` (22) quita una
+  referencia y solo la última cierra de verdad (FIN o RST).
+- **Zonas** (`zone.lap`, `zman.lap`): `zone create` no da la 29 ni la 31
+  (`zone fork` las agrega); un manifiesto puede pedirlas (`zm_sys_allowed`).
+  Todas las pruebas viejas con httpd en una zona usan manifiestos sin `29,31`.
+- **Salida de anillo 3** (`usermode.lap`, `uline_putc`): por líneas, por
+  proceso, sin mezclarse.
+- **`net socks`** en un arranque limpio daba `tcp ... bad=8`: `tc_own` de la
+  `.bss` en 0 hasta el primer `tcp_reset`.
+
+## Qué se hizo
+
+1. **accept() + fork()** en `httpd.lap`: tras `accept`, `fork`; el hijo cierra
+   el escuchador heredado, atiende la petición con el mismo `serve`, cierra la
+   conexión y sale con 0 (contestó) o 1 (sin petición); el padre cierra su
+   referencia y vuelve a `accept`.
+2. **Cosecha sin bloquear**: `yield` + `wait(-1, 1)` antes de cada fork con
+   hijos vivos; `accept` con plazos de 100 ticks mientras haya hijos; al
+   salir, `wait(-1, 0)` hasta que no quede ninguno.
+3. **Tope de 4 hijos vivos**, bajo `SOCK_REFMAX` (1 + 4 = 5 referencias al
+   escuchador), `NPROC` (1 + 4 ranuras) y los 8 TCB (escuchador + 4 + la que
+   entra = 6). En el tope, `wait` bloqueante a un hijo antes de aceptar otra.
+4. **Degradación en línea** si fork falla (`httpd fork <código> en linea`); sin
+   la 31 nunca hace fork (`httpd modo en-linea wait=-1`, el mismo
+   `accept(lfd, 6000)` de antes).
+5. **Cuenta de peticiones** por el código de salida de cada hijo recogido:
+   `peticiones` de `/estado` y `httpd fin peticiones=N` siguen dando las
+   respuestas que vio el cliente.
+6. **Arranque**: `kmain` llama a `tcp_reset()` (`net socks bad=0` desde el
+   arranque).
+7. **Prueba**: `tests/qemu_http03_test.sh` (`make qemu-http03-test`, en `make
+   qemu-test`).
+
+## Decisiones
+
+- **Sin cambios en el kernel para cosechar**: `wait(-1, 1)` ya es la cosecha
+  no bloqueante limpia (un código por hecho: -61 vivos, -60 sin hijos, -1 la
+  zona lo niega). Lo único que se tocó es `tcp_reset` en el arranque.
+- **Código de salida del hijo**: 0 contestó, 1 sin petición (el par cerró o
+  venció el plazo). Un muerto por excepción es 256 + vector (fork.lap): tres
+  hechos, tres valores. El padre no puede ver lo que el hijo contó (COW), así
+  que la cuenta viaja en el código.
+- **`yield` antes de recoger**: el hijo cierra la conexión y después sale; sin
+  ceder, el padre podía aceptar la siguiente conexión del mismo cliente antes
+  de que el hijo terminara de salir, y `peticiones` de `/estado` quedaba una
+  atrás (`qemu_http_test` (c) exige el número exacto). Con un `yield`, el hijo
+  listo termina primero.
+- **Tope 4**, no 5: con 5 el escuchador llegaría a 6 referencias, justo
+  `SOCK_REFMAX`; con 4 queda una de margen y 2 TCB libres para TIME_WAIT.
+- **Modo en línea en zonas sin la 31**: un hijo que no se puede recoger queda
+  zombi para siempre; mejor no crearlo. Así las pruebas viejas (zonas con
+  manifiestos sin `29,31`) ven exactamente el httpd de antes, salvo una línea
+  `httpd modo en-linea wait=-1` y una negación más en `niega`.
+- **Prueba en dos sitios**: con `exec httpd` el shell no responde hasta que
+  httpd sale, así que «después de la ráfaga» se mira desde el propio servidor
+  (`/estado`: memoria libre igual que antes) y al salir (`ps`, `net socks`,
+  `fork cow`, `lock`); y con httpd en una zona en segundo plano con
+  `syscalls=...,29,31` el shell mira `ps` y `net socks` mientras httpd sigue
+  vivo.
+- **`exec fwait` antes de medir F0**: el primer proceso del arranque toma para
+  siempre 2 marcos (la PDPT y la PD compartidas de la mitad del kernel,
+  `shared_init`); medido sin eso, `fork cow free` bajaba 2 tras la primera
+  corrida y nunca más (se comprobó con tres `exec httpd` seguidos: 31430,
+  31430, 31430).
+
+## Tamaños
+
+Copihue v0.45.44, `make all`.
+
+| | `8707278` | HTTP-03 |
+|---|---|---|
+| `stage2.bin` | 2521 B | 2521 B (tope 4096) |
+| `kernel.bin` | 1132033 B, 2212 sectores | 1144321 B, 2236 sectores (tope 8192) |
+| `.bss` | 1140584 B en `0x515000` | 1140584 B en `0x518000` |
+| fin de imagen | `0x62b768` | `0x62e768` (tope `0x800000`) |
+| `httpd.axe` | 18144 B: texto 14403 (4 páginas), datos 1728, bss 8816, 7 páginas | 22452 B: texto 16455 (5 páginas), datos 1940, bss 8888, 8 páginas |
+
+Lo que crece el kernel (+12288 B) es la imagen de httpd en `user_imgs.lap`
+(`mkaxe.sh`, 4490 escrituras) y la llamada a `tcp_reset`.
+
+## Verificación contra la base
+
+`tests/qemu_http03_test.sh` contra la imagen de `8707278` compilada en un
+worktree temporal (`/tmp/http03-base`, con el mismo `build/copihue/copihue`,
+borrado después): **falla**, salida 1, en (a): `FAIL: GET /: curl no terminó
+en 2 s (rc=28)`; el segundo cliente queda detrás del cliente lento (log:
+`docs/http03-vs-base-8707278.log`). En `http-03`: **pasa**, 8 `ok`
+(`docs/http03-vs-http-03.log`).
+
+## Batería
+
+`make qemu-test` completo (BIOS y UEFI, con OVMF
+`/opt/homebrew/share/qemu/edk2-x86_64-code.fd`): **452 `ok`, 0 `FAIL`, 0
+`SKIP`**, salida 0 (`MAKE_EXIT=0`). Las 4 apariciones de «FAIL» están dentro
+de líneas `ok` (las que la prueba de UEFI espera a propósito y «sin FAIL» de
+`qemu_cpu_test`). `qemu_http_test`, `qemu_http02_test`, `qemu_sched_test`,
+`qemu_zoneip_test`, `qemu_red04_test`, `qemu_shellpreempt_test`,
+`qemu_red05_test` (todas las que corren httpd) y las demás pasan sin cambios;
+la nueva, 8 `ok` en `qemu_http03_test`.
+
+## Fuera de alcance
+
+- Un hijo en una zona con cuota de páginas justa puede morir en una copia COW
+  (la cuota se agota después de fork): el kernel lo da de baja, cierra su
+  conexión (el cliente ve el cierre sin respuesta) y el padre lo recoge con
+  `httpd hijo pid=P muerto code=270` y sigue; no queda nada tomado. Ninguna
+  prueba lo ejercita.
+- Sin keep-alive ni HTTP/1.1 persistente: una petición por conexión, como
+  antes.
+
 # PIN47: pin de Copihue v0.45.44 → v0.45.47
 
 Rama `pin-v0.45.47`, desde `origin/main` `5237a0a` (PR 94, ZONA-NET-01). Sin

@@ -1,0 +1,10 @@
+# tests/qemu_http03_test.sh en http-03 (Copihue v0.45.44)
+# resultado: exit=0
+ok   (a) cliente lento retenido 4 s; mientras tanto /, /zonas ([zona 0 global estado=global pag=0/- max=0 proc=3/8 niega=0 fuga=0 cpu=0/20 ticks=127 tope=- ip=- bg=0]) y /hola.txt: 200 con el cuerpo exacto en menos de 2 s cada uno; después el lento: 200 /hola.txt
+ok   (b) ráfaga de 6 curl a la vez (/, /hola.txt, /sub/a.txt): todos 200 con el cuerpo exacto; la conexión muda se cerró sin respuesta
+ok   (c) 8 rutas malas (.., %2e, '\', //, consulta, '.x'): 400 sin contenido; /sub 403; /noexiste y /etc/zonas 404 sin el secreto; POST 501 con Allow; HEAD / sin cuerpo
+ok   (d) /estado: mem_libre_paginas 31408 antes de (a) y 31408 ahora (ningún marco de los hijos ni COW quedó tomado); peticiones=25 = las del host
+ok   (e) [httpd hijos fork=26 recogidos=26 vivos=0 max=2 mudos=1 muertos=0 en-linea=0 forkfail=0], httpd fin peticiones=25; ps sin procesos; net socks en cero; fork cow free=31430 shared=0 como antes; lock limpio; tcp used 0
+ok   (f) zona hz con fork (bg, 10.0.2.16): lento retenido y /hola.txt y / a la vez; ráfaga de 6: 200; después: ps [ps 0 pid=1 zona=1 estado=duerme ticks=1], net socks solo el escuchador [net socks udp used=0 refs=0 fds=0 bad=0 tcp held=1 refs=1 fds=1 orphan=0 bad=0 max=6 dup=70 unref=70 forkfail=0]; halt pag=0, ps vacío, socks en cero, free=31430 como antes, lock limpio
+ok   (g) zona hq (procs=1): fork -43 (FORK_E_NPROC) dos veces, httpd atendió en línea: 200 con el cuerpo exacto; halt pag=0, net socks en cero, lock limpio, tcp used 0
+ok   http03: accept()+fork() concurrente, cosecha sin zombis, sin fugas de sockets ni de marcos
